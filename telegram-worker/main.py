@@ -18,6 +18,10 @@ from telethon import TelegramClient, events, functions
 from telethon.sessions import MemorySession, StringSession
 from telethon.tl.types import MessageEntityCustomEmoji, SendMessageTypingAction, SendMessageCancelAction
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from auto_replies import (
+    init_auto_reply_tables, list_auto_reply_rules, create_auto_reply_rule,
+    set_auto_reply_enabled, delete_auto_reply_rule, update_auto_reply_rule, claim_auto_reply,
+)
 from telethon.errors import (
     ApiIdInvalidError,
     PasswordHashInvalidError,
@@ -2698,6 +2702,7 @@ PANEL_POLICY = {
 
 PANEL_CALLBACKS = {
     "panel",
+    "auto_reply", "ar_groups",
     "panel_account",
     "panel_self",
     "panel_automation",
@@ -3608,6 +3613,27 @@ async def message_event(event, customer_id: str):
         "chat_type": chat_type,
         "message_id": payload["message"]["message_id"],
     })
+
+    if chat_type == "group" and db_pool is not None:
+        try:
+            claimed = await claim_auto_reply(
+                db_pool,
+                int(customer_id),
+                int(getattr(event, "chat_id", 0) or 0),
+                int(getattr(event.message, "id", 0) or 0),
+                text,
+            )
+            if claimed:
+                await event.respond(claimed["response_text"])
+                print({
+                    "type": "auto_reply.sent",
+                    "customer": customer_key(customer_id),
+                    "rule_id": claimed["rule_id"],
+                    "chat_id": int(getattr(event, "chat_id", 0) or 0),
+                    "message_id": int(getattr(event.message, "id", 0) or 0),
+                })
+        except Exception as exc:
+            print(f"Auto-reply execution failed for {customer_key(customer_id)}: {type(exc).__name__}: {exc}")
 
     result = await send_event_to_backend(payload)
     if isinstance(result, dict) and result.get("ok"):
@@ -6117,8 +6143,94 @@ def self_features_markup():
     return {"inline_keyboard": [
         [custom_emoji_button("› ساعت", "clock", "automation")],
         [custom_emoji_button("› وضعیت حضور", "presence", "self")],
+        [custom_emoji_button("› پاسخ‌گوی خودکار", "auto_reply", "automation")],
         [custom_emoji_button("‹ بازگشت", "panel_self", "self")],
     ]}
+
+async def auto_reply_groups_view(user_id: int):
+    client = clients.get(str(user_id))
+    if client is None or not client.is_connected():
+        return """<b>Sᴀʟғ1 · پاسخ‌گوی خودکار</b>
+
+<blockquote>برای انتخاب گروه، ابتدا اکانت تلگرام را متصل کنید.</blockquote>
+
+""" + rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))
+    groups = []
+    try:
+        async for dialog in client.iter_dialogs(limit=100):
+            if not getattr(dialog, "is_group", False):
+                continue
+            group_id = int(dialog.id)
+            title = str(getattr(dialog, "name", "") or group_id).strip()[:48]
+            groups.append((group_id, title))
+    except Exception as exc:
+        print(f"Auto-reply group listing failed for {customer_key(str(user_id))}: {type(exc).__name__}")
+        return """<b>Sᴀʟғ1 · انتخاب گروه</b>
+
+<blockquote>فهرست گروه‌ها در دسترس نیست. اتصال اکانت را بررسی و دوباره تلاش کنید.</blockquote>
+
+""" + rich_button_row(rich_button("› تلاش دوباره", "ar_groups", "success"), rich_button("‹ بازگشت", "self_features", "primary"))
+    if not groups:
+        return """<b>Sᴀʟғ1 · انتخاب گروه</b>
+
+هیچ گروهی در فهرست گفت‌وگوهای اکانت پیدا نشد.
+
+""" + rich_button_row(rich_button("› تازه‌سازی", "ar_groups", "success"), rich_button("‹ بازگشت", "self_features", "primary"))
+    rows = []
+    for group_id, title in groups[:20]:
+        rows.append(rich_button_row(rich_button("› " + title, f"ar_group:{group_id}")))
+    rows.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
+    return "<b>Sᴀʟғ1 · انتخاب گروه</b>\n\nگروهی را انتخاب کنید تا قوانین پاسخ‌گویی همان گروه را مدیریت کنید.\n\n" + "\n".join(rows)
+
+
+async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
+    client = clients.get(str(user_id))
+    title = str(chat_id)
+    if client is not None and client.is_connected():
+        try:
+            entity = await client.get_entity(int(chat_id))
+            title = str(getattr(entity, "title", None) or getattr(entity, "username", None) or title)[:64]
+        except Exception:
+            pass
+    rules = await list_auto_reply_rules(db_pool, int(user_id), int(chat_id)) if db_pool is not None else []
+    lines = [
+        "<b>Sᴀʟғ1 · پاسخ‌گوی خودکار</b>",
+        "",
+        f"گروه : <b>{html.escape(title)}</b>",
+        f"شناسه : <code>{int(chat_id)}</code>",
+        f"قوانین ثبت‌شده : <b>{len(rules)}</b>",
+        "",
+    ]
+    if note:
+        lines.extend([f"<blockquote>{html.escape(note)}</blockquote>", ""])
+    if not rules:
+        lines.append("هنوز قانونی برای این گروه ثبت نشده است.")
+    buttons = []
+    for rule in rules:
+        status = "فعال" if rule["enabled"] else "غیرفعال"
+        mode = "عبارت دقیق" if rule["match_mode"] == "exact" else "شامل عبارت"
+        lines.extend([
+            f"<b>قانون {int(rule['id'])} · {status}</b>",
+            f"عبارت : <code>{html.escape(str(rule['trigger_text']))}</code>",
+            f"نوع تشخیص : {mode}",
+            f"پاسخ : {html.escape(str(rule['response_text'])[:220])}",
+            f"فاصله پاسخ : {int(rule['cooldown_seconds'])} ثانیه",
+            "",
+        ])
+        toggle_label = "› غیرفعال‌سازی" if rule["enabled"] else "› فعال‌سازی"
+        toggle_style = "danger" if rule["enabled"] else "success"
+        buttons.append(rich_button_row(
+            rich_button("› ویرایش", f"ar_edit:{int(chat_id)}:{int(rule['id'])}"),
+            rich_button(toggle_label, f"ar_toggle:{int(chat_id)}:{int(rule['id'])}", toggle_style),
+            rich_button("› حذف", f"ar_delete:{int(chat_id)}:{int(rule['id'])}", "danger"),
+        ))
+    buttons.insert(0, rich_button_row(rich_button("› افزودن قانون", f"ar_add:{int(chat_id)}", "success")))
+    buttons.append(rich_button_row(
+        rich_button("‹ بازگشت به گروه‌ها", "ar_groups", "primary"),
+        rich_button("‹ بازگشت", "self_features", "primary"),
+    ))
+    return "\n".join(lines) + "\n" + "\n".join(buttons)
+
 
 async def self_features_text(user_id: int):
     clock_config = await clock_get_settings(user_id)
@@ -6934,12 +7046,105 @@ async def process_bot_message(message: dict):
             bot_states.pop(user_id, None)
             if previous_state.startswith("presence_"):
                 await bot_send(chat["id"], await presence_page(user_id))
+            elif previous_state.startswith("auto_reply_"):
+                target_group = int(current_state.get("chat_id") or 0) if isinstance(current_state, dict) else 0
+                await bot_send(chat["id"], await auto_reply_group_view(user_id, target_group, "عملیات لغو شد.") if target_group else await auto_reply_groups_view(user_id))
             else:
                 await bot_send(
                     chat["id"],
                     await clock_settings_text(user_id),
                     await clock_main_markup_async(user_id),
                 )
+            return
+
+        if state == "auto_reply_trigger":
+            trigger = text.strip()
+            if not trigger or len(trigger) > 100:
+                await bot_send(chat["id"], "عبارت محرک باید بین ۱ تا ۱۰۰ کاراکتر باشد. دوباره ارسال کنید یا «لغو» را بفرستید.")
+                return
+            current_state["trigger"] = trigger
+            current_state["state"] = "auto_reply_response"
+            await bot_send(
+                chat["id"],
+                f"""<b>Sᴀʟғ1 · متن پاسخ</b>
+
+عبارت محرک ثبت شد:
+<code>{html.escape(trigger)}</code>
+
+حالا متن پاسخی را بفرستید که اکانت سلف در گروه ارسال کند.
+حداکثر ۴۰۰۰ کاراکتر.
+
+برای لغو، «لغو» را ارسال کنید."""
+            )
+            return
+
+        if state == "auto_reply_response":
+            response_text = text.strip()
+            if not response_text or len(response_text) > 4000:
+                await bot_send(chat["id"], "متن پاسخ باید بین ۱ تا ۴۰۰۰ کاراکتر باشد. دوباره ارسال کنید یا «لغو» را بفرستید.")
+                return
+            target_group = int(current_state.get("chat_id") or 0)
+            group_title = str(current_state.get("chat_title") or target_group)
+            trigger = str(current_state.get("trigger") or "")
+            try:
+                await create_auto_reply_rule(
+                    db_pool, user_id, target_group, group_title,
+                    trigger, response_text, "contains", 30,
+                )
+            except ValueError as exc:
+                current_state["state"] = "auto_reply_trigger"
+                current_state.pop("trigger", None)
+                await bot_send(chat["id"], f"<b>قانون ذخیره نشد</b>\n\n{html.escape(str(exc))}\n\nعبارت محرک دیگری ارسال کنید.")
+                return
+            except Exception as exc:
+                print(f"Auto-reply rule save failed for {customer_key(str(user_id))}: {type(exc).__name__}")
+                bot_states.pop(user_id, None)
+                await bot_send(chat["id"], "ذخیره قانون انجام نشد. پایگاه داده را بررسی کنید و دوباره تلاش کنید.")
+                return
+            bot_states.pop(user_id, None)
+            await bot_send(chat["id"], await auto_reply_group_view(user_id, target_group, "قانون با موفقیت ذخیره شد."))
+            return
+
+        if state == "auto_reply_edit_trigger":
+            new_trigger = text.strip()
+            if not new_trigger or len(new_trigger) > 100:
+                await bot_send(chat["id"], "عبارت محرک باید بین ۱ تا ۱۰۰ کاراکتر باشد. دوباره ارسال کنید یا «لغو» را بفرستید.")
+                return
+            current_state["new_trigger"] = new_trigger
+            current_state["state"] = "auto_reply_edit_response"
+            await bot_send(
+                chat["id"],
+                f"""<b>Sᴀʟғ1 · ویرایش پاسخ</b>
+
+عبارت جدید:
+<code>{html.escape(new_trigger)}</code>
+
+متن پاسخ جدید را ارسال کنید.
+برای لغو، «لغو» را بفرستید."""
+            )
+            return
+
+        if state == "auto_reply_edit_response":
+            new_response = text.strip()
+            if not new_response or len(new_response) > 4000:
+                await bot_send(chat["id"], "متن پاسخ باید بین ۱ تا ۴۰۰۰ کاراکتر باشد. دوباره ارسال کنید یا «لغو» را بفرستید.")
+                return
+            target_group = int(current_state.get("chat_id") or 0)
+            rule_id = int(current_state.get("rule_id") or 0)
+            try:
+                changed = await update_auto_reply_rule(
+                    db_pool, user_id, target_group, rule_id,
+                    str(current_state.get("new_trigger") or ""),
+                    new_response,
+                )
+                if not changed:
+                    raise LookupError("قانون پیدا نشد یا دیگر در دسترس نیست.")
+            except Exception as exc:
+                print(f"Auto-reply rule update failed for {customer_key(str(user_id))}: {type(exc).__name__}")
+                await bot_send(chat["id"], "ویرایش ذخیره نشد؛ ممکن است عبارت تکراری باشد یا خطای پایگاه داده رخ داده باشد. دوباره تلاش کنید.")
+                return
+            bot_states.pop(user_id, None)
+            await bot_send(chat["id"], await auto_reply_group_view(user_id, target_group, "قانون با موفقیت ویرایش شد."))
             return
 
         if state == "clock_timezone_custom":
@@ -7243,6 +7448,108 @@ async def process_callback(callback_query: dict):
             await self_features_text(user_id),
             self_features_markup(),
         )
+        return
+
+    if data in {"auto_reply", "ar_groups"}:
+        await bot_edit(chat_id, message_id, await auto_reply_groups_view(user_id))
+        return
+
+    if data.startswith("ar_group:"):
+        try:
+            target_group = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            await bot_edit(chat_id, message_id, "شناسه گروه معتبر نیست.")
+            return
+        await bot_edit(chat_id, message_id, await auto_reply_group_view(user_id, target_group))
+        return
+
+    if data.startswith("ar_add:"):
+        try:
+            target_group = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            await bot_edit(chat_id, message_id, "شناسه گروه معتبر نیست.")
+            return
+        client = clients.get(str(user_id))
+        if client is None or not client.is_connected():
+            await bot_edit(chat_id, message_id, "ابتدا اکانت تلگرام را متصل کنید.")
+            return
+        try:
+            entity = await client.get_entity(target_group)
+            if not getattr(entity, "megagroup", False) and not getattr(entity, "title", None):
+                await bot_edit(chat_id, message_id, "این مقصد یک گروه معتبر نیست.")
+                return
+            group_title = str(getattr(entity, "title", None) or getattr(entity, "username", None) or target_group)
+        except Exception:
+            await bot_edit(chat_id, message_id, "به این گروه دسترسی ندارید یا گروه دیگر در دسترس نیست.")
+            return
+        bot_states[user_id] = {"state": "auto_reply_trigger", "chat_id": target_group, "chat_title": group_title}
+        await bot_edit(
+            chat_id, message_id,
+            f"""<b>Sᴀʟғ1 · قانون جدید پاسخ‌گو</b>
+
+گروه : <b>{html.escape(group_title)}</b>
+
+عبارت یا کلمه محرک را ارسال کنید.
+مثال : <code>سلام</code>
+
+تشخیص پیش‌فرض «شامل عبارت» است؛ یعنی پیام‌هایی مانند «سلام، خوبی؟» نیز شناسایی می‌شوند.
+برای لغو، «لغو» را ارسال کنید.
+
+""" + rich_button_row(rich_button("‹ لغو", f"ar_group:{target_group}", "danger")),
+        )
+        return
+
+    if data.startswith("ar_edit:"):
+        try:
+            _, raw_group, raw_rule = data.split(":", 2)
+            target_group = int(raw_group)
+            rule_id = int(raw_rule)
+            rules = await list_auto_reply_rules(db_pool, user_id, target_group)
+            selected = next((item for item in rules if int(item["id"]) == rule_id), None)
+            if selected is None:
+                raise LookupError("قانون پیدا نشد.")
+            bot_states[user_id] = {
+                "state": "auto_reply_edit_trigger",
+                "chat_id": target_group,
+                "chat_title": str(selected["chat_title"] or target_group),
+                "rule_id": rule_id,
+                "old_trigger": str(selected["trigger_text"]),
+                "old_response": str(selected["response_text"]),
+            }
+            await bot_edit(
+                chat_id, message_id,
+                f"""<b>Sᴀʟғ1 · ویرایش قانون</b>
+
+عبارت فعلی:
+<code>{html.escape(str(selected['trigger_text']))}</code>
+
+عبارت محرک جدید را ارسال کنید.
+برای لغو، «لغو» را بفرستید.
+
+""" + rich_button_row(rich_button("‹ لغو", f"ar_group:{target_group}", "danger")),
+            )
+        except Exception as exc:
+            await bot_edit(chat_id, message_id, "ویرایش قانون شروع نشد: " + html.escape(str(exc)))
+        return
+
+    if data.startswith("ar_toggle:") or data.startswith("ar_delete:"):
+        try:
+            action, raw_group, raw_rule = data.split(":", 2)
+            target_group = int(raw_group)
+            rule_id = int(raw_rule)
+            if action == "ar_toggle":
+                rules = await list_auto_reply_rules(db_pool, user_id, target_group)
+                selected = next((item for item in rules if int(item["id"]) == rule_id), None)
+                if selected is None:
+                    raise LookupError("قانون پیدا نشد.")
+                changed = await set_auto_reply_enabled(db_pool, user_id, target_group, rule_id, not bool(selected["enabled"]))
+                note = "وضعیت قانون به‌روزرسانی شد." if changed else "تغییری ثبت نشد."
+            else:
+                changed = await delete_auto_reply_rule(db_pool, user_id, target_group, rule_id)
+                note = "قانون حذف شد." if changed else "قانون پیدا نشد یا قبلاً حذف شده است."
+        except Exception as exc:
+            note = str(exc) if isinstance(exc, (ValueError, LookupError)) else "عملیات انجام نشد. دوباره تلاش کنید."
+        await bot_edit(chat_id, message_id, await auto_reply_group_view(user_id, target_group, note))
         return
 
     if data == "self_status_center":
@@ -8911,6 +9218,7 @@ async def main():
             await grant_owner_unlimited()
             await init_clock_settings_table()
             await init_presence_settings_table()
+            await init_auto_reply_tables(db_pool)
             await init_presence_runtime_state_table()
             await presence_restore_runtime_state()
             await ensure_admin_ledger_table()
