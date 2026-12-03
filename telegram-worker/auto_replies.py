@@ -227,9 +227,10 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
                 on conflict (customer_id, chat_id, sender_id) do update
                 set last_replied_at=now(), last_message_id=excluded.last_message_id
                 where salf1_auto_reply_user_cooldowns.last_replied_at
-                      <= now() - interval '1 hour'
+                      <= now() - make_interval(secs => $5)
                 returning sender_id
-            """, int(customer_id), int(chat_id), int(sender_id), int(message_id))
+            """, int(customer_id), int(chat_id), int(sender_id), int(message_id),
+                USER_COOLDOWN_SECONDS)
             if not cooldown_claim:
                 await conn.execute("""
                     delete from salf1_auto_reply_deliveries
