@@ -24,7 +24,8 @@ from telethon.tl.types import MessageEntityCustomEmoji, SendMessageTypingAction,
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from auto_replies import (
     init_auto_reply_tables, list_auto_reply_rules, create_auto_reply_rule,
-    set_auto_reply_enabled, delete_auto_reply_rule, update_auto_reply_rule, claim_auto_reply,
+    set_auto_reply_enabled, delete_auto_reply_rule, update_auto_reply_rule,
+    claim_auto_reply, release_auto_reply_cooldown,
 )
 from telethon.errors import (
     ApiIdInvalidError,
@@ -5025,10 +5026,23 @@ async def message_event(event, customer_id: str):
                 int(customer_id),
                 int(getattr(event, "chat_id", 0) or 0),
                 int(getattr(event.message, "id", 0) or 0),
+                int(getattr(event, "sender_id", None) or getattr(event.message, "sender_id", None) or 0),
                 text,
             )
             if claimed:
-                await event.respond(claimed["response_text"])
+                try:
+                    # Reply to the exact message that matched the rule.
+                    await event.reply(claimed["response_text"])
+                except Exception:
+                    # Do not lock this sender out for an hour when Telegram rejected the reply.
+                    await release_auto_reply_cooldown(
+                        db_pool,
+                        int(customer_id),
+                        int(getattr(event, "chat_id", 0) or 0),
+                        int(claimed["sender_id"]),
+                        int(claimed["message_id"]),
+                    )
+                    raise
                 print({
                     "type": "auto_reply.sent",
                     "customer": customer_key(customer_id),
@@ -8677,7 +8691,7 @@ async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
             f"عبارت : <code>{html.escape(str(rule['trigger_text']))}</code>",
             f"نوع تشخیص : {mode}",
             f"پاسخ : {html.escape(str(rule['response_text'])[:220])}",
-            f"فاصله پاسخ : {int(rule['cooldown_seconds'])} ثانیه",
+            "محدودیت پاسخ : هر عضو، حداکثر یک‌بار در هر ساعت",
             "",
         ])
         toggle_label = "› غیرفعال‌سازی" if rule["enabled"] else "› فعال‌سازی"
