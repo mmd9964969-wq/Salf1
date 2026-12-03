@@ -20,7 +20,7 @@ from telethon.tl.types import MessageEntityCustomEmoji, SendMessageTypingAction,
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from auto_replies import (
     init_auto_reply_tables, list_auto_reply_rules, create_auto_reply_rule,
-    set_auto_reply_enabled, delete_auto_reply_rule, claim_auto_reply,
+    set_auto_reply_enabled, delete_auto_reply_rule, update_auto_reply_rule, claim_auto_reply,
 )
 from telethon.errors import (
     ApiIdInvalidError,
@@ -6220,6 +6220,7 @@ async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
         toggle_label = "› غیرفعال‌سازی" if rule["enabled"] else "› فعال‌سازی"
         toggle_style = "danger" if rule["enabled"] else "success"
         buttons.append(rich_button_row(
+            rich_button("› ویرایش", f"ar_edit:{int(chat_id)}:{int(rule['id'])}"),
             rich_button(toggle_label, f"ar_toggle:{int(chat_id)}:{int(rule['id'])}", toggle_style),
             rich_button("› حذف", f"ar_delete:{int(chat_id)}:{int(rule['id'])}", "danger"),
         ))
@@ -7104,6 +7105,48 @@ async def process_bot_message(message: dict):
             await bot_send(chat["id"], await auto_reply_group_view(user_id, target_group, "قانون با موفقیت ذخیره شد."))
             return
 
+        if state == "auto_reply_edit_trigger":
+            new_trigger = text.strip()
+            if not new_trigger or len(new_trigger) > 100:
+                await bot_send(chat["id"], "عبارت محرک باید بین ۱ تا ۱۰۰ کاراکتر باشد. دوباره ارسال کنید یا «لغو» را بفرستید.")
+                return
+            current_state["new_trigger"] = new_trigger
+            current_state["state"] = "auto_reply_edit_response"
+            await bot_send(
+                chat["id"],
+                f"""<b>Sᴀʟғ1 · ویرایش پاسخ</b>
+
+عبارت جدید:
+<code>{html.escape(new_trigger)}</code>
+
+متن پاسخ جدید را ارسال کنید.
+برای لغو، «لغو» را بفرستید."""
+            )
+            return
+
+        if state == "auto_reply_edit_response":
+            new_response = text.strip()
+            if not new_response or len(new_response) > 4000:
+                await bot_send(chat["id"], "متن پاسخ باید بین ۱ تا ۴۰۰۰ کاراکتر باشد. دوباره ارسال کنید یا «لغو» را بفرستید.")
+                return
+            target_group = int(current_state.get("chat_id") or 0)
+            rule_id = int(current_state.get("rule_id") or 0)
+            try:
+                changed = await update_auto_reply_rule(
+                    db_pool, user_id, target_group, rule_id,
+                    str(current_state.get("new_trigger") or ""),
+                    new_response,
+                )
+                if not changed:
+                    raise LookupError("قانون پیدا نشد یا دیگر در دسترس نیست.")
+            except Exception as exc:
+                print(f"Auto-reply rule update failed for {customer_key(str(user_id))}: {type(exc).__name__}")
+                await bot_send(chat["id"], "ویرایش ذخیره نشد؛ ممکن است عبارت تکراری باشد یا خطای پایگاه داده رخ داده باشد. دوباره تلاش کنید.")
+                return
+            bot_states.pop(user_id, None)
+            await bot_send(chat["id"], await auto_reply_group_view(user_id, target_group, "قانون با موفقیت ویرایش شد."))
+            return
+
         if state == "clock_timezone_custom":
             try:
                 ZoneInfo(text)
@@ -7450,9 +7493,43 @@ async def process_callback(callback_query: dict):
 مثال : <code>سلام</code>
 
 تشخیص پیش‌فرض «شامل عبارت» است؛ یعنی پیام‌هایی مانند «سلام، خوبی؟» نیز شناسایی می‌شوند.
-برای لغو، «لغو» را ارسال کنید.""",
-            rich_button_row(rich_button("‹ لغو", f"ar_group:{target_group}", "danger")),
+برای لغو، «لغو» را ارسال کنید.
+
+""" + rich_button_row(rich_button("‹ لغو", f"ar_group:{target_group}", "danger")),
         )
+        return
+
+    if data.startswith("ar_edit:"):
+        try:
+            _, raw_group, raw_rule = data.split(":", 2)
+            target_group = int(raw_group)
+            rule_id = int(raw_rule)
+            rules = await list_auto_reply_rules(db_pool, user_id, target_group)
+            selected = next((item for item in rules if int(item["id"]) == rule_id), None)
+            if selected is None:
+                raise LookupError("قانون پیدا نشد.")
+            bot_states[user_id] = {
+                "state": "auto_reply_edit_trigger",
+                "chat_id": target_group,
+                "chat_title": str(selected["chat_title"] or target_group),
+                "rule_id": rule_id,
+                "old_trigger": str(selected["trigger_text"]),
+                "old_response": str(selected["response_text"]),
+            }
+            await bot_edit(
+                chat_id, message_id,
+                f"""<b>Sᴀʟғ1 · ویرایش قانون</b>
+
+عبارت فعلی:
+<code>{html.escape(str(selected['trigger_text']))}</code>
+
+عبارت محرک جدید را ارسال کنید.
+برای لغو، «لغو» را بفرستید.
+
+""" + rich_button_row(rich_button("‹ لغو", f"ar_group:{target_group}", "danger")),
+            )
+        except Exception as exc:
+            await bot_edit(chat_id, message_id, "ویرایش قانون شروع نشد: " + html.escape(str(exc)))
         return
 
     if data.startswith("ar_toggle:") or data.startswith("ar_delete:"):
