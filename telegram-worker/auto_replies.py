@@ -43,8 +43,8 @@ def matches_auto_reply(trigger: str, message_text: str, match_mode: str = "conta
 
     # Persian/Arabic letters and digits are Unicode word characters in Python.
     # This prevents "سلام" from matching inside words such as "سلامتیت".
-    left_boundary = r"(?<!\\w)" if re.match(r"\\w", needle[0], flags=re.UNICODE) else ""
-    right_boundary = r"(?!\\w)" if re.match(r"\\w", needle[-1], flags=re.UNICODE) else ""
+    left_boundary = r"(?<!\w)" if re.match(r"\w", needle[0], flags=re.UNICODE) else ""
+    right_boundary = r"(?!\w)" if re.match(r"\w", needle[-1], flags=re.UNICODE) else ""
     pattern = left_boundary + re.escape(needle) + right_boundary
     return re.search(pattern, haystack, flags=re.UNICODE) is not None
 
