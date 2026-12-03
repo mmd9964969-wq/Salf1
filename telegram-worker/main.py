@@ -6177,7 +6177,7 @@ async def auto_reply_groups_view(user_id: int):
 
 """ + rich_button_row(rich_button("› تازه‌سازی", "ar_groups", "success"), rich_button("‹ بازگشت", "self_features", "primary"))
     rows = []
-    for group_id, title in groups[:40]:
+    for group_id, title in groups[:20]:
         rows.append(rich_button_row(rich_button("› " + title, f"ar_group:{group_id}")))
     rows.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
     return "<b>Sᴀʟғ1 · انتخاب گروه</b>\n\nگروهی را انتخاب کنید تا قوانین پاسخ‌گویی همان گروه را مدیریت کنید.\n\n" + "\n".join(rows)
