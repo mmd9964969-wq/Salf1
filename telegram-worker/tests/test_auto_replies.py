@@ -3,7 +3,12 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from auto_replies import normalize_auto_reply_text, validate_auto_reply_rule, matches_auto_reply
+from auto_replies import (
+    USER_COOLDOWN_SECONDS,
+    normalize_auto_reply_text,
+    validate_auto_reply_rule,
+    matches_auto_reply,
+)
 
 
 class AutoReplyNormalizationTests(unittest.TestCase):
@@ -26,6 +31,11 @@ class AutoReplyMatchingTests(unittest.TestCase):
 
     def test_exact_matches_after_normalization(self):
         self.assertTrue(matches_auto_reply("سلام كَيْفَك", "سلام کیفک", "exact"))
+
+
+class AutoReplyUserCooldownTests(unittest.TestCase):
+    def test_user_cooldown_is_one_hour(self):
+        self.assertEqual(USER_COOLDOWN_SECONDS, 60 * 60)
 
 
 class AutoReplyValidationTests(unittest.TestCase):
