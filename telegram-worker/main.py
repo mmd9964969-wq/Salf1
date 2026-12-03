@@ -6139,14 +6139,6 @@ def salf_settings_markup():
 
 
 
-def self_features_markup():
-    return {"inline_keyboard": [
-        [custom_emoji_button("› ساعت", "clock", "automation")],
-        [custom_emoji_button("› وضعیت حضور", "presence", "self")],
-        [custom_emoji_button("› پاسخ‌گوی خودکار", "auto_reply", "automation")],
-        [custom_emoji_button("‹ بازگشت", "panel_self", "self")],
-    ]}
-
 async def auto_reply_groups_view(user_id: int):
     client = clients.get(str(user_id))
     if client is None or not client.is_connected():
@@ -6273,6 +6265,16 @@ async def self_features_text(user_id: int):
 ساعت و وضعیت حضور مستقل از یکدیگر اجرا می‌شوند.
 
 {RICH_DIVIDER}
+
+◈ پاسخ‌گوی خودکار
+
+قوانین پاسخ‌گویی مستقل برای هر گروه؛ عبارت محرک و متن پاسخ را از همین بخش مدیریت کنید.
+
+{RICH_DIVIDER}
+
+{rich_button_row(rich_button("› ساعت", "clock"), rich_button("› وضعیت حضور", "presence"))}
+{rich_button_row(rich_button("› پاسخ‌گوی خودکار", "auto_reply", "success"))}
+{rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
 
 async def clock_settings_text(user_id: int):
@@ -7442,12 +7444,9 @@ async def process_callback(callback_query: dict):
         return
 
     if data == "self_features":
-        await bot_edit(
-            chat_id,
-            message_id,
-            await self_features_text(user_id),
-            self_features_markup(),
-        )
+        # Render navigation directly in Rich Message HTML instead of relying
+        # on legacy inline_keyboard for this feature page.
+        await bot_edit(chat_id, message_id, await self_features_text(user_id))
         return
 
     if data in {"auto_reply", "ar_groups"}:
