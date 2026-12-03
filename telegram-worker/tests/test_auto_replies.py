@@ -1,5 +1,9 @@
+import sys
 import unittest
-from auto_replies import normalize_auto_reply_text, validate_auto_reply_rule
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from auto_replies import normalize_auto_reply_text, validate_auto_reply_rule, matches_auto_reply
 
 
 class AutoReplyNormalizationTests(unittest.TestCase):
@@ -11,6 +15,17 @@ class AutoReplyNormalizationTests(unittest.TestCase):
 
     def test_casefold(self):
         self.assertEqual(normalize_auto_reply_text("HELLO"), "hello")
+
+
+class AutoReplyMatchingTests(unittest.TestCase):
+    def test_contains_matches_sentence(self):
+        self.assertTrue(matches_auto_reply("سلام", "سلام، حالت خوبه؟", "contains"))
+
+    def test_exact_rejects_longer_sentence(self):
+        self.assertFalse(matches_auto_reply("سلام", "سلام، حالت خوبه؟", "exact"))
+
+    def test_exact_matches_after_normalization(self):
+        self.assertTrue(matches_auto_reply("سلام كَيْفَك", "سلام کیفک", "exact"))
 
 
 class AutoReplyValidationTests(unittest.TestCase):
