@@ -24,6 +24,7 @@ def normalize_auto_reply_text(value: str) -> str:
         "ؤ": "و", "إ": "ا", "أ": "ا", "ٱ": "ا",
     }))
     text = text.replace("\u200c", " ").replace("\u200f", "").replace("\u200e", "")
+    text = re.sub(r"[\u064b-\u065f\u0670\u0640]", "", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -139,6 +140,21 @@ async def delete_auto_reply_rule(pool: Any, customer_id: int, chat_id: int,
         where customer_id=$1 and chat_id=$2 and id=$3
     """, int(customer_id), int(chat_id), int(rule_id))
     return result.endswith(" 1")
+
+
+
+async def update_auto_reply_rule(pool: Any, customer_id: int, chat_id: int,
+                                 rule_id: int, trigger: str, response: str) -> bool:
+    trigger, response, mode, cooldown = validate_auto_reply_rule(trigger, response)
+    row = await pool.fetchrow("""
+        update salf1_auto_reply_rules
+        set trigger_text=$4, trigger_normalized=$5, response_text=$6,
+            updated_at=now()
+        where customer_id=$1 and chat_id=$2 and id=$3
+        returning id
+    """, int(customer_id), int(chat_id), int(rule_id), trigger,
+        normalize_auto_reply_text(trigger), response)
+    return bool(row)
 
 
 async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
