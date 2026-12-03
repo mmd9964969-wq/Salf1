@@ -4,7 +4,7 @@ from auto_replies import normalize_auto_reply_text, validate_auto_reply_rule
 
 class AutoReplyNormalizationTests(unittest.TestCase):
     def test_persian_arabic_character_variants(self):
-        self.assertEqual(normalize_auto_reply_text("سلام كَيْفَك"), "سلام کیفَک")
+        self.assertEqual(normalize_auto_reply_text("سلام كَيْفَك"), "سلام کیفک")
 
     def test_whitespace_and_zwnj(self):
         self.assertEqual(normalize_auto_reply_text("  سلام\u200c   خوبی؟  "), "سلام خوبی؟")
