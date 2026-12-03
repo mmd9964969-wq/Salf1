@@ -28,6 +28,17 @@ def normalize_auto_reply_text(value: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+
+def matches_auto_reply(trigger: str, message_text: str, match_mode: str = "contains") -> bool:
+    needle = normalize_auto_reply_text(trigger)
+    haystack = normalize_auto_reply_text(message_text)
+    if not needle or not haystack:
+        return False
+    if match_mode == "exact":
+        return haystack == needle
+    return match_mode == "contains" and needle in haystack
+
+
 def validate_auto_reply_rule(trigger: str, response: str, match_mode: str = "contains",
                              cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS) -> tuple[str, str, str, int]:
     trigger = str(trigger or "").strip()
