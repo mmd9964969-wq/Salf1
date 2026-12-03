@@ -32,6 +32,22 @@ class AutoReplyMatchingTests(unittest.TestCase):
     def test_exact_matches_after_normalization(self):
         self.assertTrue(matches_auto_reply("سلام كَيْفَك", "سلام کیفک", "exact"))
 
+    def test_contains_matches_standalone_word_after_punctuation(self):
+        self.assertTrue(matches_auto_reply("سلام", "خب، سلام! خوبی؟", "contains"))
+
+    def test_contains_does_not_match_inside_persian_word(self):
+        self.assertFalse(matches_auto_reply("سلام", "سلامتیت داری گل", "contains"))
+
+    def test_contains_does_not_match_persian_suffix(self):
+        self.assertFalse(matches_auto_reply("سلام", "سلامی", "contains"))
+
+    def test_contains_does_not_match_when_attached_to_digits(self):
+        self.assertFalse(matches_auto_reply("سلام", "سلام123", "contains"))
+
+    def test_contains_matches_whole_multiword_phrase(self):
+        self.assertTrue(matches_auto_reply("حال خوبی", "سلام، حال خوبی داری؟", "contains"))
+        self.assertFalse(matches_auto_reply("حال خوبی", "این حال خوبیه", "contains"))
+
 
 class AutoReplyUserCooldownTests(unittest.TestCase):
     def test_user_cooldown_is_one_hour(self):

@@ -31,13 +31,22 @@ def normalize_auto_reply_text(value: str) -> str:
 
 
 def matches_auto_reply(trigger: str, message_text: str, match_mode: str = "contains") -> bool:
+    """Match exact text or a phrase bounded by complete word boundaries."""
     needle = normalize_auto_reply_text(trigger)
     haystack = normalize_auto_reply_text(message_text)
     if not needle or not haystack:
         return False
     if match_mode == "exact":
         return haystack == needle
-    return match_mode == "contains" and needle in haystack
+    if match_mode != "contains":
+        return False
+
+    # Persian/Arabic letters and digits are Unicode word characters in Python.
+    # This prevents "سلام" from matching inside words such as "سلامتیت".
+    left_boundary = r"(?<!\w)" if re.match(r"\w", needle[0], flags=re.UNICODE) else ""
+    right_boundary = r"(?!\w)" if re.match(r"\w", needle[-1], flags=re.UNICODE) else ""
+    pattern = left_boundary + re.escape(needle) + right_boundary
+    return re.search(pattern, haystack, flags=re.UNICODE) is not None
 
 
 def validate_auto_reply_rule(trigger: str, response: str, match_mode: str = "contains",
@@ -191,7 +200,7 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
 
     async with pool.acquire() as conn:
         async with conn.transaction():
-            rule = await conn.fetchrow("""
+            candidate_rules = await conn.fetch("""
                 select id, trigger_text, trigger_normalized, response_text,
                        match_mode
                 from salf1_auto_reply_rules
@@ -202,8 +211,18 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
                   )
                 order by case when match_mode='exact' then 0 else 1 end,
                          length(trigger_normalized) desc, id asc
-                limit 1
             """, int(customer_id), int(chat_id), normalized)
+
+            # SQL strpos is only a cheap candidate filter. The final decision
+            # uses full-word matching so a trigger cannot match inside a word.
+            rule = next((
+                item for item in candidate_rules
+                if matches_auto_reply(
+                    str(item["trigger_normalized"]),
+                    normalized,
+                    str(item["match_mode"]),
+                )
+            ), None)
             if not rule:
                 return None
 
