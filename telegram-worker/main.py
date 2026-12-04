@@ -18,6 +18,7 @@ from telethon import TelegramClient, events, functions
 from telethon.sessions import MemorySession, StringSession
 from telethon.tl.types import MessageEntityCustomEmoji, SendMessageTypingAction, SendMessageCancelAction
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from sticker_renderer import StickerRenderError, render_static_sticker, render_video_sticker, static_sticker_dimensions
 from auto_replies import (
     init_auto_reply_tables, list_auto_reply_rules, create_auto_reply_rule,
     set_auto_reply_enabled, delete_auto_reply_rule, update_auto_reply_rule, claim_auto_reply,
@@ -2686,6 +2687,7 @@ def normalize_text(value: str) -> str:
 # message-id dedup key makes the two workers idempotent.
 PANEL_COMMAND_ALIASES = {"پنل", "panel", "/panel"}
 PANEL_COMMAND_NAME = "panel"
+STICKER_COMMAND_ALIASES = {"ساخت استیکر", "استیکر بساز", "make sticker", "sticker"}
 
 PANEL_POLICY = {
     "name": PANEL_COMMAND_NAME,
@@ -3157,6 +3159,165 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
 async def self_respond(event, text: str, **kwargs):
     return await event.respond(rich_message_html(text), **kwargs)
 
+async def handle_sticker_command(event, customer_id: str):
+    """Create and reply with a sticker generated from the target Telegram message."""
+    chat_id = getattr(event, "chat_id", None)
+    command_message = getattr(event, "message", None)
+    command_message_id = getattr(command_message, "id", None)
+    if not claim_command("sticker", str(customer_id), int(chat_id or 0), command_message_id):
+        return
+
+    async def report(message: str, reply_to: int | None = None):
+        payload = f"<b>ساخت استیکر</b>\n\n{message}"
+        await self_respond(event, payload, **({"reply_to": int(reply_to)} if reply_to else {}))
+
+    try:
+        source = await event.get_reply_message()
+    except Exception as exc:
+        print(f"Sticker reply lookup failed for {customer_key(customer_id)}: {type(exc).__name__}")
+        source = None
+    if source is None:
+        await report("ابتدا روی پیام موردنظر ریپلای کن، سپس دستور «ساخت استیکر» را بفرست.")
+        return
+
+    source_id = getattr(source, "id", None)
+    if bool(getattr(source, "noforwards", False)):
+        await report("این پیام دارای محدودیت محتوای محافظت‌شده است و امکان تبدیل آن وجود ندارد.", source_id)
+        return
+    client = getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None or not client.is_connected():
+        await report("اتصال اکانت سلف فعال نیست. ابتدا اتصال اکانت را بررسی کن.", source_id)
+        return
+
+    max_source_bytes = 16 * 1024 * 1024
+    source_file = getattr(source, "file", None)
+    source_size = getattr(source_file, "size", None) or 0
+    if source_size and int(source_size) > max_source_bytes:
+        await report("حجم رسانه پیام بیشتر از ۱۶ مگابایت است و قابل پردازش نیست.", source_id)
+        return
+    document = getattr(source, "document", None)
+    mime = str(getattr(source_file, "mime_type", None) or getattr(document, "mime_type", None) or "").lower()
+    filename = str(getattr(source_file, "name", None) or "").lower()
+    doc_attrs = getattr(document, "attributes", ()) or ()
+    is_animated = bool(getattr(source, "gif", False)) or mime == "image/gif" or filename.endswith(".gif") or any(
+        type(item).__name__ == "DocumentAttributeAnimated" for item in doc_attrs
+    )
+    is_image = bool(getattr(source, "photo", None)) or (mime.startswith("image/") and not is_animated)
+    message_text = str(getattr(source, "raw_text", "") or "").strip()
+    if not (is_animated or is_image or message_text):
+        await report("محتوای این پیام پشتیبانی نمی‌شود. متن، عکس، استیکر ثابت، ایموجی و GIF قابل پردازش هستند.", source_id)
+        return
+
+    media = None
+    if is_animated or is_image:
+        try:
+            media = await asyncio.wait_for(client.download_media(source, bytes), timeout=45)
+        except asyncio.TimeoutError:
+            await report("دریافت رسانه بیش از حد طول کشید. دوباره تلاش کن.", source_id)
+            return
+        except Exception as exc:
+            print(f"Sticker download failed for {customer_key(customer_id)}: {type(exc).__name__}")
+            await report("رسانه پیام قابل دریافت نیست؛ ممکن است حذف شده یا دسترسی آن محدود باشد.", source_id)
+            return
+        if not media:
+            await report("دریافت رسانه پیام ناموفق بود. پیام دیگری را انتخاب کن.", source_id)
+            return
+        if len(media) > max_source_bytes:
+            await report("حجم رسانه پیام بیشتر از ۱۶ مگابایت است و قابل پردازش نیست.", source_id)
+            return
+
+    sender = None
+    try:
+        sender = await asyncio.wait_for(source.get_sender(), timeout=12)
+    except Exception:
+        pass
+    sender_id = getattr(source, "sender_id", None)
+    if sender is None and sender_id is not None:
+        try:
+            sender = await asyncio.wait_for(client.get_entity(sender_id), timeout=12)
+        except Exception:
+            pass
+    first = str(getattr(sender, "first_name", "") or "").strip() if sender else ""
+    last = str(getattr(sender, "last_name", "") or "").strip() if sender else ""
+    display_name = " ".join(part for part in (first,last) if part)
+    if not display_name:
+        display_name = (
+            str(getattr(source,"post_author","") or "").strip()
+            or (str(getattr(sender,"title","") or "").strip() if sender else "")
+            or (str(getattr(sender,"username","") or "").strip() if sender else "")
+            or (f"کاربر {sender_id}" if sender_id is not None else "کاربر")
+        )
+
+    avatar = None
+    if sender is not None:
+        try:
+            avatar = await asyncio.wait_for(client.download_profile_photo(sender,file=bytes,download_big=False),timeout=12)
+        except Exception:
+            avatar = None
+    if not isinstance(avatar,bytes):
+        avatar = None
+
+    date = getattr(source,"date",None)
+    try:
+        if date is not None and date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        clock = date.astimezone().strftime("%H:%M") if date is not None else datetime.now().astimezone().strftime("%H:%M")
+    except Exception:
+        clock = ""
+    seed = str(sender_id or getattr(sender,"id",None) or display_name)
+
+    try:
+        from telethon.tl.types import (
+            DocumentAttributeFilename, DocumentAttributeImageSize, DocumentAttributeSticker,
+            DocumentAttributeVideo, InputStickerSetEmpty,
+        )
+        if is_animated:
+            payload = await asyncio.to_thread(render_video_sticker,bytes(media),display_name,clock,avatar,message_text,seed)
+            mime_type, file_name, sticker_kind = "video/webm","salf1-sticker.webm","video"
+            attrs = [
+                DocumentAttributeFilename(file_name),
+                DocumentAttributeVideo(duration=3,w=512,h=512,round_message=False,supports_streaming=False,nosound=True),
+                DocumentAttributeSticker(alt="🙂",stickerset=InputStickerSetEmpty()),
+            ]
+        else:
+            payload = await asyncio.to_thread(render_static_sticker,display_name,clock,message_text,avatar,bytes(media) if media else None,seed)
+            width,height = static_sticker_dimensions(payload)
+            mime_type, file_name, sticker_kind = "image/webp","salf1-sticker.webp","static"
+            attrs = [
+                DocumentAttributeFilename(file_name),
+                DocumentAttributeImageSize(w=width,h=height),
+                DocumentAttributeSticker(alt="🙂",stickerset=InputStickerSetEmpty()),
+            ]
+    except StickerRenderError as exc:
+        errors = {
+            "unsupported_content":"محتوای این پیام برای ساخت استیکر پشتیبانی نمی‌شود.",
+            "invalid_image":"تصویر پیام خراب یا بیش از اندازه بزرگ است.",
+            "text_too_long":"متن پیام برای قالب استیکر طولانی است؛ یک پیام کوتاه‌تر را انتخاب کن.",
+            "output_too_large":"حجم استیکر ساخته‌شده از حد مجاز تلگرام بیشتر است.",
+            "media_too_large":"حجم GIF برای تبدیل به استیکر بیش از حد مجاز است.",
+            "video_encoder_unavailable":"مبدل استیکر متحرک روی سرور در دسترس نیست.",
+            "video_encode_timeout":"تبدیل GIF بیش از حد طول کشید؛ یک GIF کوتاه‌تر انتخاب کن.",
+            "video_output_too_large":"حجم GIF برای ارسال به‌صورت استیکر متحرک زیاد است.",
+        }
+        await report(errors.get(exc.code,"ساخت استیکر انجام نشد. دوباره تلاش کن."),source_id)
+        return
+    except Exception as exc:
+        print(f"Sticker rendering failed for {customer_key(customer_id)}: {type(exc).__name__}")
+        await report("ساخت استیکر انجام نشد. دوباره تلاش کن.",source_id)
+        return
+
+    try:
+        await client.send_file(int(chat_id),payload,force_document=True,mime_type=mime_type,
+            attributes=attrs,reply_to=source_id,caption=None,allow_cache=False,silent=False)
+        print({"type":"telegram.sticker.created","customer":customer_key(customer_id),
+            "chat_id":int(chat_id),"source_message_id":source_id,
+            "sticker_type":sticker_kind,"bytes":len(payload)})
+    except FloodWaitError as exc:
+        seconds = max(1,int(getattr(exc,"seconds",1) or 1))
+        await report(f"تلگرام موقتاً ارسال رسانه را محدود کرده است. حدود {seconds} ثانیه بعد دوباره تلاش کن.",source_id)
+    except Exception as exc:
+        print(f"Sticker send failed for {customer_key(customer_id)}: {type(exc).__name__}")
+        await report("استیکر ساخته شد، اما ارسال آن ناموفق بود. کمی بعد دوباره تلاش کن.",source_id)
 async def handle_self_command(event, customer_id: str, text: str):
     # Self-account commands are intentionally slashless.
     if text.lstrip().startswith("/"):
@@ -3187,6 +3348,10 @@ async def handle_self_command(event, customer_id: str, text: str):
         is_self_author = is_self_author or int(sender_id) == int(customer_id)
     if not is_self_author:
         return False
+
+    if normalized in STICKER_COMMAND_ALIASES:
+        await handle_sticker_command(event, customer_id)
+        return True
 
     if await handle_presence_input_state(user_id, int(chat["id"]), text):
         return True
