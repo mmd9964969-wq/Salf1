@@ -16,6 +16,10 @@ RUN apt-get update \
        build-essential \
        libffi-dev \
        libssl-dev \
+       ffmpeg \
+       fonts-dejavu-core \
+       fonts-noto-core \
+       fonts-noto-color-emoji \
        tini \
     && rm -rf /var/lib/apt/lists/*
 
