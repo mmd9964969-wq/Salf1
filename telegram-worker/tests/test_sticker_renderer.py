@@ -53,8 +53,8 @@ class StickerRendererTests(unittest.TestCase):
         data=render_static_sticker("Aizen", "22:25", "سلام", sender_seed="123")
         with Image.open(io.BytesIO(data)) as image:
             center_y = image.height // 2
-            upper = image.getpixel((180, center_y - 18))[:3]
-            lower = image.getpixel((180, center_y + 18))[:3]
+            upper = image.getpixel((195, center_y - 18))[:3]
+            lower = image.getpixel((195, center_y + 18))[:3]
             self.assertNotEqual(upper, lower)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
