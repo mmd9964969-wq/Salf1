@@ -105,8 +105,9 @@ def _avatar(
     seed: str,
     x: int,
     y: int,
-    size: int = 58,
+    size: int = 78,
 ) -> None:
+    """Circular native avatar crop; deliberately no white border or ring."""
     scale = canvas.width / SIZE
     px, py, diameter = round(x*scale), round(y*scale), round(size*scale)
     face = None
@@ -135,21 +136,16 @@ def _avatar(
             initial, font=font, fill="white"
         )
 
+    # Restrained violet ambient glow only. No drawn white profile outline.
     halo = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     ImageDraw.Draw(halo).ellipse(
-        (px-3*scale, py-3*scale, px+diameter+3*scale, py+diameter+3*scale),
-        fill=(220, 205, 247, 44)
+        (px-2*scale, py-2*scale, px+diameter+2*scale, py+diameter+2*scale),
+        fill=(184, 155, 235, 26)
     )
-    canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(6*scale)))
+    canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(7*scale)))
     mask = Image.new("L", (diameter, diameter), 0)
     ImageDraw.Draw(mask).ellipse((0, 0, diameter-1, diameter-1), fill=255)
     canvas.paste(face.convert("RGBA"), (px, py), mask)
-    draw = ImageDraw.Draw(canvas)
-    draw.ellipse(
-        (px, py, px+diameter-1, py+diameter-1),
-        outline=(255, 253, 255, 252), width=max(2, round(2.2*scale))
-    )
-
 
 def _glass_panel(
     canvas: Image.Image,
@@ -278,14 +274,14 @@ def _header(
     safe_name = " ".join(str(name or "کاربر").split())[:34] or "کاربر"
     clock = str(clock or "")
     rtl = _rtl(safe_name)
-    name_font = _font(round(18*scale), bold=True, rtl=rtl, italic=True)
+    name_font = _font(round(20*scale), bold=True, rtl=rtl, italic=True)
     time_font = (
-        ImageFont.truetype(FONT_TIME, round(16*scale))
-        if os.path.isfile(FONT_TIME) else _font(round(16*scale))
+        ImageFont.truetype(FONT_TIME, round(17*scale))
+        if os.path.isfile(FONT_TIME) else _font(round(17*scale))
     )
-    y = round((top+12)*scale)
+    y = round((top+14)*scale)
     left_px, right_px = round(left*scale), round(right*scale)
-    margin = round(18*scale)
+    margin = round(20*scale)
     if rtl:
         time_width = draw.textlength(clock, font=time_font)
         name_width = _width(draw, safe_name, name_font, True)
@@ -297,26 +293,26 @@ def _header(
             )
         else:
             draw.text((name_x, y), safe_name, font=name_font, fill=(166, 198, 250, 255))
-        clock_x = name_x-round(10*scale)-time_width
+        clock_x = name_x-round(11*scale)-time_width
         draw.text((clock_x, y+round(1*scale)), clock,
                   font=time_font, fill=(225, 219, 239, 255))
         _draw_header_ornament(
-            draw, round(clock_x-round(18*scale)), y+round(3*scale), scale
+            draw, round(clock_x-round(19*scale)), y+round(3*scale), scale
         )
         return
 
     x = left_px+margin
     draw.text((x, y), "–", font=name_font, fill=(166, 198, 250, 255))
-    x += draw.textlength("–", font=name_font)+round(5*scale)
+    x += draw.textlength("–", font=name_font)+round(6*scale)
     name_width = _draw_tracked(
         draw, (x, y), safe_name, name_font,
-        (166, 198, 250, 255), tracking=1.35*scale
+        (166, 198, 250, 255), tracking=2.0*scale
     )
-    x += name_width+round(9*scale)
+    x += name_width+round(10*scale)
     draw.text((x, y+round(1*scale)), clock,
               font=time_font, fill=(225, 219, 239, 255))
-    x += draw.textlength(clock, font=time_font)+round(8*scale)
-    _draw_header_ornament(draw, round(x), y+round(3*scale), scale)
+    x += draw.textlength(clock, font=time_font)+round(9*scale)
+    _draw_header_ornament(draw, round(x), y+round(3*scale))
 
 def _rounded(image: Image.Image) -> Image.Image:
     image = image.convert("RGBA")
@@ -353,7 +349,7 @@ def render_static_sticker(
     media_bytes: bytes | None = None,
     sender_seed: str = "",
 ) -> bytes:
-    """Render a crisp, compact iOS-inspired message card using 3x supersampling."""
+    """Render a larger, more balanced iOS-style chat card with crisp type."""
     text = str(text or "").strip()
     if len(text) > MAX_TEXT_CHARS:
         raise StickerRenderError("text_too_long")
@@ -370,7 +366,7 @@ def render_static_sticker(
                 if source.width*source.height > MAX_IMAGE_PIXELS:
                     raise StickerRenderError("invalid_image")
                 media = ImageOps.exif_transpose(source).convert("RGBA")
-                ratio = min(374/media.width, 210/media.height, 1.0)
+                ratio = min(360/media.width, 190/media.height, 1.0)
                 media_base_size = (
                     max(1, round(media.width*ratio)),
                     max(1, round(media.height*ratio))
@@ -390,12 +386,12 @@ def render_static_sticker(
     selected_font = None
     emoji_bounds = None
     lines: list[str] = []
-    body_size = 29
-    line_height = 34
-    content_limit = 374
+    body_size = 34
+    line_height = 42
+    content_limit = 410
 
     if is_emoji and os.path.isfile(FONT_EMOJI):
-        for size in (112, 104, 96, 88, 80):
+        for size in (120, 112, 104, 96, 88):
             try:
                 candidate = ImageFont.truetype(FONT_EMOJI, size)
                 bounds = probe_draw.textbbox(
@@ -403,22 +399,22 @@ def render_static_sticker(
                 )
             except (OSError, TypeError, ValueError):
                 break
-            if bounds[2]-bounds[0] <= content_limit and bounds[3]-bounds[1] <= 156:
+            if bounds[2]-bounds[0] <= content_limit and bounds[3]-bounds[1] <= 164:
                 selected_font, emoji_bounds, body_size = candidate, bounds, size
-                line_height = bounds[3]-bounds[1]+6
+                line_height = bounds[3]-bounds[1]+8
                 break
         if selected_font is None:
             is_emoji = False
 
     if text and not is_emoji:
-        # Keep Persian glyphs large enough to retain their counters and dots on a phone.
-        for size in (30, 29, 28, 27, 26, 25):
+        # Larger native-size glyphs keep Persian dots and joins readable after Telegram scaling.
+        for size in (34, 33, 32, 31, 30, 29):
             candidate = _font(size, rtl=rtl)
             candidate_lines = _wrap(probe_draw, text, candidate, content_limit, rtl)
-            candidate_line_height = size+7
+            candidate_line_height = size+8
             max_lines = 4 if media is not None else 5
             if (len(candidate_lines) <= max_lines
-                    and candidate_line_height*len(candidate_lines) <= 210):
+                    and candidate_line_height*len(candidate_lines) <= 228):
                 selected_font = candidate
                 lines = candidate_lines
                 body_size = size
@@ -432,21 +428,25 @@ def render_static_sticker(
         default=0.0
     )
 
-    header_font = _font(18, bold=True, rtl=_rtl(name), italic=True)
+    header_font = _font(20, bold=True, rtl=_rtl(name), italic=True)
     header_name_width = _width(
         probe_draw, str(name or "کاربر")[:34], header_font, _rtl(name)
     )
     header_time_font = (
-        ImageFont.truetype(FONT_TIME, 16)
-        if os.path.isfile(FONT_TIME) else _font(16)
+        ImageFont.truetype(FONT_TIME, 17)
+        if os.path.isfile(FONT_TIME) else _font(17)
     )
     header_width = (
-        header_name_width + probe_draw.textlength(str(clock or ""), font=header_time_font) + 60
+        header_name_width + probe_draw.textlength(str(clock or ""), font=header_time_font) + 72
     )
     media_width = media_base_size[0] if media else 0
     content_width = max(line_width, media_width, header_width)
-    bubble_width = max(210, min(430, int(math.ceil(content_width+54))))
-    inner_width = bubble_width-48
+
+    # Keep a generous iOS-like bubble while reserving space for the larger avatar.
+    avatar_size = 78
+    avatar_gap = 12
+    bubble_width = max(250, min(400, int(math.ceil(content_width+82))))
+    inner_width = bubble_width-54
 
     if text and not is_emoji and selected_font:
         lines = _wrap(probe_draw, text, selected_font, inner_width, rtl)
@@ -463,16 +463,14 @@ def render_static_sticker(
         else (line_height if is_emoji and selected_font else 0)
     )
     media_height = media_base_size[1] if media else 0
-    media_gap = 10 if media is not None and text else 0
-    body_gap = 9 if (text_height or media_height) else 0
-    header_height = 22
-    bubble_height = 14+header_height+body_gap+media_height+media_gap+text_height+15
-    bubble_height = max(82, bubble_height)
+    media_gap = 12 if media is not None and text else 0
+    header_height = 30
+    body_gap = 12 if (text_height or media_height) else 0
+    bubble_height = 18+header_height+body_gap+media_height+media_gap+text_height+20
+    bubble_height = max(116, bubble_height)
 
-    avatar_size = 58
-    avatar_gap = 10
     group_width = avatar_size+avatar_gap+bubble_width
-    canvas_height = max(154, bubble_height+48)
+    canvas_height = max(194, bubble_height+58)
     group_left = (SIZE-group_width)//2
     bubble_left = group_left+avatar_size+avatar_gap
     bubble_top = (canvas_height-bubble_height)//2
@@ -481,34 +479,50 @@ def render_static_sticker(
 
     canvas = Image.new("RGBA", (SIZE*scale, canvas_height*scale), (0, 0, 0, 0))
 
+    # Diffused violet bloom behind the full profile + chat card group.
     glow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     ImageDraw.Draw(glow).rounded_rectangle(
         (
             (bubble_left-5)*scale, (bubble_top-5)*scale,
             (bubble_right+5)*scale, (bubble_bottom+5)*scale
         ),
-        radius=round(26*scale), fill=(157, 119, 223, 52)
+        radius=round(28*scale), fill=(163, 128, 226, 64)
     )
-    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(13*scale)))
+    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(15*scale)))
 
     shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     ImageDraw.Draw(shadow).rounded_rectangle(
         (
-            (bubble_left+1)*scale, (bubble_top+5)*scale,
-            (bubble_right+1)*scale, (bubble_bottom+5)*scale
+            (bubble_left+1)*scale, (bubble_top+6)*scale,
+            (bubble_right+1)*scale, (bubble_bottom+6)*scale
         ),
-        radius=round(22*scale), fill=(2, 1, 10, 112)
+        radius=round(24*scale), fill=(2, 1, 10, 124)
     )
-    canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(8*scale)))
+    canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(9*scale)))
 
-    _glass_panel(canvas, (bubble_left, bubble_top, bubble_right, bubble_bottom), radius=22)
+    _glass_panel(canvas, (bubble_left, bubble_top, bubble_right, bubble_bottom), radius=24)
+
+    # Small integrated lower-left tail, as in a native incoming message bubble.
+    tail = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    td = ImageDraw.Draw(tail)
+    x0, y0 = bubble_left*scale, bubble_top*scale
+    bw, bh = bubble_width*scale, bubble_height*scale
+    td.polygon(
+        (
+            (x0+2*scale, y0+bh-round(34*scale)),
+            (x0-round(13*scale), y0+bh-round(12*scale)),
+            (x0+round(29*scale), y0+bh-round(15*scale)),
+        ),
+        fill=(51, 41, 69, 248)
+    )
+    canvas.alpha_composite(tail)
     _header(canvas, name, clock, bubble_top, bubble_left, bubble_right)
 
-    body_y = bubble_top+14+header_height+body_gap
+    body_y = bubble_top+18+header_height+body_gap
     if media is not None:
         media_mask = Image.new("L", media.size, 0)
         ImageDraw.Draw(media_mask).rounded_rectangle(
-            (0, 0, media.width-1, media.height-1), radius=round(14*scale), fill=255
+            (0, 0, media.width-1, media.height-1), radius=round(16*scale), fill=255
         )
         media.putalpha(media_mask)
         media_x = bubble_left+(bubble_width-media_base_size[0])//2
@@ -527,13 +541,13 @@ def render_static_sticker(
         )
     elif lines and selected_font:
         body_font = _font(body_size*scale, rtl=rtl)
-        body_x = bubble_right-24 if rtl else bubble_left+24
+        body_x = bubble_right-27 if rtl else bubble_left+27
         kwargs = {}
         if rtl and features.check("raqm"):
             kwargs = {"direction": "rtl", "language": "fa"}
         draw.multiline_text(
             (body_x*scale, body_y*scale), "\n".join(lines), font=body_font,
-            fill=(255, 253, 255, 255), spacing=round(4*scale),
+            fill=(255, 254, 255, 255), spacing=round(5*scale),
             align="right" if rtl else "left",
             anchor="ra" if rtl else "la",
             **kwargs
@@ -542,10 +556,7 @@ def render_static_sticker(
     avatar_top = bubble_top+(bubble_height-avatar_size)//2
     _avatar(canvas, avatar_bytes, name, sender_seed, group_left, avatar_top, size=avatar_size)
 
-    # Downsample once from 3x with Lanczos; every glyph edge and curve is anti-aliased.
-    final = canvas.resize(
-        (SIZE, canvas_height), Image.Resampling.LANCZOS
-    )
+    final = canvas.resize((SIZE, canvas_height), Image.Resampling.LANCZOS)
     return _to_webp(final)
 
 def _png(image: Image.Image) -> bytes:
