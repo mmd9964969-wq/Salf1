@@ -9,10 +9,12 @@ MAX_STATIC_BYTES = 512 * 1024
 MAX_VIDEO_BYTES = 256 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
 MAX_TEXT_CHARS = 650
-FONT_LATIN = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-FONT_LATIN_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-FONT_ARABIC = "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"
-FONT_ARABIC_BOLD = "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf"
+FONT_LATIN = "/usr/share/fonts/opentype/inter/InterDisplay-Regular.otf"
+FONT_LATIN_BOLD = "/usr/share/fonts/opentype/inter/InterDisplay-SemiBold.otf"
+FONT_LATIN_ITALIC = "/usr/share/fonts/opentype/inter/InterDisplay-SemiBoldItalic.otf"
+FONT_TIME = "/usr/share/fonts/opentype/inter/Inter-Medium.otf"
+FONT_ARABIC = "/usr/share/fonts/truetype/noto/NotoSansArabicUI-Regular.ttf"
+FONT_ARABIC_BOLD = "/usr/share/fonts/truetype/noto/NotoSansArabicUI-Bold.ttf"
 FONT_EMOJI = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
 
 class StickerRenderError(ValueError):
@@ -23,9 +25,11 @@ class StickerRenderError(ValueError):
 def _rtl(text: str) -> bool:
     return any("\u0590" <= char <= "\u08ff" for char in str(text or ""))
 
-def _font(size: int, bold: bool = False, rtl: bool = False):
+def _font(size: int, bold: bool = False, rtl: bool = False, italic: bool = False):
     if rtl:
-        candidates = (FONT_ARABIC_BOLD, FONT_LATIN_BOLD) if bold else (FONT_ARABIC, FONT_LATIN)
+        candidates = (FONT_ARABIC_BOLD, FONT_ARABIC) if bold else (FONT_ARABIC, FONT_LATIN)
+    elif italic and os.path.isfile(FONT_LATIN_ITALIC):
+        candidates = (FONT_LATIN_ITALIC, FONT_LATIN_BOLD, FONT_LATIN)
     else:
         candidates = (FONT_LATIN_BOLD,) if bold else (FONT_LATIN,)
     layout = ImageFont.Layout.RAQM if features.check("raqm") else ImageFont.Layout.BASIC
@@ -94,81 +98,166 @@ def _emoji_only(text: str) -> bool:
         return False
     return True
 
-def _avatar(canvas: Image.Image, data: bytes | None, name: str, seed: str, top: int) -> None:
-    size, x, y = 72, 20, top + 15
+def _avatar(
+    canvas: Image.Image,
+    data: bytes | None,
+    name: str,
+    seed: str,
+    x: int,
+    y: int,
+    size: int = 44,
+) -> None:
     face = None
     if data:
         try:
             with Image.open(io.BytesIO(data)) as source:
                 if source.width * source.height <= MAX_IMAGE_PIXELS:
-                    face = ImageOps.fit(source.convert("RGB"), (size, size),
-                        method=Image.Resampling.LANCZOS, centering=(0.5, 0.42))
+                    face = ImageOps.fit(
+                        source.convert("RGB"), (size, size),
+                        method=Image.Resampling.LANCZOS, centering=(0.5, 0.42)
+                    )
         except Exception:
             face = None
     if face is None:
         digest = hashlib.sha256(str(seed or name).encode("utf-8", "ignore")).digest()
-        face = Image.new("RGB", (size, size), (54 + digest[0] % 90, 48 + digest[1] % 80, 68 + digest[2] % 90))
+        face = Image.new(
+            "RGB", (size, size),
+            (54 + digest[0] % 90, 48 + digest[1] % 80, 68 + digest[2] % 90)
+        )
         draw = ImageDraw.Draw(face)
         initial = next((ch for ch in str(name) if ch.isalnum()), "?")
-        font = _font(34, bold=True, rtl=_rtl(initial))
+        font = _font(max(18, size // 2), bold=True, rtl=_rtl(initial))
         bounds = draw.textbbox((0, 0), initial, font=font)
-        draw.text(((size - (bounds[2]-bounds[0]))/2, (size-(bounds[3]-bounds[1]))/2-bounds[1]),
-                  initial, font=font, fill="white")
+        draw.text(
+            ((size - (bounds[2]-bounds[0]))/2, (size-(bounds[3]-bounds[1]))/2-bounds[1]),
+            initial, font=font, fill="white"
+        )
+
+    # Soft outer rim and a crisp white profile ring, matching the reference.
+    halo = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ImageDraw.Draw(halo).ellipse((x-2, y-2, x+size+2, y+size+2), fill=(225, 214, 242, 35))
+    canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(5)))
     mask = Image.new("L", (size, size), 0)
     ImageDraw.Draw(mask).ellipse((0, 0, size-1, size-1), fill=255)
     canvas.paste(face.convert("RGBA"), (x, y), mask)
-    ImageDraw.Draw(canvas).ellipse((x, y, x+size-1, y+size-1), outline=(255,255,255,215), width=3)
+    ImageDraw.Draw(canvas).ellipse(
+        (x, y, x+size-1, y+size-1), outline=(250, 248, 253, 238), width=2
+    )
 
-def _glass_panel(canvas: Image.Image, box: tuple[int, int, int, int], radius: int = 28) -> None:
-    """Paint a restrained iOS-style glass surface without adding an opaque canvas."""
+
+def _glass_panel(
+    canvas: Image.Image,
+    box: tuple[int, int, int, int],
+    radius: int = 20,
+) -> None:
+    """Render a translucent plum glass panel with a soft specular reflection."""
     left, top, right, bottom = box
     width, height = right-left+1, bottom-top+1
-    layer = Image.new("RGBA", (width, height))
-    pixels = layer.load()
-    top_color = (59, 49, 77)
-    middle_color = (49, 41, 62)
-    bottom_color = (42, 35, 54)
-    split = max(1, (height-1)//2)
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    gradient = ImageDraw.Draw(layer)
+    stops = ((66, 55, 83), (52, 43, 69), (43, 35, 57))
     for y in range(height):
-        if y <= split:
-            ratio = y / split
-            start, end = top_color, middle_color
+        point = y / max(1, height-1)
+        if point < 0.52:
+            ratio = point / 0.52
+            start, end = stops[0], stops[1]
         else:
-            ratio = (y-split) / max(1, height-1-split)
-            start, end = middle_color, bottom_color
+            ratio = (point-0.52) / 0.48
+            start, end = stops[1], stops[2]
         color = tuple(round(start[i] + (end[i]-start[i])*ratio) for i in range(3))
-        for x in range(width):
-            pixels[x, y] = (*color, 255)
+        gradient.line((0, y, width, y), fill=(*color, 232))
+
     mask = Image.new("L", (width, height), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, width-1, height-1), radius=radius, fill=255)
-    layer.putalpha(mask)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        (0, 0, width-1, height-1), radius=radius, fill=255
+    )
+    layer.putalpha(ImageChops.multiply(layer.getchannel("A"), mask) if False else mask)
     canvas.alpha_composite(layer, (left, top))
+
+    # Blurred highlight trapped inside the glass surface.
+    reflection = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(reflection)
+    rd.ellipse((8, -8, int(width*0.72), 22), fill=(218, 198, 244, 24))
+    rd.line((18, 2, width-18, 2), fill=(250, 244, 255, 58), width=1)
+    reflection.putalpha(ImageChops.multiply(reflection.getchannel("A"), mask) if False else reflection.getchannel("A"))
+    canvas.alpha_composite(reflection.filter(ImageFilter.GaussianBlur(5)), (left, top))
+
     draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle(box, radius=radius, outline=(145, 128, 169, 210), width=2)
-    draw.line((left+24, top+2, right-24, top+2), fill=(246, 239, 255, 58), width=1)
+    draw.rounded_rectangle(
+        box, radius=radius, outline=(160, 143, 187, 200), width=1
+    )
+    draw.line(
+        (left+22, top+2, right-22, top+2),
+        fill=(246, 239, 255, 52), width=1
+    )
 
 
-def _header(canvas: Image.Image, name: str, clock: str, avatar: bytes | None, seed: str, top: int) -> None:
-    _avatar(canvas, avatar, name, seed, top)
+def _draw_tracked(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[float, float],
+    value: str,
+    font: ImageFont.FreeTypeFont,
+    fill,
+    tracking: float = 1.15,
+) -> float:
+    x, y = xy
+    start = x
+    for char in value:
+        draw.text((round(x), y), char, font=font, fill=fill)
+        x += draw.textlength(char, font=font) + tracking
+    return max(0.0, x-start-tracking)
+
+
+def _draw_header_ornament(draw: ImageDraw.ImageDraw, x: int, y: int) -> None:
+    """Small hand-drawn wing mark; avoids platform-dependent missing glyphs."""
+    color = (220, 213, 235, 235)
+    draw.line((x, y+5, x+4, y, x+8, y+3), fill=color, width=1)
+    draw.line((x+3, y+6, x+7, y+2, x+11, y+4), fill=color, width=1)
+    draw.line((x+5, y+7, x+8, y+5, x+11, y+6), fill=color, width=1)
+
+
+def _header(
+    canvas: Image.Image,
+    name: str,
+    clock: str,
+    top: int,
+    left: int,
+    right: int,
+) -> None:
     draw = ImageDraw.Draw(canvas)
     safe_name = " ".join(str(name or "کاربر").split())[:34] or "کاربر"
-    is_rtl = _rtl(safe_name)
-    name_font = _font(19, bold=True, rtl=is_rtl)
-    time_font = _font(16)
     clock = str(clock or "")
-    tw = draw.textlength(clock, font=time_font)
-    name_right = 474 - tw - 14
-    max_name_width = max(72, name_right - 124)
-    while safe_name and _width(draw, safe_name, name_font, is_rtl) > max_name_width:
-        safe_name = safe_name[:-2].rstrip() + "…"
-    name_width = _width(draw, safe_name, name_font, is_rtl)
-    name_x = int(name_right-name_width) if is_rtl else 124
-    try:
-        draw.text((name_x, top+19), safe_name, font=name_font, fill=(225, 214, 242, 255),
-                  direction="rtl" if is_rtl else "ltr", language="fa" if is_rtl else None)
-    except (TypeError, ValueError):
-        draw.text((name_x, top+19), safe_name, font=name_font, fill=(225, 214, 242, 255))
-    draw.text((474-tw, top+22), clock, font=time_font, fill=(190, 178, 210, 255))
+    rtl = _rtl(safe_name)
+    name_font = _font(14, bold=True, rtl=rtl, italic=True)
+    time_font = ImageFont.truetype(FONT_TIME, 13) if os.path.isfile(FONT_TIME) else _font(13)
+    y = top + 8
+
+    if rtl:
+        time_width = draw.textlength(clock, font=time_font)
+        name_width = _width(draw, safe_name, name_font, True)
+        draw.text(
+            (right-14-name_width, y), safe_name, font=name_font,
+            fill=(157, 188, 239, 255), direction="rtl",
+            language="fa" if features.check("raqm") else None,
+        )
+        draw.text(
+            (right-14-name_width-7-time_width, y+1), clock,
+            font=time_font, fill=(211, 203, 226, 255)
+        )
+        _draw_header_ornament(draw, right-14-name_width-7-time_width-16, y+2)
+        return
+
+    x = left + 14
+    draw.text((x, y), "–", font=name_font, fill=(151, 183, 238, 255))
+    x += draw.textlength("–", font=name_font) + 3
+    name_width = _draw_tracked(
+        draw, (x, y), safe_name, name_font,
+        (151, 183, 238, 255), tracking=1.15
+    )
+    x += name_width + 6
+    draw.text((x, y+1), clock, font=time_font, fill=(211, 203, 226, 255))
+    x += draw.textlength(clock, font=time_font) + 5
+    _draw_header_ornament(draw, int(x), y+2)
 
 def _rounded(image: Image.Image) -> Image.Image:
     image = image.convert("RGBA")
@@ -190,16 +279,21 @@ def _to_webp(image: Image.Image) -> bytes:
             return payload
     raise StickerRenderError("output_too_large")
 
-def render_static_sticker(name: str, clock: str, text: str = "",
-                          avatar_bytes: bytes | None = None,
-                          media_bytes: bytes | None = None, sender_seed: str = "") -> bytes:
+def render_static_sticker(
+    name: str,
+    clock: str,
+    text: str = "",
+    avatar_bytes: bytes | None = None,
+    media_bytes: bytes | None = None,
+    sender_seed: str = "",
+) -> bytes:
+    """Create a compact Telegram message sticker in the reference iOS-glass style."""
     text = str(text or "").strip()
     if len(text) > MAX_TEXT_CHARS:
         raise StickerRenderError("text_too_long")
     if not text and not media_bytes:
         raise StickerRenderError("unsupported_content")
-    left, right = 104, 494
-    content_width = right-left-44
+
     rtl = _rtl(text)
     media = None
     if media_bytes:
@@ -208,73 +302,151 @@ def render_static_sticker(name: str, clock: str, text: str = "",
                 if source.width * source.height > MAX_IMAGE_PIXELS:
                     raise StickerRenderError("invalid_image")
                 media = ImageOps.exif_transpose(source).convert("RGBA")
-                media.thumbnail((content_width, 228), Image.Resampling.LANCZOS)
+                media.thumbnail((318, 178), Image.Resampling.LANCZOS)
         except StickerRenderError:
             raise
         except Exception as exc:
             raise StickerRenderError("invalid_image") from exc
 
-    lines, selected_font, body_size, line_height = [], None, 27, 0
-    is_emoji, emoji_bounds = bool(text and _emoji_only(text)), None
-    probe = Image.new("RGBA", (SIZE, SIZE), (0,0,0,0))
+    probe = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
     probe_draw = ImageDraw.Draw(probe)
+    is_emoji = bool(text and _emoji_only(text))
+    selected_font = None
+    emoji_bounds = None
+    lines: list[str] = []
+    body_size = 22
+    line_height = 26
+    content_limit = 318
+
     if is_emoji and os.path.isfile(FONT_EMOJI):
-        for size in (109, 96, 84, 72):
+        for size in (104, 96, 88, 80, 72):
             try:
                 candidate = ImageFont.truetype(FONT_EMOJI, size)
-                bounds = probe_draw.textbbox((0,0), text, font=candidate, embedded_color=True)
+                bounds = probe_draw.textbbox(
+                    (0, 0), text, font=candidate, embedded_color=True
+                )
             except (OSError, TypeError, ValueError):
                 break
-            if bounds[2]-bounds[0] <= content_width and bounds[3]-bounds[1] <= 150:
+            if bounds[2]-bounds[0] <= content_limit and bounds[3]-bounds[1] <= 150:
                 selected_font, emoji_bounds, body_size = candidate, bounds, size
-                line_height = bounds[3]-bounds[1]+8
+                line_height = bounds[3]-bounds[1]+4
                 break
         if selected_font is None:
             is_emoji = False
+
     if text and not is_emoji:
-        for size in (27,25,23,21,19,17):
+        for size in (22, 21, 20, 19, 18):
             candidate = _font(size, rtl=rtl)
-            candidate_lines = _wrap(probe_draw, text, candidate, content_width, rtl)
-            candidate_height = size+10
-            max_lines = 3 if media is not None else 9
-            if len(candidate_lines) <= max_lines and candidate_height*len(candidate_lines) <= 240:
-                selected_font, lines, body_size, line_height = candidate, candidate_lines, size, candidate_height
+            candidate_lines = _wrap(
+                probe_draw, text, candidate, content_limit, rtl
+            )
+            candidate_line_height = size + 4
+            max_lines = 4 if media is not None else 5
+            if len(candidate_lines) <= max_lines and candidate_line_height*len(candidate_lines) <= 190:
+                selected_font = candidate
+                lines = candidate_lines
+                body_size = size
+                line_height = candidate_line_height
                 break
         if selected_font is None:
             raise StickerRenderError("text_too_long")
 
-    text_height = line_height if is_emoji else len(lines)*line_height
+    line_width = 0.0
+    if lines and selected_font:
+        line_width = max(
+            _width(probe_draw, line, selected_font, rtl) for line in lines
+        )
+
+    # Calculate a content-sized bubble instead of stretching it across the canvas.
+    header_font = _font(14, bold=True, rtl=_rtl(name), italic=True)
+    time_font = ImageFont.truetype(FONT_TIME, 13) if os.path.isfile(FONT_TIME) else _font(13)
+    header_name_width = _width(probe_draw, str(name or "کاربر")[:34], header_font, _rtl(name))
+    header_width = header_name_width + probe_draw.textlength(str(clock or ""), font=time_font) + 42
+    media_width = media.width if media else 0
+    content_width = max(line_width, media_width, header_width)
+    bubble_width = max(190, min(350, int(math.ceil(content_width + 30))))
+    inner_width = bubble_width - 30
+
+    # Re-wrap against the actual bubble width, then measure the final height.
+    if text and not is_emoji and selected_font:
+        lines = _wrap(probe_draw, text, selected_font, inner_width, rtl)
+        if len(lines) > (4 if media is not None else 5):
+            raise StickerRenderError("text_too_long")
+        line_width = max(
+            _width(probe_draw, line, selected_font, rtl) for line in lines
+        )
+    elif is_emoji and selected_font and emoji_bounds:
+        line_width = emoji_bounds[2]-emoji_bounds[0]
+
+    text_height = (
+        line_height * len(lines) if lines
+        else (line_height if is_emoji and selected_font else 0)
+    )
     media_height = media.height if media else 0
-    gap = 14 if media and text else 0
-    body_height = media_height+gap+text_height
-    bubble_height = max(120, 20+27+14+body_height+22)
-    canvas_height = max(220, min(SIZE, bubble_height+48))
-    top = (canvas_height-bubble_height)//2
-    canvas = Image.new("RGBA", (SIZE,canvas_height), (0,0,0,0))
-    shadow = Image.new("RGBA", canvas.size, (0,0,0,0))
-    ImageDraw.Draw(shadow).rounded_rectangle((left+2,top+6,right+2,top+bubble_height+6),
-        radius=28, fill=(0,0,0,100))
-    canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(9)))
-    _glass_panel(canvas, (left, top, right, top+bubble_height), radius=28)
-    _header(canvas, name, clock, avatar_bytes, sender_seed, top)
-    y = top+68
+    media_gap = 7 if media is not None and text else 0
+    content_gap = 4 if (text_height and (media_height or True)) else 0
+    bubble_height = 11 + 16 + content_gap + media_height + media_gap + text_height + 11
+    bubble_height = max(62, bubble_height)
+    avatar_size = 44
+    avatar_gap = 8
+    group_width = avatar_size + avatar_gap + bubble_width
+    canvas_height = max(126, bubble_height + 46)
+    group_left = (SIZE-group_width)//2
+    bubble_left = group_left + avatar_size + avatar_gap
+    bubble_top = (canvas_height-bubble_height)//2
+    bubble_right = bubble_left + bubble_width
+    bubble_bottom = bubble_top + bubble_height
+
+    canvas = Image.new("RGBA", (SIZE, canvas_height), (0, 0, 0, 0))
+
+    # Low-opacity lavender bloom and a soft drop shadow create the glass depth.
+    glow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ImageDraw.Draw(glow).rounded_rectangle(
+        (bubble_left-5, bubble_top-5, bubble_right+5, bubble_bottom+5),
+        radius=23, fill=(164, 125, 216, 32)
+    )
+    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(12)))
+    shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        (bubble_left+1, bubble_top+4, bubble_right+1, bubble_bottom+4),
+        radius=20, fill=(4, 2, 12, 105)
+    )
+    canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(7)))
+
+    _glass_panel(canvas, (bubble_left, bubble_top, bubble_right, bubble_bottom), radius=20)
+    _header(canvas, name, clock, bubble_top, bubble_left, bubble_right)
+
+    body_y = bubble_top + 11 + 16 + content_gap
     if media is not None:
         media = _rounded(media)
-        canvas.alpha_composite(media, (left+(right-left-media.width)//2, y))
-        y += media.height+gap
+        media_x = bubble_left + (bubble_width-media.width)//2
+        canvas.alpha_composite(media, (media_x, body_y))
+        body_y += media.height + media_gap
+
     draw = ImageDraw.Draw(canvas)
     if is_emoji and selected_font and emoji_bounds:
         emoji_width = emoji_bounds[2]-emoji_bounds[0]
-        x = left+(right-left-emoji_width)//2-emoji_bounds[0]
-        draw.text((x,y-emoji_bounds[1]), text, font=selected_font, embedded_color=True)
+        x = bubble_left + (bubble_width-emoji_width)//2-emoji_bounds[0]
+        draw.text(
+            (x, body_y-emoji_bounds[1]), text, font=selected_font,
+            embedded_color=True
+        )
     elif lines and selected_font:
-        body_x = right-21 if rtl else left+21
-        draw.multiline_text((body_x,y), "\n".join(lines), font=selected_font,
-            fill=(250,248,253,255), spacing=max(2,body_size//4),
+        body_x = bubble_right-15 if rtl else bubble_left+15
+        draw.multiline_text(
+            (body_x, body_y), "\n".join(lines), font=selected_font,
+            fill=(247, 244, 251, 255), spacing=3,
             align="right" if rtl else "left",
             anchor="ra" if rtl else "la",
             direction="rtl" if rtl and features.check("raqm") else None,
-            language="fa" if rtl and features.check("raqm") else None)
+            language="fa" if rtl and features.check("raqm") else None,
+        )
+
+    avatar_top = bubble_top + (bubble_height-avatar_size)//2
+    _avatar(
+        canvas, avatar_bytes, name, sender_seed,
+        group_left, avatar_top, size=avatar_size
+    )
     return _to_webp(canvas)
 
 def _png(image: Image.Image) -> bytes:
@@ -282,23 +454,36 @@ def _png(image: Image.Image) -> bytes:
     image.save(output, "PNG", optimize=True)
     return output.getvalue()
 
-def _overlay(name: str, clock: str, avatar: bytes | None, seed: str,
-             caption: str, video_height: int) -> bytes:
-    canvas = Image.new("RGBA", (SIZE,SIZE), (0,0,0,0))
+def _overlay(
+    name: str,
+    clock: str,
+    avatar: bytes | None,
+    seed: str,
+    caption: str,
+    video_height: int,
+) -> bytes:
+    canvas = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
     _glass_panel(canvas, (8, 8, 504, 504), radius=30)
-    _header(canvas, name, clock, avatar, seed, 12)
+    _avatar(canvas, avatar, name, seed, 24, 22, size=46)
+    _header(canvas, name, clock, 8, 82, 488)
     draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle((24,126,488,126+video_height), radius=20, fill=(24,21,29,255))
+    draw.rounded_rectangle(
+        (24, 126, 488, 126+video_height), radius=20,
+        fill=(24, 21, 29, 248), outline=(125, 112, 145, 150), width=1
+    )
     if caption:
         rtl = _rtl(caption)
         font = _font(18, rtl=rtl)
         lines = _wrap(draw, caption[:120], font, 420, rtl)[:2]
         caption_x = 488-42 if rtl else 42
-        draw.multiline_text((caption_x,138+video_height), "\n".join(lines), font=font,
-            fill=(245,242,250,255), spacing=4, align="right" if rtl else "left",
+        draw.multiline_text(
+            (caption_x, 138+video_height), "\n".join(lines), font=font,
+            fill=(245, 242, 250, 255), spacing=4,
+            align="right" if rtl else "left",
             anchor="ra" if rtl else "la",
             direction="rtl" if rtl and features.check("raqm") else None,
-            language="fa" if rtl and features.check("raqm") else None)
+            language="fa" if rtl and features.check("raqm") else None
+        )
     return _png(canvas)
 
 def _extension(data: bytes) -> str:
