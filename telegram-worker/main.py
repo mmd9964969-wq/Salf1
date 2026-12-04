@@ -2783,6 +2783,9 @@ async def send_event_to_backend(payload: dict):
     return await post_json(EVENT_BRIDGE_URL, payload)
 
 
+STICKER_COMMAND_ALIASES = {"ساخت استیکر", "استیکر بساز", "make sticker", "sticker"}
+
+
 def normalize_text(value: str) -> str:
     return (
         value.strip()
