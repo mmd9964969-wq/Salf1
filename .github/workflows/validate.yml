@@ -22,7 +22,7 @@ jobs:
       - name: Install sticker rendering dependencies
         run: python -m pip install --disable-pip-version-check "Pillow>=11.3,<13"
       - name: Install FFmpeg and font families
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji fonts-inter
       - name: Install web dependencies
         run: npm install
       - name: Build web panel
