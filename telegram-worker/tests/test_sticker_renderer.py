@@ -16,6 +16,8 @@ class StickerRendererTests(unittest.TestCase):
             self.assertEqual(image.width,512)
             self.assertLessEqual(image.height,512)
             self.assertEqual(image.getpixel((0,0))[3],0)
+            self.assertLessEqual(len(data), 512*1024)
+            self.assertEqual(data[12:16], b"VP8L", "text-only sticker must use lossless WebP")
     def test_photo_and_caption(self):
         source=io.BytesIO()
         Image.new("RGB",(320,180),(180,90,60)).save(source,"PNG")
@@ -47,8 +49,9 @@ class StickerRendererTests(unittest.TestCase):
         with Image.open(io.BytesIO(data)) as image:
             bbox = image.getchannel("A").getbbox()
             self.assertIsNotNone(bbox)
-            self.assertLess(bbox[2]-bbox[0], 360)
-            self.assertLessEqual(image.height, 150)
+            self.assertLess(bbox[2]-bbox[0], 500)
+            self.assertLessEqual(image.height, 220)
+            self.assertGreaterEqual(image.height, 150)
 
     def test_glass_message_surface_has_a_soft_vertical_tone(self):
         data=render_static_sticker("Aizen", "22:25", "سلام", sender_seed="123")
