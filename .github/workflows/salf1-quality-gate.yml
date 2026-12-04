@@ -31,6 +31,8 @@ jobs:
 
       - name: Install web dependencies
         run: npm install --no-audit --no-fund
+      - name: Install sticker renderer test dependency
+        run: python -m pip install --disable-pip-version-check "Pillow>=11.3,<13"
 
       - name: Validate JavaScript syntax
         run: |
