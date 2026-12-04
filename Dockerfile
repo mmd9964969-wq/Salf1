@@ -19,6 +19,7 @@ RUN apt-get update \
        ffmpeg \
        fonts-dejavu-core \
        fonts-noto-core \
+       fonts-noto-ui-core \
        fonts-noto-color-emoji \
        fonts-inter \
        libraqm0 \
