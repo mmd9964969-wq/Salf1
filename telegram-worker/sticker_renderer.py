@@ -1,6 +1,6 @@
 """SALF1 message-to-sticker renderer: transparent WEBP and VP9 WEBM."""
 from __future__ import annotations
-import hashlib, io, os, shutil, subprocess, tempfile, time, unicodedata
+import hashlib, io, math, os, shutil, subprocess, tempfile, time, unicodedata
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
 
@@ -47,7 +47,7 @@ def _width(draw, text: str, font, rtl: bool) -> float:
         if rtl:
             kwargs["language"] = "fa"
         return draw.textlength(text, font=font, **kwargs)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, KeyError):
         return draw.textlength(text, font=font)
 
 def _wrap(draw, text: str, font, width: int, rtl: bool) -> list[str]:
@@ -235,11 +235,16 @@ def _header(
     if rtl:
         time_width = draw.textlength(clock, font=time_font)
         name_width = _width(draw, safe_name, name_font, True)
-        draw.text(
-            (right-14-name_width, y), safe_name, font=name_font,
-            fill=(157, 188, 239, 255), direction="rtl",
-            language="fa" if features.check("raqm") else None,
-        )
+        if features.check("raqm"):
+            draw.text(
+                (right-14-name_width, y), safe_name, font=name_font,
+                fill=(157, 188, 239, 255), direction="rtl", language="fa",
+            )
+        else:
+            draw.text(
+                (right-14-name_width, y), safe_name, font=name_font,
+                fill=(157, 188, 239, 255),
+            )
         draw.text(
             (right-14-name_width-7-time_width, y+1), clock,
             font=time_font, fill=(211, 203, 226, 255)
