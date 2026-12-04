@@ -20,6 +20,7 @@ RUN apt-get update \
        fonts-dejavu-core \
        fonts-noto-core \
        fonts-noto-color-emoji \
+       fonts-inter \
        tini \
     && rm -rf /var/lib/apt/lists/*
 
