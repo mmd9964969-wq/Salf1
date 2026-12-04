@@ -39,6 +39,16 @@ class StickerRendererTests(unittest.TestCase):
             self.assertEqual(image.getpixel((0, 0))[3], 0)
             self.assertIsNotNone(image.getchannel("A").getbbox())
 
+    def test_short_message_uses_compact_message_card_layout(self):
+        data=render_static_sticker(
+            "Aizen", "22:25", "دختر با انرژی فقط الهام", sender_seed="123"
+        )
+        with Image.open(io.BytesIO(data)) as image:
+            bbox = image.getchannel("A").getbbox()
+            self.assertIsNotNone(bbox)
+            self.assertLess(bbox[2]-bbox[0], 360)
+            self.assertLessEqual(image.height, 150)
+
     def test_glass_message_surface_has_a_soft_vertical_tone(self):
         data=render_static_sticker("Aizen", "22:25", "سلام", sender_seed="123")
         with Image.open(io.BytesIO(data)) as image:
