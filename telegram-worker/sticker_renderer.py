@@ -51,6 +51,20 @@ def _wrap(draw, text: str, font, width: int, rtl: bool) -> list[str]:
     for paragraph in str(text).replace("\r", "").split("\n"):
         line = ""
         for word in paragraph.split():
+            if _width(draw, word, font, rtl) > width:
+                if line:
+                    result.append(line)
+                    line = ""
+                piece = ""
+                for char in word:
+                    trial = piece + char
+                    if piece and _width(draw, trial, font, rtl) > width:
+                        result.append(piece)
+                        piece = char
+                    else:
+                        piece = trial
+                line = piece
+                continue
             trial = f"{line} {word}".strip()
             if line and _width(draw, trial, font, rtl) > width:
                 result.append(line)
@@ -111,9 +125,12 @@ def _header(canvas: Image.Image, name: str, clock: str, avatar: bytes | None, se
     safe_name = " ".join(str(name or "کاربر").split())[:34] or "کاربر"
     name_font = _font(19, bold=True, rtl=_rtl(safe_name))
     time_font = _font(16)
-    draw.text((124, top+19), safe_name, font=name_font, fill=(207,190,235,255))
     clock = str(clock or "")
     tw = draw.textlength(clock, font=time_font)
+    max_name_width = max(72, 474 - tw - 124 - 16)
+    while safe_name and draw.textlength(safe_name, font=name_font) > max_name_width:
+        safe_name = safe_name[:-2].rstrip() + "…"
+    draw.text((124, top+19), safe_name, font=name_font, fill=(207,190,235,255))
     draw.text((474-tw, top+22), clock, font=time_font, fill=(190,178,210,255))
 
 def _rounded(image: Image.Image) -> Image.Image:
@@ -182,7 +199,8 @@ def render_static_sticker(name: str, clock: str, text: str = "",
             candidate = _font(size, rtl=rtl)
             candidate_lines = _wrap(probe_draw, text, candidate, content_width, rtl)
             candidate_height = size+10
-            if len(candidate_lines) <= 9 and candidate_height*len(candidate_lines) <= 240:
+            max_lines = 3 if media is not None else 9
+            if len(candidate_lines) <= max_lines and candidate_height*len(candidate_lines) <= 240:
                 selected_font, lines, body_size, line_height = candidate, candidate_lines, size, candidate_height
                 break
         if selected_font is None:
