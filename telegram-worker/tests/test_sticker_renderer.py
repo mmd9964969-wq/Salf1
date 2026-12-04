@@ -52,8 +52,9 @@ class StickerRendererTests(unittest.TestCase):
     def test_glass_message_surface_has_a_soft_vertical_tone(self):
         data=render_static_sticker("Aizen", "22:25", "سلام", sender_seed="123")
         with Image.open(io.BytesIO(data)) as image:
-            upper = image.getpixel((110, 70))[:3]
-            lower = image.getpixel((110, 150))[:3]
+            center_y = image.height // 2
+            upper = image.getpixel((180, center_y - 18))[:3]
+            lower = image.getpixel((180, center_y + 18))[:3]
             self.assertNotEqual(upper, lower)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
