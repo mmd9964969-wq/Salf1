@@ -45,7 +45,7 @@ class StickerRendererTests(unittest.TestCase):
         sticker = render_video_sticker(
             source.getvalue(), "Aizen", "22:25", sender_seed="123"
         )
-        self.assertTrue(sticker.startswith(b"\\x1aE\\xdf\\xa3"))
+        self.assertEqual(sticker[:4], bytes((0x1A, 0x45, 0xDF, 0xA3)))
         self.assertLessEqual(len(sticker), 256 * 1024)
 
     def test_empty_message_rejected(self):
