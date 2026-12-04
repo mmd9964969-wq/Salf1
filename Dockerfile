@@ -21,6 +21,9 @@ RUN apt-get update \
        fonts-noto-core \
        fonts-noto-color-emoji \
        fonts-inter \
+       libraqm0 \
+       libfribidi0 \
+       libharfbuzz0b \
        tini \
     && rm -rf /var/lib/apt/lists/*
 
