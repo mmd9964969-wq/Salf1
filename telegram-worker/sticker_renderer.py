@@ -119,19 +119,56 @@ def _avatar(canvas: Image.Image, data: bytes | None, name: str, seed: str, top: 
     canvas.paste(face.convert("RGBA"), (x, y), mask)
     ImageDraw.Draw(canvas).ellipse((x, y, x+size-1, y+size-1), outline=(255,255,255,215), width=3)
 
+def _glass_panel(canvas: Image.Image, box: tuple[int, int, int, int], radius: int = 28) -> None:
+    """Paint a restrained iOS-style glass surface without adding an opaque canvas."""
+    left, top, right, bottom = box
+    width, height = right-left+1, bottom-top+1
+    layer = Image.new("RGBA", (width, height))
+    pixels = layer.load()
+    top_color = (59, 49, 77)
+    middle_color = (49, 41, 62)
+    bottom_color = (42, 35, 54)
+    split = max(1, (height-1)//2)
+    for y in range(height):
+        if y <= split:
+            ratio = y / split
+            start, end = top_color, middle_color
+        else:
+            ratio = (y-split) / max(1, height-1-split)
+            start, end = middle_color, bottom_color
+        color = tuple(round(start[i] + (end[i]-start[i])*ratio) for i in range(3))
+        for x in range(width):
+            pixels[x, y] = (*color, 255)
+    mask = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, width-1, height-1), radius=radius, fill=255)
+    layer.putalpha(mask)
+    canvas.alpha_composite(layer, (left, top))
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle(box, radius=radius, outline=(145, 128, 169, 210), width=2)
+    draw.line((left+24, top+2, right-24, top+2), fill=(246, 239, 255, 58), width=1)
+
+
 def _header(canvas: Image.Image, name: str, clock: str, avatar: bytes | None, seed: str, top: int) -> None:
     _avatar(canvas, avatar, name, seed, top)
     draw = ImageDraw.Draw(canvas)
     safe_name = " ".join(str(name or "کاربر").split())[:34] or "کاربر"
-    name_font = _font(19, bold=True, rtl=_rtl(safe_name))
+    is_rtl = _rtl(safe_name)
+    name_font = _font(19, bold=True, rtl=is_rtl)
     time_font = _font(16)
     clock = str(clock or "")
     tw = draw.textlength(clock, font=time_font)
-    max_name_width = max(72, 474 - tw - 124 - 16)
-    while safe_name and draw.textlength(safe_name, font=name_font) > max_name_width:
+    name_right = 474 - tw - 14
+    max_name_width = max(72, name_right - 124)
+    while safe_name and _width(draw, safe_name, name_font, is_rtl) > max_name_width:
         safe_name = safe_name[:-2].rstrip() + "…"
-    draw.text((124, top+19), safe_name, font=name_font, fill=(207,190,235,255))
-    draw.text((474-tw, top+22), clock, font=time_font, fill=(190,178,210,255))
+    name_width = _width(draw, safe_name, name_font, is_rtl)
+    name_x = int(name_right-name_width) if is_rtl else 124
+    try:
+        draw.text((name_x, top+19), safe_name, font=name_font, fill=(225, 214, 242, 255),
+                  direction="rtl" if is_rtl else "ltr", language="fa" if is_rtl else None)
+    except (TypeError, ValueError):
+        draw.text((name_x, top+19), safe_name, font=name_font, fill=(225, 214, 242, 255))
+    draw.text((474-tw, top+22), clock, font=time_font, fill=(190, 178, 210, 255))
 
 def _rounded(image: Image.Image) -> Image.Image:
     image = image.convert("RGBA")
@@ -218,8 +255,7 @@ def render_static_sticker(name: str, clock: str, text: str = "",
     ImageDraw.Draw(shadow).rounded_rectangle((left+2,top+6,right+2,top+bubble_height+6),
         radius=28, fill=(0,0,0,100))
     canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(9)))
-    ImageDraw.Draw(canvas).rounded_rectangle((left,top,right,top+bubble_height),
-        radius=28, fill=(48,40,60,248), outline=(119,105,139,210), width=2)
+    _glass_panel(canvas, (left, top, right, top+bubble_height), radius=28)
     _header(canvas, name, clock, avatar_bytes, sender_seed, top)
     y = top+68
     if media is not None:
@@ -232,9 +268,11 @@ def render_static_sticker(name: str, clock: str, text: str = "",
         x = left+(right-left-emoji_width)//2-emoji_bounds[0]
         draw.text((x,y-emoji_bounds[1]), text, font=selected_font, embedded_color=True)
     elif lines and selected_font:
-        draw.multiline_text((left+21,y), "\n".join(lines), font=selected_font,
+        body_x = right-21 if rtl else left+21
+        draw.multiline_text((body_x,y), "\n".join(lines), font=selected_font,
             fill=(250,248,253,255), spacing=max(2,body_size//4),
             align="right" if rtl else "left",
+            anchor="ra" if rtl else "la",
             direction="rtl" if rtl and features.check("raqm") else None,
             language="fa" if rtl and features.check("raqm") else None)
     return _to_webp(canvas)
@@ -247,8 +285,7 @@ def _png(image: Image.Image) -> bytes:
 def _overlay(name: str, clock: str, avatar: bytes | None, seed: str,
              caption: str, video_height: int) -> bytes:
     canvas = Image.new("RGBA", (SIZE,SIZE), (0,0,0,0))
-    ImageDraw.Draw(canvas).rounded_rectangle((8,8,504,504), radius=30,
-        fill=(48,40,60,248), outline=(119,105,139,210), width=2)
+    _glass_panel(canvas, (8, 8, 504, 504), radius=30)
     _header(canvas, name, clock, avatar, seed, 12)
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle((24,126,488,126+video_height), radius=20, fill=(24,21,29,255))
@@ -256,8 +293,10 @@ def _overlay(name: str, clock: str, avatar: bytes | None, seed: str,
         rtl = _rtl(caption)
         font = _font(18, rtl=rtl)
         lines = _wrap(draw, caption[:120], font, 420, rtl)[:2]
-        draw.multiline_text((42,138+video_height), "\n".join(lines), font=font,
+        caption_x = 488-42 if rtl else 42
+        draw.multiline_text((caption_x,138+video_height), "\n".join(lines), font=font,
             fill=(245,242,250,255), spacing=4, align="right" if rtl else "left",
+            anchor="ra" if rtl else "la",
             direction="rtl" if rtl and features.check("raqm") else None,
             language="fa" if rtl and features.check("raqm") else None)
     return _png(canvas)
