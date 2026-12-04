@@ -39,7 +39,7 @@ def _validate_payload(payload: bytes, mime_type: str, attributes: Sequence[Any])
     if mime_type == "video/webm":
         if len(payload) > MAX_VIDEO_STICKER_BYTES:
             raise StickerTransportError("video_sticker_too_large")
-        if not payload.startswith(b"\\x1a\\x45\\xdf\\xa3"):
+        if not payload.startswith(bytes((0x1A, 0x45, 0xDF, 0xA3))):
             raise StickerTransportError("invalid_webm_payload")
         video = _attribute(attributes, "DocumentAttributeVideo")
         if video is None:
