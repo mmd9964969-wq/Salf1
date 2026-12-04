@@ -6414,6 +6414,7 @@ CLOCK_FONT_NAMES = {
     "compact": "Compact",
     "minimal": "Minimal",
     "custom": "Custom",
+    "sans_bold": "𝟭𝟲:𝟮𝟮",
 }
 
 CLOCK_FORMAT_NAMES = {
@@ -6539,6 +6540,7 @@ def _clock_font(value: str, font: str) -> str:
         "monospace": "𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿",
         "digital": "０１２３４５６７８９",
         "elegant": "𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡",
+        "sans_bold": "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵",
     }
     target = sets.get(font)
     if not target:
@@ -9212,6 +9214,7 @@ def clock_page_markup(page: str, config: dict):
             [{"text":"Light","callback_data":"clock_font_light"},{"text":"Monospace","callback_data":"clock_font_monospace"}],
             [{"text":"Digital","callback_data":"clock_font_digital"},{"text":"Elegant","callback_data":"clock_font_elegant"}],
             [{"text":"Compact","callback_data":"clock_font_compact"},{"text":"Minimal","callback_data":"clock_font_minimal"}],
+            [{"text":"𝟭𝟲:𝟮𝟮","callback_data":"clock_font_sans_bold"}],
             [{"text":"Custom","callback_data":"clock_font_custom"}],
         ]
     elif page == "appearance":
