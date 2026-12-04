@@ -3658,17 +3658,22 @@ async def handle_sticker_command(event, customer_id: str):
         return
 
     try:
-        await client.send_file(int(chat_id),payload,force_document=True,mime_type=mime_type,
-            attributes=attrs,reply_to=source_id,caption=None,allow_cache=False,silent=False)
+        from sticker_transport import send_telegram_sticker, StickerTransportError
+        await send_telegram_sticker(
+            client, int(chat_id), payload, mime_type, attrs, reply_to=source_id
+        )
         print({"type":"telegram.sticker.created","customer":customer_key(customer_id),
             "chat_id":int(chat_id),"source_message_id":source_id,
-            "sticker_type":sticker_kind,"bytes":len(payload)})
+            "sticker_type":sticker_kind,"bytes":len(payload),"force_file":False})
+    except StickerTransportError as exc:
+        print(f"Sticker transport validation failed for {customer_key(customer_id)}: {exc}")
+        await report("خروجی با استاندارد استیکر تلگرام سازگار نبود و برای جلوگیری از ارسال فایل معمولی متوقف شد.",source_id)
     except FloodWaitError as exc:
         seconds = max(1,int(getattr(exc,"seconds",1) or 1))
         await report(f"تلگرام موقتاً ارسال رسانه را محدود کرده است. حدود {seconds} ثانیه بعد دوباره تلاش کن.",source_id)
     except Exception as exc:
         print(f"Sticker send failed for {customer_key(customer_id)}: {type(exc).__name__}")
-        await report("استیکر ساخته شد، اما ارسال آن ناموفق بود. کمی بعد دوباره تلاش کن.",source_id)
+        await report("ساخت استیکر انجام شد، اما ارسال آن ناموفق بود. کمی بعد دوباره تلاش کن.",source_id)
 
 
 async def handle_self_command(event, customer_id: str, text: str):
