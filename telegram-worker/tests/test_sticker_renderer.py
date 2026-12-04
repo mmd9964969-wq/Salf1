@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from PIL import Image, features
-from sticker_renderer import StickerRenderError, render_static_sticker, render_video_sticker, static_sticker_dimensions
+from sticker_renderer import StickerRenderError, _avatar, render_static_sticker, render_video_sticker, static_sticker_dimensions
 
 class StickerRendererTests(unittest.TestCase):
     def test_text_message_is_transparent_webp(self):
@@ -42,16 +42,27 @@ class StickerRendererTests(unittest.TestCase):
             self.assertEqual(image.getpixel((0, 0))[3], 0)
             self.assertIsNotNone(image.getchannel("A").getbbox())
 
-    def test_short_message_uses_compact_message_card_layout(self):
+    def test_short_message_uses_larger_balanced_card_layout(self):
         data=render_static_sticker(
             "Aizen", "22:25", "دختر با انرژی فقط الهام", sender_seed="123"
         )
         with Image.open(io.BytesIO(data)) as image:
             bbox = image.getchannel("A").getbbox()
             self.assertIsNotNone(bbox)
-            self.assertLess(bbox[2]-bbox[0], 500)
-            self.assertLessEqual(image.height, 220)
-            self.assertGreaterEqual(image.height, 150)
+            self.assertGreaterEqual(bbox[2]-bbox[0], 440)
+            self.assertLessEqual(image.height, 260)
+            self.assertGreaterEqual(image.height, 190)
+
+    def test_avatar_is_circular_without_white_outline(self):
+        canvas = Image.new("RGBA", (512, 220), (0, 0, 0, 0))
+        source = io.BytesIO()
+        Image.new("RGB", (64, 64), (35, 40, 45)).save(source, "PNG")
+        _avatar(canvas, source.getvalue(), "A", "seed", 100, 70, size=78)
+        # A boundary pixel should retain the source color, not be painted white.
+        pixel = canvas.getpixel((100, 70+39))
+        self.assertLess(pixel[0], 90)
+        self.assertLess(pixel[1], 100)
+        self.assertLess(pixel[2], 110)
 
     def test_glass_message_surface_has_a_soft_vertical_tone(self):
         data=render_static_sticker("Aizen", "22:25", "سلام", sender_seed="123")
