@@ -171,7 +171,7 @@ def _glass_panel(
     ImageDraw.Draw(mask).rounded_rectangle(
         (0, 0, width-1, height-1), radius=radius, fill=255
     )
-    layer.putalpha(ImageChops.multiply(layer.getchannel("A"), mask) if False else mask)
+    layer.putalpha(mask.point(lambda value: round(value * 232 / 255)))
     canvas.alpha_composite(layer, (left, top))
 
     # Blurred highlight trapped inside the glass surface.
@@ -179,7 +179,7 @@ def _glass_panel(
     rd = ImageDraw.Draw(reflection)
     rd.ellipse((8, -8, int(width*0.72), 22), fill=(218, 198, 244, 24))
     rd.line((18, 2, width-18, 2), fill=(250, 244, 255, 58), width=1)
-    reflection.putalpha(ImageChops.multiply(reflection.getchannel("A"), mask) if False else reflection.getchannel("A"))
+    reflection.putalpha(reflection.getchannel("A").point(lambda value: round(value * 0.9)))
     canvas.alpha_composite(reflection.filter(ImageFilter.GaussianBlur(5)), (left, top))
 
     draw = ImageDraw.Draw(canvas)
