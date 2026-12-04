@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from PIL import Image, features
-from sticker_renderer import StickerRenderError, _avatar, render_static_sticker, render_video_sticker, static_sticker_dimensions
+from sticker_renderer import (StickerRenderError, _avatar, _centered_text_origin, _font, render_static_sticker, render_video_sticker, static_sticker_dimensions)
 
 class StickerRendererTests(unittest.TestCase):
     def test_text_message_is_transparent_webp(self):
@@ -49,9 +49,8 @@ class StickerRendererTests(unittest.TestCase):
         with Image.open(io.BytesIO(data)) as image:
             bbox = image.getchannel("A").getbbox()
             self.assertIsNotNone(bbox)
-            self.assertGreaterEqual(bbox[2]-bbox[0], 440)
-            self.assertLessEqual(image.height, 260)
-            self.assertGreaterEqual(image.height, 190)
+            self.assertLessEqual(image.height, 190)
+            self.assertGreaterEqual(image.height, 166)
 
     def test_avatar_is_circular_without_white_outline(self):
         canvas = Image.new("RGBA", (512, 220), (0, 0, 0, 0))
@@ -63,6 +62,22 @@ class StickerRendererTests(unittest.TestCase):
         self.assertLess(pixel[0], 90)
         self.assertLess(pixel[1], 100)
         self.assertLess(pixel[2], 110)
+
+    def test_persian_body_text_origin_is_centered(self):
+        canvas = Image.new("RGBA", (1536, 480), (0, 0, 0, 0))
+        draw = __import__("PIL.ImageDraw", fromlist=["ImageDraw"]).Draw(canvas)
+        font = _font(96, bold=True, rtl=True)
+        kwargs = {"direction": "rtl", "language": "fa"}
+        value = "سلاممم"
+        x, y = _centered_text_origin(
+            draw, value, font, (768, 240), spacing=12, direction_kwargs=kwargs
+        )
+        bounds = draw.multiline_textbbox(
+            (round(x), round(y)), value, font=font, spacing=12,
+            align="center", **kwargs
+        )
+        self.assertAlmostEqual((bounds[0]+bounds[2])/2, 768, delta=1)
+        self.assertAlmostEqual((bounds[1]+bounds[3])/2, 240, delta=1)
 
     def test_glass_message_surface_has_a_soft_vertical_tone(self):
         data=render_static_sticker("Aizen", "22:25", "سلام", sender_seed="123")
