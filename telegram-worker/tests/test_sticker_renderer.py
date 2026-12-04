@@ -4,7 +4,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from PIL import Image
+from PIL import Image, features
 from sticker_renderer import StickerRenderError, render_static_sticker, render_video_sticker, static_sticker_dimensions
 
 class StickerRendererTests(unittest.TestCase):
@@ -32,6 +32,7 @@ class StickerRendererTests(unittest.TestCase):
             "Aizen", "22:25", "دختر با انرژی فقط الهام", sender_seed="123"
         )
         with Image.open(io.BytesIO(data)) as image:
+            self.assertTrue(features.check("raqm"), "Pillow must support RAQM for shaped Persian text")
             self.assertEqual(image.format, "WEBP")
             self.assertEqual(image.mode, "RGBA")
             self.assertEqual(image.size[0], 512)
