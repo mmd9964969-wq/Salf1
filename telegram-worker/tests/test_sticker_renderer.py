@@ -27,6 +27,25 @@ class StickerRendererTests(unittest.TestCase):
         data=render_static_sticker("User","09:15","🔥😂",sender_seed="789")
         self.assertEqual(static_sticker_dimensions(data)[0],512)
 
+    def test_persian_rtl_message_keeps_sticker_canvas_and_transparency(self):
+        data=render_static_sticker(
+            "Aizen", "22:25", "دختر با انرژی فقط الهام", sender_seed="123"
+        )
+        with Image.open(io.BytesIO(data)) as image:
+            self.assertEqual(image.format, "WEBP")
+            self.assertEqual(image.mode, "RGBA")
+            self.assertEqual(image.size[0], 512)
+            self.assertLessEqual(image.size[1], 512)
+            self.assertEqual(image.getpixel((0, 0))[3], 0)
+            self.assertIsNotNone(image.getchannel("A").getbbox())
+
+    def test_glass_message_surface_has_a_soft_vertical_tone(self):
+        data=render_static_sticker("Aizen", "22:25", "سلام", sender_seed="123")
+        with Image.open(io.BytesIO(data)) as image:
+            upper = image.getpixel((110, 70))[:3]
+            lower = image.getpixel((110, 150))[:3]
+            self.assertNotEqual(upper, lower)
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
     def test_animated_gif_becomes_webm_video_sticker(self):
         frames = [
