@@ -1,10 +1,11 @@
 import io
+import shutil
 import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from PIL import Image
-from sticker_renderer import StickerRenderError, render_static_sticker, static_sticker_dimensions
+from sticker_renderer import StickerRenderError, render_static_sticker, render_video_sticker, static_sticker_dimensions
 
 class StickerRendererTests(unittest.TestCase):
     def test_text_message_is_transparent_webp(self):
@@ -25,6 +26,28 @@ class StickerRendererTests(unittest.TestCase):
     def test_emoji_message(self):
         data=render_static_sticker("User","09:15","🔥😂",sender_seed="789")
         self.assertEqual(static_sticker_dimensions(data)[0],512)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_animated_gif_becomes_webm_video_sticker(self):
+        frames = [
+            Image.new("RGBA", (96, 96), (220, 40, 50, 255)),
+            Image.new("RGBA", (96, 96), (30, 120, 220, 255)),
+        ]
+        source = io.BytesIO()
+        frames[0].save(
+            source,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=150,
+            loop=0,
+        )
+        sticker = render_video_sticker(
+            source.getvalue(), "Aizen", "22:25", sender_seed="123"
+        )
+        self.assertTrue(sticker.startswith(b"\\x1aE\\xdf\\xa3"))
+        self.assertLessEqual(len(sticker), 256 * 1024)
+
     def test_empty_message_rejected(self):
         with self.assertRaises(StickerRenderError) as error:
             render_static_sticker("User","09:15")
