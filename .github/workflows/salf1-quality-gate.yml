@@ -49,7 +49,7 @@ jobs:
         run: npm run build
 
       - name: Validate Telegram runtime syntax
-        run: python -m py_compile telegram-worker/main.py
+        run: python -m py_compile telegram-worker/main.py telegram-worker/call_presence.py
 
       - name: Test presence scheduling and Rich Message buttons
         run: python -m unittest discover -s telegram-worker/tests -v

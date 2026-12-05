@@ -1,0 +1,418 @@
+"""Persistent, muted Telegram group-call presence for SALF1.
+
+The controller reuses the already-authenticated Telethon client. It never
+creates a Telegram session and never starts a voice chat: PyTgCalls is always
+invoked with GroupCallConfig(auto_start=False).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+
+class CallPresenceController:
+    POLL_SECONDS = 4.0
+    NO_CALL_RETRY_SECONDS = 5.0
+    MAX_BACKOFF_SECONDS = 60.0
+    MAX_CONCURRENT_USERS = 3
+
+    STATUS_LABELS = {
+        "unconfigured": "گروهی انتخاب نشده است",
+        "selected": "گروه انتخاب شده؛ آماده شروع",
+        "starting": "در حال راه‌اندازی",
+        "waiting": "در انتظار شروع کال",
+        "joining": "در حال ورود به کال",
+        "in_call": "داخل کال؛ میکروفون خاموش",
+        "reconnecting": "در حال بازیابی اتصال",
+        "self_disabled": "سلف خاموش است",
+        "access_lost": "دسترسی اکانت به گروه وجود ندارد",
+        "rate_limited": "محدودیت موقت تلگرام؛ تلاش بعدی زمان‌بندی شد",
+        "error": "خطای موقت در اتصال به کال",
+        "stopped": "فعالیت متوقف است",
+    }
+
+    ACCESS_ERROR_NAMES = {
+        "ChannelPrivateError",
+        "ChatForbiddenError",
+        "UserBannedInChannelError",
+        "UserNotParticipantError",
+    }
+
+    def __init__(self, pool: Any, clients: dict[str, Any]):
+        self.pool = pool
+        self.clients = clients
+        self.engines: dict[str, Any] = {}
+        self.engine_clients: dict[str, Any] = {}
+        self.joined: dict[str, int] = {}
+        self.reconnect_pending: set[str] = set()
+        self.locks: dict[str, asyncio.Lock] = {}
+        self.retry_at: dict[str, float] = {}
+        self.backoff_attempts: dict[str, int] = {}
+        self.last_written: dict[str, tuple[str, str | None]] = {}
+        self._semaphore = asyncio.Semaphore(self.MAX_CONCURRENT_USERS)
+
+    @classmethod
+    def status_label(cls, status: str | None) -> str:
+        return cls.STATUS_LABELS.get(str(status or "unconfigured"), "در حال بررسی")
+
+    @staticmethod
+    def next_backoff(attempt: int) -> float:
+        safe_attempt = max(0, min(int(attempt), 6))
+        return min(2.0 ** (safe_attempt + 1), CallPresenceController.MAX_BACKOFF_SECONDS)
+
+    async def init_schema(self) -> None:
+        if self.pool is None:
+            raise RuntimeError("DATABASE_URL در دسترس نیست.")
+        await self.pool.execute(
+            """
+            CREATE TABLE IF NOT EXISTS salf1_call_presence (
+                telegram_user_id BIGINT PRIMARY KEY,
+                chat_id BIGINT,
+                chat_title TEXT NOT NULL DEFAULT '',
+                enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                status TEXT NOT NULL DEFAULT 'unconfigured',
+                last_error TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """
+        )
+
+    async def get_record(self, user_id: int) -> dict[str, Any] | None:
+        if self.pool is None:
+            return None
+        row = await self.pool.fetchrow(
+            """
+            SELECT telegram_user_id, chat_id, chat_title, enabled, status,
+                   last_error, updated_at
+            FROM salf1_call_presence
+            WHERE telegram_user_id=$1
+            """,
+            int(user_id),
+        )
+        return dict(row) if row else None
+
+    async def set_target(self, user_id: int, chat_id: int, title: str) -> None:
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO salf1_call_presence
+                (telegram_user_id, chat_id, chat_title, enabled, status, last_error)
+            VALUES ($1, $2, $3, FALSE, 'selected', NULL)
+            ON CONFLICT (telegram_user_id) DO UPDATE SET
+                chat_id=EXCLUDED.chat_id,
+                chat_title=EXCLUDED.chat_title,
+                status='selected',
+                last_error=NULL,
+                updated_at=now()
+            WHERE salf1_call_presence.enabled=FALSE
+            RETURNING telegram_user_id
+            """,
+            int(user_id),
+            int(chat_id),
+            str(title).strip()[:100],
+        )
+        if row is None:
+            raise RuntimeError("برای تغییر گروه، ابتدا فعالیت فعلی را متوقف کنید.")
+        self.joined.pop(str(user_id), None)
+        self.retry_at.pop(str(user_id), None)
+        self.backoff_attempts.pop(str(user_id), None)
+
+    async def activate(self, user_id: int) -> None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT cp.chat_id, bu.account_connected, bu.salf_enabled
+            FROM salf1_call_presence cp
+            LEFT JOIN salf1_bot_users bu
+              ON bu.telegram_user_id=cp.telegram_user_id
+            WHERE cp.telegram_user_id=$1
+            """,
+            int(user_id),
+        )
+        if row is None or row["chat_id"] is None:
+            raise RuntimeError("ابتدا گروه موردنظر را انتخاب کنید.")
+        if not bool(row["account_connected"]):
+            raise RuntimeError("ابتدا اکانت تلگرام را متصل کنید.")
+        if not bool(row["salf_enabled"]):
+            raise RuntimeError("برای شروع فعالیت، ابتدا سرویس سلف را روشن کنید.")
+        await self.pool.execute(
+            """
+            UPDATE salf1_call_presence
+            SET enabled=TRUE, status='starting', last_error=NULL, updated_at=now()
+            WHERE telegram_user_id=$1
+            """,
+            int(user_id),
+        )
+        key = str(user_id)
+        self.retry_at.pop(key, None)
+        self.backoff_attempts.pop(key, None)
+
+    async def deactivate(self, user_id: int) -> None:
+        key = str(user_id)
+        lock = self.locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            row = await self.get_record(user_id)
+            await self.pool.execute(
+                """
+                UPDATE salf1_call_presence
+                SET enabled=FALSE, status='stopped', last_error=NULL, updated_at=now()
+                WHERE telegram_user_id=$1
+                """,
+                int(user_id),
+            )
+            chat_id = int(row["chat_id"]) if row and row.get("chat_id") is not None else None
+            engine = self.engines.get(key)
+            if engine is not None and chat_id is not None:
+                try:
+                    await engine.leave_call(chat_id)
+                except Exception as exc:
+                    print(
+                        f"Call presence leave deferred for {key}: "
+                        f"{type(exc).__name__}"
+                    )
+            self.joined.pop(key, None)
+            self.reconnect_pending.discard(key)
+            self.retry_at.pop(key, None)
+            self.backoff_attempts.pop(key, None)
+            self.last_written[key] = ("stopped", None)
+
+    async def _write_state(
+        self,
+        user_id: int,
+        status: str,
+        error: str | None = None,
+    ) -> None:
+        key = str(user_id)
+        normalized_error = str(error)[:180] if error else None
+        value = (status, normalized_error)
+        if self.last_written.get(key) == value:
+            return
+        self.last_written[key] = value
+        await self.pool.execute(
+            """
+            UPDATE salf1_call_presence
+            SET status=$2, last_error=$3, updated_at=now()
+            WHERE telegram_user_id=$1
+            """,
+            int(user_id),
+            status,
+            normalized_error,
+        )
+
+    async def _engine_for(self, user_id: int, client: Any) -> Any:
+        key = str(user_id)
+        engine = self.engines.get(key)
+        if engine is not None and self.engine_clients.get(key) is client:
+            return engine
+
+        from pytgcalls import PyTgCalls
+
+        engine = PyTgCalls(client, workers=2)
+
+        async def on_update(_engine: Any, update: Any) -> None:
+            await self._on_update(user_id, update)
+
+        engine.on_update()(on_update)
+        await engine.start()
+        self.engines[key] = engine
+        self.engine_clients[key] = client
+        return engine
+
+    async def _on_update(self, user_id: int, update: Any) -> None:
+        if update.__class__.__name__ != "ChatUpdate":
+            return
+        row = await self.get_record(user_id)
+        if not row or not row.get("enabled") or row.get("chat_id") is None:
+            return
+        if int(row["chat_id"]) != int(getattr(update, "chat_id", 0)):
+            return
+
+        try:
+            from pytgcalls.types import ChatUpdate
+
+            status = update.status
+            if status & ChatUpdate.Status.CLOSED_VOICE_CHAT:
+                self.joined.pop(str(user_id), None)
+                self.retry_at[str(user_id)] = time.monotonic() + 1.0
+                await self._write_state(user_id, "waiting")
+                return
+
+            if status & (ChatUpdate.Status.KICKED | ChatUpdate.Status.LEFT_GROUP):
+                key = str(user_id)
+                self.joined.pop(key, None)
+                await self.pool.execute(
+                    """
+                    UPDATE salf1_call_presence
+                    SET enabled=FALSE, status='access_lost',
+                        last_error='group_access_lost', updated_at=now()
+                    WHERE telegram_user_id=$1
+                    """,
+                    int(user_id),
+                )
+                self.last_written[key] = ("access_lost", "group_access_lost")
+        except Exception as exc:
+            print(f"Call presence update handler failed for {user_id}: {type(exc).__name__}")
+
+    async def _leave_stale_local_call(self, engine: Any, chat_id: int) -> None:
+        try:
+            await engine.leave_call(chat_id)
+            return
+        except Exception:
+            pass
+        try:
+            await engine._binding.stop(chat_id)
+        except Exception:
+            pass
+        try:
+            engine._clear_cache(chat_id)
+        except Exception:
+            pass
+
+    async def _tick(self, row: Any) -> None:
+        user_id = int(row["telegram_user_id"])
+        key = str(user_id)
+        if not bool(row["enabled"]) or row["chat_id"] is None:
+            return
+        chat_id = int(row["chat_id"])
+
+        async with self._semaphore:
+            lock = self.locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                current = await self.pool.fetchrow(
+                    """
+                    SELECT cp.chat_id, cp.enabled, bu.account_connected, bu.salf_enabled
+                    FROM salf1_call_presence cp
+                    LEFT JOIN salf1_bot_users bu
+                      ON bu.telegram_user_id=cp.telegram_user_id
+                    WHERE cp.telegram_user_id=$1
+                    """,
+                    user_id,
+                )
+                if current is None or not bool(current["enabled"]):
+                    return
+                if current["chat_id"] is None or int(current["chat_id"]) != chat_id:
+                    return
+
+                client = self.clients.get(key)
+                if client is None or not client.is_connected() or not bool(current["account_connected"]):
+                    self.joined.pop(key, None)
+                    self.reconnect_pending.add(key)
+                    await self._write_state(user_id, "reconnecting")
+                    return
+
+                if not bool(current["salf_enabled"]):
+                    engine = self.engines.get(key)
+                    if engine is not None and self.joined.get(key) == chat_id:
+                        await self._leave_stale_local_call(engine, chat_id)
+                    self.joined.pop(key, None)
+                    await self._write_state(user_id, "self_disabled")
+                    return
+
+                if time.monotonic() < self.retry_at.get(key, 0.0):
+                    return
+
+                try:
+                    engine = await self._engine_for(user_id, client)
+                except Exception as exc:
+                    self.backoff_attempts[key] = self.backoff_attempts.get(key, 0) + 1
+                    delay = self.next_backoff(self.backoff_attempts[key] - 1)
+                    self.retry_at[key] = time.monotonic() + delay
+                    await self._write_state(user_id, "error", type(exc).__name__)
+                    print(f"Call presence engine init failed for {key}: {type(exc).__name__}: {exc}")
+                    return
+
+                if self.joined.get(key) == chat_id:
+                    try:
+                        active_calls = await engine._binding.calls()
+                    except Exception:
+                        active_calls = []
+                    if chat_id in active_calls:
+                        return
+                    self.joined.pop(key, None)
+                    self.reconnect_pending.add(key)
+                    await self._write_state(user_id, "reconnecting")
+
+                if key in self.reconnect_pending:
+                    await self._leave_stale_local_call(engine, chat_id)
+                    self.reconnect_pending.discard(key)
+
+                await self._write_state(user_id, "joining")
+                try:
+                    from pytgcalls.types import GroupCallConfig
+
+                    await engine.play(
+                        chat_id,
+                        None,
+                        GroupCallConfig(auto_start=False),
+                    )
+                    await engine.mute(chat_id)
+                    self.joined[key] = chat_id
+                    self.retry_at.pop(key, None)
+                    self.backoff_attempts.pop(key, None)
+                    await self._write_state(user_id, "in_call")
+                except Exception as exc:
+                    error_name = type(exc).__name__
+                    if error_name == "NoActiveGroupCall":
+                        self.joined.pop(key, None)
+                        self.retry_at[key] = time.monotonic() + self.NO_CALL_RETRY_SECONDS
+                        await self._write_state(user_id, "waiting")
+                        return
+
+                    if error_name == "FloodWaitError":
+                        wait_seconds = max(1, int(getattr(exc, "seconds", 30)))
+                        self.retry_at[key] = time.monotonic() + wait_seconds
+                        await self._write_state(user_id, "rate_limited", f"flood_wait:{wait_seconds}")
+                        return
+
+                    if error_name in self.ACCESS_ERROR_NAMES:
+                        self.joined.pop(key, None)
+                        await self.pool.execute(
+                            """
+                            UPDATE salf1_call_presence
+                            SET enabled=FALSE, status='access_lost',
+                                last_error=$2, updated_at=now()
+                            WHERE telegram_user_id=$1
+                            """,
+                            user_id,
+                            error_name,
+                        )
+                        self.last_written[key] = ("access_lost", error_name)
+                        return
+
+                    self.backoff_attempts[key] = self.backoff_attempts.get(key, 0) + 1
+                    delay = self.next_backoff(self.backoff_attempts[key] - 1)
+                    self.retry_at[key] = time.monotonic() + delay
+                    await self._write_state(user_id, "error", error_name)
+                    print(f"Call presence join failed for {key}/{chat_id}: {error_name}: {exc}")
+
+    async def try_now(self, user_id: int) -> None:
+        row = await self.pool.fetchrow(
+            """
+            SELECT telegram_user_id, chat_id, enabled
+            FROM salf1_call_presence
+            WHERE telegram_user_id=$1
+            """,
+            int(user_id),
+        )
+        if row is not None:
+            await self._tick(row)
+
+    async def run_forever(self) -> None:
+        while True:
+            try:
+                rows = await self.pool.fetch(
+                    """
+                    SELECT cp.telegram_user_id, cp.chat_id, cp.enabled
+                    FROM salf1_call_presence cp
+                    WHERE cp.enabled=TRUE AND cp.chat_id IS NOT NULL
+                    """
+                )
+                if rows:
+                    await asyncio.gather(
+                        *(self._tick(row) for row in rows),
+                        return_exceptions=True,
+                    )
+            except Exception as exc:
+                print(f"Call presence supervisor error: {type(exc).__name__}: {exc}")
+            await asyncio.sleep(self.POLL_SECONDS)

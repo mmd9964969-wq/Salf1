@@ -24,6 +24,7 @@ from auto_replies import (
     create_auto_reply_rule, set_auto_reply_enabled, delete_auto_reply_rule,
     update_auto_reply_rule, claim_auto_reply,
 )
+from call_presence import CallPresenceController
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
@@ -421,6 +422,7 @@ me_cache: dict[str, int] = {}
 bot_states: dict[int, object] = {}
 http_session: ClientSession | None = None
 db_pool: asyncpg.Pool | None = None
+call_presence_controller: CallPresenceController | None = None
 bot_username = ""
 web_login_tokens: dict[str, dict] = {}
 clock_last_outputs: dict[str, dict] = {}
@@ -2549,6 +2551,12 @@ async def disconnect(request):
     if not customer_id:
         return customer_error()
 
+    if call_presence_controller is not None:
+        try:
+            await call_presence_controller.deactivate(int(customer_id))
+        except Exception as exc:
+            print(f"Call presence disconnect cleanup failed for {customer_id}: {type(exc).__name__}")
+
     try:
         await presence_stop_all(int(customer_id), mark_offline=False)
     except Exception:
@@ -2777,6 +2785,7 @@ PANEL_CALLBACKS = {
     "panel_tools",
     "panel_system",
     "self_features",
+    "call_presence", "call_start", "call_stop", "call_refresh",
     "self_status_center",
     "presence",
     "prs_online",
@@ -6491,8 +6500,156 @@ async def self_features_text(user_id: int):
 
 {rich_button_row(rich_button("› ساعت", "clock"), rich_button("› وضعیت حضور", "presence"))}
 {rich_button_row(rich_button("› پاسخ‌گوی خودکار", "auto_reply", "success"))}
+{rich_button_row(rich_button("› حضور پایدار در کال", "call_presence", "primary"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
+
+async def call_presence_page(user_id: int, note: str = ""):
+    if call_presence_controller is None:
+        return """<b>Sᴀʟғ1 · حضور پایدار در کال</b>
+
+<blockquote>موتور حضور در کال آماده نیست. وضعیت پایگاه داده و نصب وابستگی‌ها را بررسی کنید.</blockquote>
+
+""" + rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))
+
+    record, account = await asyncio.gather(
+        call_presence_controller.get_record(user_id),
+        db_user(str(user_id)),
+    )
+    selected = bool(record and record.get("chat_id") is not None)
+    enabled = bool(record and record.get("enabled"))
+    connected = bool(account and account["account_connected"])
+    salf_enabled = bool(account and account["salf_enabled"])
+    group_title = str(record.get("chat_title") or "گروه انتخاب نشده") if record else "گروه انتخاب نشده"
+    status = CallPresenceController.status_label(record.get("status") if record else "unconfigured")
+
+    lines = [
+        "<b>Sᴀʟғ1 · حضور پایدار در کال</b>",
+        "",
+        "<blockquote><b>وضعیت حساب</b>",
+        f"اکانت تلگرام : {'متصل' if connected else 'متصل نیست'}",
+        f"سرویس سلف : {'فعال' if salf_enabled else 'خاموش'}",
+        f"گروه مقصد : <b>{html.escape(group_title)}</b>",
+        f"وضعیت فعالیت : <b>{html.escape(status)}</b>",
+        "میکروفون : خاموش",
+        "دوربین : خاموش",
+        f"ورود مجدد پس از پایان کال : {'فعال' if enabled else 'آماده پس از شروع فعالیت'}",
+        "</blockquote>",
+    ]
+    if note:
+        lines.extend(["", f"<blockquote>{html.escape(note)}</blockquote>"])
+    if record and record.get("last_error"):
+        lines.extend(["", f"آخرین وضعیت خطا : <code>{html.escape(str(record['last_error'])[:90])}</code>"])
+
+    if enabled:
+        buttons = [
+            rich_button_row(rich_button("› توقف فعالیت", "call_stop", "danger")),
+            rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
+        ]
+    elif selected:
+        buttons = [
+            rich_button_row(
+                rich_button("› انتخاب گروه دیگر", "call_groups:0", "primary"),
+                rich_button("› شروع فعالیت", "call_start", "success"),
+            ),
+            rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
+        ]
+    else:
+        buttons = [
+            rich_button_row(rich_button("› انتخاب گروه", "call_groups:0", "primary")),
+            rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
+        ]
+    buttons.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
+    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
+
+
+async def call_presence_groups_page(user_id: int, page: int = 0):
+    client = clients.get(str(user_id))
+    if client is None or not client.is_connected():
+        return """<b>Sᴀʟғ1 · انتخاب گروه برای کال</b>
+
+<blockquote>برای مشاهده گروه‌ها، ابتدا اکانت تلگرام را متصل کنید.</blockquote>
+
+""" + rich_button_row(rich_button("‹ بازگشت", "call_presence", "primary"))
+
+    groups = []
+    try:
+        async for dialog in client.iter_dialogs(limit=200):
+            if not getattr(dialog, "is_group", False):
+                continue
+            group_id = int(dialog.id)
+            title = str(getattr(dialog, "name", "") or group_id).strip()[:52]
+            groups.append((group_id, title))
+    except Exception as exc:
+        print(
+            f"Call presence group listing failed for {customer_key(str(user_id))}: "
+            f"{type(exc).__name__}"
+        )
+        return """<b>Sᴀʟғ1 · انتخاب گروه برای کال</b>
+
+<blockquote>فهرست گروه‌ها در دسترس نیست. اتصال اکانت را بررسی و دوباره تلاش کنید.</blockquote>
+
+""" + rich_button_row(
+            rich_button("› تلاش دوباره", "call_groups:0", "success"),
+            rich_button("‹ بازگشت", "call_presence", "primary"),
+        )
+
+    if not groups:
+        return """<b>Sᴀʟғ1 · انتخاب گروه برای کال</b>
+
+در فهرست ۲۰۰ گفت‌وگوی اخیر اکانت، گروهی پیدا نشد.
+
+""" + rich_button_row(
+            rich_button("› تازه‌سازی", "call_groups:0", "success"),
+            rich_button("‹ بازگشت", "call_presence", "primary"),
+        )
+
+    page_size = 8
+    max_page = max(0, (len(groups) - 1) // page_size)
+    page = max(0, min(int(page), max_page))
+    start = page * page_size
+    rows = [
+        f"<b>Sᴀʟғ1 · انتخاب گروه برای کال</b>",
+        "",
+        f"صفحه {page + 1} از {max_page + 1}",
+        "گروهی را انتخاب کنید که اکانت باید هنگام فعال بودن کال آن در تماس بماند.",
+        "",
+    ]
+    buttons = []
+    for group_id, title in groups[start:start + page_size]:
+        buttons.append(
+            rich_button_row(
+                rich_button("› " + title, f"call_select:{group_id}", "primary")
+            )
+        )
+    navigation = []
+    if page > 0:
+        navigation.append(rich_button("‹ صفحه قبل", f"call_groups:{page - 1}", "primary"))
+    if page < max_page:
+        navigation.append(rich_button("› صفحه بعد", f"call_groups:{page + 1}", "primary"))
+    if navigation:
+        buttons.append(rich_button_row(*navigation))
+    buttons.append(rich_button_row(rich_button("‹ بازگشت", "call_presence", "primary")))
+    return "\n".join(rows) + "\n" + "\n".join(buttons)
+
+
+async def call_presence_start_background(user_id: int, chat_id: int, message_id: int):
+    try:
+        if call_presence_controller is not None:
+            await call_presence_controller.try_now(user_id)
+    except Exception as exc:
+        print(f"Call presence start task failed for {user_id}: {type(exc).__name__}: {exc}")
+    await bot_edit(chat_id, message_id, await call_presence_page(user_id))
+
+
+async def call_presence_stop_background(user_id: int, chat_id: int, message_id: int):
+    try:
+        if call_presence_controller is not None:
+            await call_presence_controller.deactivate(user_id)
+    except Exception as exc:
+        print(f"Call presence stop task failed for {user_id}: {type(exc).__name__}: {exc}")
+    await bot_edit(chat_id, message_id, await call_presence_page(user_id))
+
 
 async def clock_settings_text(user_id: int):
     config = await clock_get_settings(user_id)
@@ -7591,7 +7748,7 @@ async def process_callback(callback_query: dict):
     message_id = int(message.get("message_id", 0))
     _spawn_callback_task(bot_answer_callback(callback_id))
     # Panel session persistence is intentionally kept off the button-response path.
-    if data in PANEL_CALLBACKS:
+    if data in PANEL_CALLBACKS or data.startswith(("call_groups:", "call_select:")):
         _spawn_callback_task(
             panel_session_touch_callback(user_id, chat_id, message_id, data)
         )
@@ -7679,6 +7836,116 @@ async def process_callback(callback_query: dict):
         # Render navigation directly in Rich Message HTML instead of relying
         # on legacy inline_keyboard for this feature page.
         await bot_edit(chat_id, message_id, await self_features_text(user_id))
+        return
+
+    if data == "call_presence":
+        await bot_edit(chat_id, message_id, await call_presence_page(user_id))
+        return
+
+    if data.startswith("call_groups:"):
+        try:
+            page = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            page = 0
+        await bot_edit(
+            chat_id,
+            message_id,
+            await call_presence_groups_page(user_id, page),
+        )
+        return
+
+    if data.startswith("call_select:"):
+        try:
+            target_group = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            await bot_edit(
+                chat_id,
+                message_id,
+                await call_presence_page(user_id, "شناسه گروه معتبر نیست."),
+            )
+            return
+        client = clients.get(str(user_id))
+        if client is None or not client.is_connected():
+            await bot_edit(
+                chat_id,
+                message_id,
+                await call_presence_page(user_id, "ابتدا اکانت تلگرام را متصل کنید."),
+            )
+            return
+        if call_presence_controller is None:
+            await bot_edit(chat_id, message_id, await call_presence_page(user_id))
+            return
+        selected_dialog = None
+        try:
+            async for dialog in client.iter_dialogs(limit=200):
+                if getattr(dialog, "is_group", False) and int(dialog.id) == target_group:
+                    selected_dialog = dialog
+                    break
+        except Exception as exc:
+            print(f"Call group validation failed for {user_id}: {type(exc).__name__}")
+        if selected_dialog is None:
+            await bot_edit(
+                chat_id,
+                message_id,
+                await call_presence_groups_page(user_id, 0),
+            )
+            return
+        group_title = str(getattr(selected_dialog, "name", "") or target_group).strip()[:100]
+        try:
+            await call_presence_controller.set_target(user_id, target_group, group_title)
+        except Exception as exc:
+            await bot_edit(
+                chat_id,
+                message_id,
+                await call_presence_page(user_id, str(exc)),
+            )
+            return
+        await bot_edit(
+            chat_id,
+            message_id,
+            await call_presence_page(user_id, "گروه مقصد ذخیره شد. برای آغاز پایش، «شروع فعالیت» را انتخاب کنید."),
+        )
+        return
+
+    if data == "call_start":
+        if call_presence_controller is None:
+            await bot_edit(chat_id, message_id, await call_presence_page(user_id))
+            return
+        try:
+            await call_presence_controller.activate(user_id)
+        except Exception as exc:
+            await bot_edit(
+                chat_id,
+                message_id,
+                await call_presence_page(user_id, str(exc)),
+            )
+            return
+        await bot_edit(
+            chat_id,
+            message_id,
+            await call_presence_page(user_id, "درخواست شروع ثبت شد؛ کال موجود بررسی می‌شود و در صورت نبود کال، سیستم در حالت انتظار می‌ماند."),
+        )
+        _spawn_callback_task(
+            call_presence_start_background(user_id, chat_id, message_id)
+        )
+        return
+
+    if data == "call_stop":
+        if call_presence_controller is None:
+            await bot_edit(chat_id, message_id, await call_presence_page(user_id))
+            return
+        await bot_edit(
+            chat_id,
+            message_id,
+            await call_presence_page(user_id, "درخواست توقف ثبت شد؛ اتصال فعلی در حال خروج است."),
+        )
+        _spawn_callback_task(
+            call_presence_stop_background(user_id, chat_id, message_id)
+        )
+        return
+
+    if data == "call_refresh":
+        await bot_edit(chat_id, message_id, await call_presence_page(user_id))
         return
 
     if data in {"auto_reply", "ar_groups"}:
@@ -9483,7 +9750,7 @@ async def session_supervisor_loop():
 
 
 async def main():
-    global http_session, db_pool
+    global http_session, db_pool, call_presence_controller
 
     if DATABASE_URL:
         try:
@@ -9513,6 +9780,15 @@ async def main():
             db_pool = None
     else:
         print("WARNING: DATABASE_URL is not configured; mini bot persistence is disabled.")
+
+    if db_pool is not None:
+        try:
+            call_presence_controller = CallPresenceController(db_pool, clients)
+            await call_presence_controller.init_schema()
+            print("Salf1 persistent call presence schema ready.")
+        except Exception as exc:
+            call_presence_controller = None
+            print(f"WARNING: call presence feature unavailable: {type(exc).__name__}: {exc}")
 
     if not WORKER_API_TOKEN:
         print("WARNING: WORKER_API_TOKEN is not configured; protected endpoints will return 401.")
@@ -9545,6 +9821,8 @@ async def main():
             tasks.append(asyncio.create_task(presence_loop()))
             tasks.append(asyncio.create_task(session_supervisor_loop()))
             tasks.append(asyncio.create_task(bot_presence_loop()))
+            if call_presence_controller is not None:
+                tasks.append(asyncio.create_task(call_presence_controller.run_forever()))
         if ROLE in {"billing", "all"}:
             tasks.append(asyncio.create_task(billing_loop()))
         await asyncio.Event().wait()

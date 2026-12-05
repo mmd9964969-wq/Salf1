@@ -3,3 +3,4 @@ aiohttp==3.12.15
 asyncpg==0.30.0
 cryptography>=42,<47
 Pillow>=11.3,<13
+py-tgcalls[telethon]==3.0.1
