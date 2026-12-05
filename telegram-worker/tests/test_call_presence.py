@@ -16,6 +16,12 @@ class CallPresenceControllerTests(unittest.TestCase):
             "در حال بررسی",
         )
 
+    def test_call_discovery_retry_is_aligned_with_poll_cycle(self):
+        self.assertLess(
+            CallPresenceController.NO_CALL_RETRY_SECONDS,
+            CallPresenceController.POLL_SECONDS,
+        )
+
     def test_retry_backoff_is_bounded_and_exponential(self):
         self.assertEqual(CallPresenceController.next_backoff(0), 2.0)
         self.assertEqual(CallPresenceController.next_backoff(1), 4.0)
