@@ -6578,7 +6578,7 @@ async def call_presence_stats_command(event, user_id: int):
         return
 
     chat_id = getattr(event, "chat_id", None)
-    if chat_id is None or not bool(getattr(event, "is_group", False)):
+    if chat_id is None or classify_chat_type(event) != "group":
         await event.reply("این دستور را داخل گروه مقصد حضور سلف اجرا کنید.")
         return
 
