@@ -5,6 +5,7 @@ from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
     clock_runtime_blocker,
+    apply_clock_font,
     is_message_not_modified,
 )
 
@@ -39,6 +40,18 @@ class ChatTypeTests(unittest.TestCase):
 
     def test_unknown_chat_is_other(self):
         self.assertEqual(classify_chat_type(self.event()), "other")
+
+
+class ClockFontTests(unittest.TestCase):
+    def test_sans_serif_bold_matches_requested_sample(self):
+        self.assertEqual(apply_clock_font("16:22", "sans_bold"), "𝟭𝟲:𝟮𝟮")
+
+    def test_existing_font_styles_remain_available(self):
+        self.assertEqual(apply_clock_font("16:22", "bold"), "𝟏𝟔:𝟐𝟐")
+        self.assertEqual(apply_clock_font("16:22", "simple"), "16:22")
+
+    def test_font_mapping_preserves_non_digit_characters(self):
+        self.assertEqual(apply_clock_font("16·22 PM", "sans_bold"), "𝟭𝟲·𝟮𝟮 PM")
 
 
 class TelegramEditResponseTests(unittest.TestCase):

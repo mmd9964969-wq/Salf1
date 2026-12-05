@@ -28,6 +28,7 @@ from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
     clock_runtime_blocker,
+    apply_clock_font,
     is_message_not_modified,
 )
 from telethon.errors import (
@@ -3850,7 +3851,7 @@ async def message_event(event, customer_id: str):
                 text,
             )
             if claimed:
-                await event.respond(claimed["response_text"])
+                await event.reply(claimed["response_text"])
                 print({
                     "type": "auto_reply.sent",
                     "customer": customer_key(customer_id),
@@ -4313,6 +4314,7 @@ CLOCK_DEFAULTS = {
 CLOCK_FONT_NAMES = {
     "simple": "ساده",
     "bold": "Bold",
+    "sans_bold": "سن ضخیم",
     "light": "Light",
     "monospace": "Monospace",
     "digital": "Digital",
@@ -4431,18 +4433,6 @@ def _clock_digits(value: str, mode: str) -> str:
     }
     return str(value).translate(maps.get(mode, maps["latin"]))
 
-def _clock_font(value: str, font: str) -> str:
-    sets = {
-        "bold": "𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗",
-        "monospace": "𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿",
-        "digital": "０１２３４５６７８９",
-        "elegant": "𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡",
-    }
-    target = sets.get(font)
-    if not target:
-        return str(value)
-    return str(value).translate(str.maketrans("0123456789", target))
-
 def _clock_safe_timezone(value: str):
     try:
         return ZoneInfo(value)
@@ -4475,7 +4465,7 @@ def clock_format_time(now_utc: datetime, config: dict):
             value += separator + local.strftime("%S")
     value = _clock_digits(value, str(config.get("digits") or "latin"))
     if str(config.get("digits") or "latin") == "latin":
-        value = _clock_font(value, str(config.get("font") or "simple"))
+        value = apply_clock_font(value, str(config.get("font") or "simple"))
     return value, local
 
 def clock_render_value(template: str, now_utc: datetime, config: dict, base_name: str = ""):
@@ -6785,10 +6775,10 @@ def clock_page_markup(page: str, config: dict):
     elif page == "font":
         rows = [
             [{"text":"ساده","callback_data":"clock_font_simple"},{"text":"Bold","callback_data":"clock_font_bold"}],
-            [{"text":"Light","callback_data":"clock_font_light"},{"text":"Monospace","callback_data":"clock_font_monospace"}],
-            [{"text":"Digital","callback_data":"clock_font_digital"},{"text":"Elegant","callback_data":"clock_font_elegant"}],
-            [{"text":"Compact","callback_data":"clock_font_compact"},{"text":"Minimal","callback_data":"clock_font_minimal"}],
-            [{"text":"Custom","callback_data":"clock_font_custom"}],
+            [{"text":"Light","callback_data":"clock_font_light"},{"text":"سن ضخیم","callback_data":"clock_font_sans_bold"}],
+            [{"text":"Monospace","callback_data":"clock_font_monospace"},{"text":"Digital","callback_data":"clock_font_digital"}],
+            [{"text":"Elegant","callback_data":"clock_font_elegant"},{"text":"Compact","callback_data":"clock_font_compact"}],
+            [{"text":"Minimal","callback_data":"clock_font_minimal"},{"text":"Custom","callback_data":"clock_font_custom"}],
         ]
     elif page == "appearance":
         rows = [

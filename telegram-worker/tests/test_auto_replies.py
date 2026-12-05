@@ -41,11 +41,16 @@ class _FakeConnection:
     def transaction(self):
         return _AsyncContext(self)
 
-    async def fetchrow(self, query, *args):
+    async def fetch(self, query, *args):
         if "from salf1_auto_reply_rules" in query:
             _customer_id, _chat_id, normalized = args
-            return self.rule if matches_auto_reply("سلام", normalized, "contains") else None
+            trigger = self.rule["trigger_normalized"]
+            if self.rule["match_mode"] == "exact":
+                return [self.rule] if trigger == normalized else []
+            return [self.rule] if trigger in normalized else []
+        raise AssertionError(f"Unexpected query: {query}")
 
+    async def fetchrow(self, query, *args):
         if "insert into salf1_auto_reply_deliveries" in query:
             customer_id, chat_id, message_id, _rule_id = args
             key = (customer_id, chat_id, message_id)
@@ -100,6 +105,13 @@ class AutoReplyMatchingTests(unittest.TestCase):
     def test_exact_matches_after_normalization(self):
         self.assertTrue(matches_auto_reply("سلام كَيْفَك", "سلام کیفک", "exact"))
 
+    def test_contains_requires_a_complete_persian_word(self):
+        self.assertTrue(matches_auto_reply("سلام", "سلام، حالت خوبه؟", "contains"))
+        self.assertTrue(matches_auto_reply("سلام", "امروز سلام دوست من", "contains"))
+        self.assertFalse(matches_auto_reply("سلام", "سلامتیت", "contains"))
+        self.assertFalse(matches_auto_reply("سلام", "سلامی", "contains"))
+        self.assertFalse(matches_auto_reply("سلام", "خوشسلام", "contains"))
+
 
 class AutoReplyValidationTests(unittest.TestCase):
     def test_default_cooldown_is_five_hours(self):
@@ -129,6 +141,15 @@ class AutoReplyValidationTests(unittest.TestCase):
 
 
 class AutoReplyCooldownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_reply_matches_salutation_but_not_similar_words(self):
+        pool = _FakePool()
+        for message_id, text in enumerate(("سلامتیت", "سلامی", "خوشسلام"), start=1):
+            result = await claim_auto_reply(pool, 1, -100, 101, message_id, text)
+            self.assertIsNone(result, text)
+
+        valid = await claim_auto_reply(pool, 1, -100, 101, 10, "سلام، حالت خوبه؟")
+        self.assertEqual(valid["response_text"], "سلام، حالت خوبه؟")
+
     async def test_cooldown_is_independent_for_each_group_member(self):
         pool = _FakePool()
         now = pool.connection.now

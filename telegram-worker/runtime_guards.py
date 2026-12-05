@@ -7,6 +7,22 @@ CLOCK_DESTINATION_KEYS = (
     "destination_last_name",
 )
 
+CLOCK_FONT_DIGITS = {
+    "bold": "𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗",
+    "monospace": "𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿",
+    "digital": "０１２３４５６７８９",
+    "elegant": "𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡",
+    "sans_bold": "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵",
+}
+
+
+def apply_clock_font(value: str, font: str) -> str:
+    """Apply a Unicode clock digit style, preserving separators and text."""
+    target = CLOCK_FONT_DIGITS.get(str(font or ""))
+    if not target:
+        return str(value)
+    return str(value).translate(str.maketrans("0123456789", target))
+
 
 def classify_chat_type(event) -> str:
     """Return a stable Telegram chat type, treating megagroups as groups.

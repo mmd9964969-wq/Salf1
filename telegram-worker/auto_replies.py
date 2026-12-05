@@ -33,7 +33,12 @@ def matches_auto_reply(trigger: str, message_text: str, match_mode: str = "conta
         return False
     if match_mode == "exact":
         return haystack == needle
-    return match_mode == "contains" and needle in haystack
+    if match_mode == "contains":
+        # Match a complete word/phrase, not a substring inside another word.
+        # Python's Unicode-aware \w keeps Persian and Arabic letters together.
+        pattern = rf"(?<!\w){re.escape(needle)}(?!\w)"
+        return re.search(pattern, haystack, flags=re.UNICODE) is not None
+    return False
 
 
 def validate_auto_reply_rule(trigger: str, response: str, match_mode: str = "contains",
@@ -206,7 +211,7 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
 
     async with pool.acquire() as conn:
         async with conn.transaction():
-            rule = await conn.fetchrow("""
+            candidate_rules = await conn.fetch("""
                 select id, trigger_text, trigger_normalized, response_text,
                        match_mode, cooldown_seconds
                 from salf1_auto_reply_rules
@@ -217,9 +222,19 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
                   )
                 order by case when match_mode='exact' then 0 else 1 end,
                          length(trigger_normalized) desc, id asc
-                limit 1
                 for update
             """, int(customer_id), int(chat_id), normalized)
+            rule = next(
+                (
+                    candidate for candidate in candidate_rules
+                    if matches_auto_reply(
+                        str(candidate["trigger_normalized"]),
+                        normalized,
+                        str(candidate["match_mode"]),
+                    )
+                ),
+                None,
+            )
             if not rule:
                 return None
 
