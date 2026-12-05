@@ -35,6 +35,10 @@ jobs:
         run: python -m pip install --disable-pip-version-check "Pillow>=11.3,<13"
       - name: Install FFmpeg for animated sticker tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install Telegram runtime dependencies
+        run: python -m pip install --disable-pip-version-check -r telegram-worker/requirements.txt
+      - name: Smoke-test PyTgCalls runtime
+        run: python -c "from pytgcalls import PyTgCalls; from pytgcalls.types import GroupCallConfig; print('PyTgCalls runtime import OK')"
 
       - name: Validate JavaScript syntax
         run: |
