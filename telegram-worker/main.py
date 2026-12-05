@@ -6500,7 +6500,7 @@ async def self_features_text(user_id: int):
 
 {rich_button_row(rich_button("› ساعت", "clock"), rich_button("› وضعیت حضور", "presence"))}
 {rich_button_row(rich_button("› پاسخ‌گوی خودکار", "auto_reply", "success"))}
-{rich_button_row(rich_button("› حضور پایدار در کال", "call_presence", "primary"))}
+{rich_button_row(rich_button("› حضور پایدار در کال", "call_presence"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
 
@@ -6544,19 +6544,19 @@ async def call_presence_page(user_id: int, note: str = ""):
     if enabled:
         buttons = [
             rich_button_row(rich_button("› توقف فعالیت", "call_stop", "danger")),
-            rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
+            rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh")),
         ]
     elif selected:
         buttons = [
             rich_button_row(
-                rich_button("› انتخاب گروه دیگر", "call_groups:0", "primary"),
+                rich_button("› انتخاب گروه دیگر", "call_groups:0"),
                 rich_button("› شروع فعالیت", "call_start", "success"),
             ),
             rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
         ]
     else:
         buttons = [
-            rich_button_row(rich_button("› انتخاب گروه", "call_groups:0", "primary")),
+            rich_button_row(rich_button("› انتخاب گروه", "call_groups:0")),
             rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
         ]
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
@@ -6590,7 +6590,7 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
 <blockquote>فهرست گروه‌ها در دسترس نیست. اتصال اکانت را بررسی و دوباره تلاش کنید.</blockquote>
 
 """ + rich_button_row(
-            rich_button("› تلاش دوباره", "call_groups:0", "success"),
+            rich_button("› تلاش دوباره", "call_groups:0"),
             rich_button("‹ بازگشت", "call_presence", "primary"),
         )
 
@@ -6600,7 +6600,7 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
 در فهرست ۲۰۰ گفت‌وگوی اخیر اکانت، گروهی پیدا نشد.
 
 """ + rich_button_row(
-            rich_button("› تازه‌سازی", "call_groups:0", "success"),
+            rich_button("› تازه‌سازی", "call_groups:0"),
             rich_button("‹ بازگشت", "call_presence", "primary"),
         )
 
@@ -6619,14 +6619,14 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
     for group_id, title in groups[start:start + page_size]:
         buttons.append(
             rich_button_row(
-                rich_button("› " + title, f"call_select:{group_id}", "primary")
+                rich_button("› " + title, f"call_select:{group_id}")
             )
         )
     navigation = []
     if page > 0:
-        navigation.append(rich_button("‹ صفحه قبل", f"call_groups:{page - 1}", "primary"))
+        navigation.append(rich_button("› صفحه قبل", f"call_groups:{page - 1}"))
     if page < max_page:
-        navigation.append(rich_button("› صفحه بعد", f"call_groups:{page + 1}", "primary"))
+        navigation.append(rich_button("› صفحه بعد", f"call_groups:{page + 1}"))
     if navigation:
         buttons.append(rich_button_row(*navigation))
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "call_presence", "primary")))
