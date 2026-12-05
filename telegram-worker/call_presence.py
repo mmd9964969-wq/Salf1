@@ -150,6 +150,12 @@ class CallPresenceController:
             ON CONFLICT (telegram_user_id) DO UPDATE SET
                 chat_id=EXCLUDED.chat_id,
                 chat_title=EXCLUDED.chat_title,
+                total_seconds=CASE
+                    WHEN salf1_call_presence.chat_id IS DISTINCT FROM EXCLUDED.chat_id THEN 0
+                    ELSE salf1_call_presence.total_seconds END,
+                call_started_at=CASE
+                    WHEN salf1_call_presence.chat_id IS DISTINCT FROM EXCLUDED.chat_id THEN NULL
+                    ELSE salf1_call_presence.call_started_at END,
                 status='selected',
                 last_error=NULL,
                 updated_at=now()
