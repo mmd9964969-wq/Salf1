@@ -1,7 +1,7 @@
 """Persistent, per-group automatic replies for SALF1.
 
 The Telegram runtime calls this module only for incoming group messages.  The
-database transaction reserves each source message and applies a per-rule
+database transaction reserves each source message and applies a per-user
 cooldown atomically, preventing duplicate replies across worker restarts.
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ MAX_REPLY_LENGTH = 4000
 DEFAULT_COOLDOWN_SECONDS = 30
 MIN_COOLDOWN_SECONDS = 5
 MAX_COOLDOWN_SECONDS = 3600
-USER_COOLDOWN_SECONDS = 3600
+USER_COOLDOWN_SECONDS = 5 * 60 * 60
 
 
 def normalize_auto_reply_text(value: str) -> str:
@@ -237,7 +237,7 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
                 return None
 
             # Atomic per-sender gate: the first message inserts immediately;
-            # later messages from the same sender are rejected for one hour.
+            # later messages from the same sender are rejected for five hours.
             # A different sender has a separate primary-key row and is not delayed.
             cooldown_claim = await conn.fetchrow("""
                 insert into salf1_auto_reply_user_cooldowns
