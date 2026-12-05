@@ -24,7 +24,7 @@ from auto_replies import (
     create_auto_reply_rule, set_auto_reply_enabled, delete_auto_reply_rule,
     update_auto_reply_rule, claim_auto_reply,
 )
-from call_presence import CallPresenceController
+from call_presence import CallPresenceController, format_duration
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
@@ -3423,6 +3423,10 @@ async def handle_self_command(event, customer_id: str, text: str):
     if not is_self_author:
         return False
 
+    if normalized == normalize_text("آمار کال"):
+        await call_presence_stats_command(event, user_id)
+        return True
+
     if normalized in STICKER_COMMAND_ALIASES:
         await handle_sticker_command(event, customer_id)
         return True
@@ -6535,6 +6539,10 @@ async def call_presence_page(user_id: int, note: str = ""):
         "دوربین : خاموش",
         f"ورود مجدد پس از پایان کال : {'فعال' if enabled else 'آماده پس از شروع فعالیت'}",
         "</blockquote>",
+        "",
+        "<b>دستور آمار حضور</b>",
+        "در همین گروه بنویسید: <code>آمار کال</code>",
+        "گزارش فقط برای گروه مقصد ثبت‌شده نمایش داده می‌شود.",
     ]
     if note:
         lines.extend(["", f"<blockquote>{html.escape(note)}</blockquote>"])
@@ -6561,6 +6569,74 @@ async def call_presence_page(user_id: int, note: str = ""):
         ]
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
     return "\n".join(lines) + "\n\n" + "\n".join(buttons)
+
+
+async def call_presence_stats_command(event, user_id: int):
+    """Reply with durable call-presence totals, only in the configured group."""
+    if call_presence_controller is None:
+        await event.reply("سامانه آمار کال در دسترس نیست. کمی بعد دوباره تلاش کنید.")
+        return
+
+    chat_id = getattr(event, "chat_id", None)
+    if chat_id is None or not bool(getattr(event, "is_group", False)):
+        await event.reply("این دستور را داخل گروه مقصد حضور سلف اجرا کنید.")
+        return
+
+    record = await call_presence_controller.get_record(user_id)
+    if not record or record.get("chat_id") is None:
+        await event.reply("هنوز گروهی برای حضور پایدار در کال انتخاب نشده است.")
+        return
+
+    target_chat_id = int(record["chat_id"])
+    if int(chat_id) != target_chat_id:
+        await event.reply(
+            "این گروه، مقصد ثبت‌شدهٔ حضور سلف نیست. "
+            "دستور «آمار کال» را در گروه انتخاب‌شده اجرا کنید."
+        )
+        return
+
+    stats = await call_presence_controller.get_stats(user_id)
+    total_seconds = int(stats.get("total_seconds", 0) or 0)
+    current_seconds = int(stats.get("current_seconds", 0) or 0)
+    total_with_current = total_seconds + current_seconds
+    enabled = bool(record.get("enabled"))
+    status = str(record.get("status") or "unconfigured")
+    status_labels = {
+        "in_call": "داخل کال؛ میکروفون خاموش",
+        "waiting": "بیرون کال؛ در انتظار شروع تماس",
+        "joining": "در حال ورود به کال",
+        "starting": "در حال راه‌اندازی پایش",
+        "reconnecting": "در حال بازیابی اتصال",
+        "self_disabled": "سرویس سلف خاموش است",
+        "access_lost": "دسترسی به گروه از دست رفته است",
+        "rate_limited": "محدودیت موقت تلگرام",
+        "error": "خطای موقت در اتصال",
+        "stopped": "فعالیت متوقف است",
+        "selected": "گروه انتخاب شده؛ هنوز شروع نشده",
+        "unconfigured": "گروهی انتخاب نشده است",
+    }
+    call_now = format_duration(current_seconds) if stats.get("call_started_at") else "اکنون داخل کال نیست"
+    payload = f"""─────━━───── ◈ ─────━━─────
+
+◈ دفتر کلانتر | آمار حضور در کال
+
+این گزارش فقط زمان‌هایی را حساب می‌کند که سلف واقعاً به تماس صوتی این گروه متصل بوده است؛ زمان انتظار بیرون کال جزو آمار نیست.
+
+★ - مشخصات شهر
+⛂ - نام گروه : {html.escape(str(record.get("chat_title") or "بدون نام"))}
+⛂ - شناسه گروه : <code>{target_chat_id}</code>
+
+★ - گزارش حضور
+⛂ - مجموع زمان حضور : <b>{format_duration(total_with_current)}</b>
+⛂ - زمان کال جاری : {call_now}
+⛂ - وضعیت فعلی : {html.escape(status_labels.get(status, "در حال بررسی"))}
+⛂ - پایش خودکار : {"✓ فعال" if enabled else "✗ متوقف"}
+
+★ - یادداشت کلانتر
+⛂ - برای تازه‌سازی گزارش، دوباره دستور «آمار کال» را بفرستید.
+
+─────━━───── ◈ ─────━━─────"""
+    await event.reply(payload)
 
 
 async def call_presence_groups_page(user_id: int, page: int = 0):
