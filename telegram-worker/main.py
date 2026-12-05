@@ -6595,7 +6595,7 @@ async def call_presence_stats_command(event, user_id: int):
         )
         return
 
-    stats = await call_presence_controller.get_stats(user_id)
+    stats = await call_presence_controller.get_stats(user_id, target_chat_id)
     total_seconds = int(stats.get("total_seconds", 0) or 0)
     current_seconds = int(stats.get("current_seconds", 0) or 0)
     total_with_current = total_seconds + current_seconds
