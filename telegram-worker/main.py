@@ -803,6 +803,63 @@ def owner_unlimited(customer_id: str, username: str | None = None) -> bool:
     return bool(CREATOR_USERNAME and candidate == CREATOR_USERNAME.casefold())
 
 
+async def ensure_bot_users_table():
+    """Create the core SALF1 account table before any worker task queries it.
+
+    This migration is additive and safe to run on every startup. Existing rows
+    and columns are preserved; only missing columns are added.
+    """
+    if db_pool is None:
+        raise RuntimeError("DATABASE_URL is not configured")
+
+    await db_pool.execute(
+        """
+        CREATE TABLE IF NOT EXISTS salf1_bot_users (
+            telegram_user_id BIGINT PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            referrer_user_id BIGINT,
+            referral_rewarded BOOLEAN NOT NULL DEFAULT FALSE,
+            referral_count BIGINT NOT NULL DEFAULT 0,
+            tron_balance BIGINT NOT NULL DEFAULT 0,
+            account_connected BOOLEAN NOT NULL DEFAULT FALSE,
+            salf_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            unlimited BOOLEAN NOT NULL DEFAULT FALSE,
+            trial_expires_at TIMESTAMPTZ,
+            bot_presence_state TEXT NOT NULL DEFAULT 'unknown',
+            bot_presence_checked_at TIMESTAMPTZ,
+            bot_presence_error TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+    await db_pool.execute(
+        """
+        ALTER TABLE salf1_bot_users
+          ADD COLUMN IF NOT EXISTS username TEXT,
+          ADD COLUMN IF NOT EXISTS first_name TEXT,
+          ADD COLUMN IF NOT EXISTS referrer_user_id BIGINT,
+          ADD COLUMN IF NOT EXISTS referral_rewarded BOOLEAN NOT NULL DEFAULT FALSE,
+          ADD COLUMN IF NOT EXISTS referral_count BIGINT NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS tron_balance BIGINT NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS account_connected BOOLEAN NOT NULL DEFAULT FALSE,
+          ADD COLUMN IF NOT EXISTS salf_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+          ADD COLUMN IF NOT EXISTS unlimited BOOLEAN NOT NULL DEFAULT FALSE,
+          ADD COLUMN IF NOT EXISTS trial_expires_at TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS bot_presence_state TEXT NOT NULL DEFAULT 'unknown',
+          ADD COLUMN IF NOT EXISTS bot_presence_checked_at TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS bot_presence_error TEXT,
+          ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        """
+    )
+    await db_pool.execute(
+        "CREATE INDEX IF NOT EXISTS salf1_bot_users_username_idx "
+        "ON salf1_bot_users (lower(username))"
+    )
+
+
 async def set_account_health_columns():
     if db_pool is None:
         return
@@ -9377,6 +9434,8 @@ async def main():
                 command_timeout=15,
             )
             print("Salf1 worker database connected.")
+            await ensure_bot_users_table()
+            print("Salf1 core account schema ready.")
             await init_web_login_tokens_table()
             await init_session_vault_table()
             await init_command_runtime_tables()
