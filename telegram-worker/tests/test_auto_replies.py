@@ -50,8 +50,8 @@ class AutoReplyMatchingTests(unittest.TestCase):
 
 
 class AutoReplyUserCooldownTests(unittest.TestCase):
-    def test_user_cooldown_is_one_hour(self):
-        self.assertEqual(USER_COOLDOWN_SECONDS, 60 * 60)
+    def test_user_cooldown_is_five_hours(self):
+        self.assertEqual(USER_COOLDOWN_SECONDS, 5 * 60 * 60)
 
 
 class AutoReplyValidationTests(unittest.TestCase):
