@@ -105,6 +105,28 @@ class CallPresenceController:
         )
         await self.pool.execute("ALTER TABLE salf1_call_presence ADD COLUMN IF NOT EXISTS total_seconds BIGINT NOT NULL DEFAULT 0")
         await self.pool.execute("ALTER TABLE salf1_call_presence ADD COLUMN IF NOT EXISTS call_started_at TIMESTAMPTZ")
+        await self.pool.execute(
+            """
+            CREATE TABLE IF NOT EXISTS salf1_call_presence_stats (
+                telegram_user_id BIGINT NOT NULL,
+                chat_id BIGINT NOT NULL,
+                total_seconds BIGINT NOT NULL DEFAULT 0,
+                call_started_at TIMESTAMPTZ,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (telegram_user_id, chat_id)
+            )
+            """
+        )
+        await self.pool.execute(
+            """
+            INSERT INTO salf1_call_presence_stats
+                (telegram_user_id, chat_id, total_seconds, call_started_at, updated_at)
+            SELECT telegram_user_id, chat_id, total_seconds, call_started_at, updated_at
+            FROM salf1_call_presence
+            WHERE chat_id IS NOT NULL
+            ON CONFLICT (telegram_user_id, chat_id) DO NOTHING
+            """
+        )
 
     async def get_record(self, user_id: int) -> dict[str, Any] | None:
         if self.pool is None:
@@ -120,7 +142,7 @@ class CallPresenceController:
         )
         return dict(row) if row else None
 
-    async def get_stats(self, user_id: int) -> dict[str, Any]:
+    async def get_stats(self, user_id: int, chat_id: int) -> dict[str, Any]:
         row = await self.pool.fetchrow(
             """
             SELECT total_seconds,
@@ -128,10 +150,11 @@ class CallPresenceController:
                         THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - call_started_at))::BIGINT)
                         ELSE 0 END AS current_seconds,
                    call_started_at
-            FROM salf1_call_presence
-            WHERE telegram_user_id=$1
+            FROM salf1_call_presence_stats
+            WHERE telegram_user_id=$1 AND chat_id=$2
             """,
             int(user_id),
+            int(chat_id),
         )
         if row is None:
             return {"total_seconds": 0, "current_seconds": 0, "call_started_at": None}
@@ -171,6 +194,15 @@ class CallPresenceController:
         self.joined.pop(str(user_id), None)
         self.retry_at.pop(str(user_id), None)
         self.backoff_attempts.pop(str(user_id), None)
+        await self.pool.execute(
+            """
+            INSERT INTO salf1_call_presence_stats (telegram_user_id, chat_id)
+            VALUES ($1, $2)
+            ON CONFLICT (telegram_user_id, chat_id) DO NOTHING
+            """,
+            int(user_id),
+            int(chat_id),
+        )
 
     async def activate(self, user_id: int) -> None:
         row = await self.pool.fetchrow(
@@ -206,6 +238,22 @@ class CallPresenceController:
         lock = self.locks.setdefault(key, asyncio.Lock())
         async with lock:
             row = await self.get_record(user_id)
+            await self.pool.execute(
+                """
+                UPDATE salf1_call_presence_stats AS stats
+                SET total_seconds = stats.total_seconds + CASE
+                        WHEN stats.call_started_at IS NOT NULL
+                        THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - stats.call_started_at))::BIGINT)
+                        ELSE 0 END,
+                    call_started_at=NULL,
+                    updated_at=now()
+                FROM salf1_call_presence AS presence
+                WHERE presence.telegram_user_id=$1
+                  AND stats.telegram_user_id=$1
+                  AND stats.chat_id=presence.chat_id
+                """,
+                int(user_id),
+            )
             await self.pool.execute(
                 """
                 UPDATE salf1_call_presence
@@ -247,6 +295,25 @@ class CallPresenceController:
         value = (status, normalized_error)
         if self.last_written.get(key) == value:
             return
+        await self.pool.execute(
+            """
+            UPDATE salf1_call_presence_stats AS stats
+            SET total_seconds = stats.total_seconds + CASE
+                    WHEN stats.call_started_at IS NOT NULL AND $2 <> 'in_call'
+                    THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - stats.call_started_at))::BIGINT)
+                    ELSE 0 END,
+                call_started_at = CASE
+                    WHEN $2 = 'in_call' THEN COALESCE(stats.call_started_at, now())
+                    ELSE NULL END,
+                updated_at=now()
+            FROM salf1_call_presence AS presence
+            WHERE presence.telegram_user_id=$1
+              AND stats.telegram_user_id=$1
+              AND stats.chat_id=presence.chat_id
+            """,
+            int(user_id),
+            status,
+        )
         await self.pool.execute(
             """
             UPDATE salf1_call_presence
@@ -307,6 +374,22 @@ class CallPresenceController:
             if status & (ChatUpdate.Status.KICKED | ChatUpdate.Status.LEFT_GROUP):
                 key = str(user_id)
                 self.joined.pop(key, None)
+                await self.pool.execute(
+                    """
+                    UPDATE salf1_call_presence_stats AS stats
+                    SET total_seconds = stats.total_seconds + CASE
+                            WHEN stats.call_started_at IS NOT NULL
+                            THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - stats.call_started_at))::BIGINT)
+                            ELSE 0 END,
+                        call_started_at=NULL,
+                        updated_at=now()
+                    FROM salf1_call_presence AS presence
+                    WHERE presence.telegram_user_id=$1
+                      AND stats.telegram_user_id=$1
+                      AND stats.chat_id=presence.chat_id
+                    """,
+                    int(user_id),
+                )
                 await self.pool.execute(
                     """
                     UPDATE salf1_call_presence
