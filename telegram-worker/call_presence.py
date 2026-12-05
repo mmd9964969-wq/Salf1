@@ -25,7 +25,7 @@ def format_duration(seconds: int) -> str:
         parts.append(f"{hours} ساعت")
     if minutes:
         parts.append(f"{minutes} دقیقه")
-    if value and not parts:
+    if value:
         parts.append(f"{value} ثانیه")
     if not parts:
         parts.append("کمتر از یک دقیقه")
