@@ -24,6 +24,7 @@ from auto_replies import (
     create_auto_reply_rule, set_auto_reply_enabled, delete_auto_reply_rule,
     update_auto_reply_rule, claim_auto_reply,
 )
+from runtime_guards import classify_chat_type, clock_destination_keys, clock_runtime_blocker
 from telethon.errors import (
     ApiIdInvalidError,
     PasswordHashInvalidError,
@@ -3808,14 +3809,10 @@ async def message_event(event, customer_id: str):
     if not enabled_cache.get(customer_id, False):
         return
 
-    if event.is_private:
-        chat_type = "pm"
-    elif event.is_channel:
-        chat_type = "channel"
-    elif event.is_group:
-        chat_type = "group"
-    else:
-        chat_type = "other"
+    # Telethon can mark a megagroup as both a channel and a group. Classify
+    # group-like channel entities before broadcast channels so auto-replies
+    # are not accidentally skipped in supergroups.
+    chat_type = classify_chat_type(event)
 
     payload = {
         "type": "telegram.message",
@@ -4574,8 +4571,14 @@ async def clock_stats_update(user_id: int, key: str, amount: int = 1):
 
 async def clock_apply_now(user_id: int, force: bool = False):
     config = await clock_get_settings(user_id)
+    if bool(config.get("enabled")) and not clock_destination_keys(config):
+        if config.get("logging"):
+            print(f"Clock paused for {customer_key(str(user_id))}: destination_not_selected")
+        return {"ok": False, "reason": "destination_missing"}
     client = clients.get(str(user_id))
     if client is None or not client.is_connected():
+        if config.get("enabled") and config.get("logging"):
+            print(f"Clock paused for {customer_key(str(user_id))}: client_offline")
         return {"ok": False, "reason": "client_offline"}
     try:
         if not await client.is_user_authorized():
@@ -6505,15 +6508,24 @@ async def clock_settings_text(user_id: int):
     config = await clock_get_settings(user_id)
     row = await clock_record(user_id)
     stats = _clock_json(row["stats"], {}) if row else {}
-    time_text, _ = clock_format_time(datetime.now(timezone.utc), config)
-    destinations = sum(
-        1 for key in (
-            "destination_name",
-            "destination_bio",
-            "destination_last_name",
-            "destination_profile",
-        ) if config.get(key)
+    account_row = await db_user(str(user_id))
+    client = clients.get(str(user_id))
+    account_connected = bool(account_row and account_row["account_connected"])
+    salf_enabled = bool(account_row and account_row["salf_enabled"])
+    client_connected = bool(client and client.is_connected())
+    blocker = clock_runtime_blocker(
+        config,
+        account_connected=account_connected,
+        salf_enabled=salf_enabled,
+        client_connected=client_connected,
     )
+    readiness = {
+        "account_disconnected": "نشست تلگرام متصل نیست",
+        "salf_disabled": "سلف خاموش است",
+        "destination_missing": "مقصد ساعت انتخاب نشده است",
+    }.get(blocker, "آماده اجرا")
+    time_text, _ = clock_format_time(datetime.now(timezone.utc), config)
+    destinations = len(clock_destination_keys(config))
     effective_interval = max(1, int(config.get("update_interval_seconds") or 1))
     return f"""<b>Sᴀʟғ1 · مرکز ساعت</b>
 
@@ -6535,6 +6547,12 @@ async def clock_settings_text(user_id: int):
 Bio : {"فعال" if config.get("destination_bio") else "خاموش"}
 نام خانوادگی : {"فعال" if config.get("destination_last_name") else "خاموش"}
 تصویر پروفایل : {"غیرفعال" if not config.get("destination_profile") else "آماده توسعه"}
+
+<b>وضعیت اجرای واقعی</b>
+
+نشست حساب : {"متصل" if client_connected and account_connected else "قطع"}
+سرویس سلف : {"فعال" if salf_enabled else "خاموش"}
+آمادگی موتور : {readiness}
 
 <b>آمار</b>
 
@@ -8277,11 +8295,63 @@ PV یا گروه را در پیام بعدی ارسال کنید.
 
     if data == "clock_toggle":
         config = await clock_get_settings(user_id)
-        config["enabled"] = not bool(config.get("enabled"))
+        turning_on = not bool(config.get("enabled"))
+        if turning_on:
+            # Refresh the saved account session before reporting the clock as
+            # active; a successful Railway deployment alone is not enough.
+            await account_health_snapshot(str(user_id), force=True)
+            account_row = await db_user(str(user_id))
+            client = clients.get(str(user_id))
+            blocker = clock_runtime_blocker(
+                config,
+                account_connected=bool(account_row and account_row["account_connected"]),
+                salf_enabled=bool(account_row and account_row["salf_enabled"]),
+                client_connected=bool(client and client.is_connected()),
+            )
+            if blocker:
+                messages = {
+                    "account_disconnected": "نشست حساب تلگرام متصل نیست. ابتدا اتصال اکانت را از پنل بررسی و دوباره برقرار کن.",
+                    "salf_disabled": "سلف خاموش است. ابتدا سلف را از بخش مدیریت روشن کن.",
+                    "destination_missing": "هیچ مقصدی برای ساعت انتخاب نشده است. ابتدا حداقل یکی از «نام»، «Bio» یا «نام خانوادگی» را در بخش مقصدهای ساعت فعال کن.",
+                }
+                if blocker == "destination_missing":
+                    destination_config = await clock_get_settings(user_id)
+                    destination_text = await clock_page_text(user_id, "destinations")
+                    await bot_edit(
+                        chat_id,
+                        message_id,
+                        destination_text + "\n\n<b>موتور ساعت هنوز روشن نشد</b>\n" + messages[blocker],
+                        clock_page_markup("destinations", destination_config),
+                    )
+                else:
+                    await bot_edit(
+                        chat_id,
+                        message_id,
+                        await clock_settings_text(user_id) + "\n\n<b>موتور ساعت روشن نشد</b>\n" + messages[blocker],
+                        await clock_main_markup_async(user_id),
+                    )
+                return
+        config["enabled"] = turning_on
         await clock_save_settings(user_id, config)
         clock_last_outputs.pop(str(user_id), None)
-        await clock_apply_now(user_id, force=True)
-        await bot_edit(chat_id, message_id, await clock_settings_text(user_id), await clock_main_markup_async(user_id))
+        result = await clock_apply_now(user_id, force=True)
+        note = ""
+        if isinstance(result, dict) and not result.get("ok"):
+            reason = result.get("reason")
+            if reason == "flood_wait":
+                note = f"\n\nمحدودیت موقت تلگرام؛ تلاش بعدی پس از {int(result.get('seconds') or 0)} ثانیه انجام می‌شود."
+            elif reason == "update_failed":
+                note = "\n\nتلگرام تغییر پروفایل را نپذیرفت؛ گزارش خطا در لاگ Worker ثبت شد."
+            elif reason == "unauthorized":
+                note = "\n\nنشست تلگرام نیاز به اتصال مجدد دارد."
+            elif reason == "client_offline":
+                note = "\n\nاتصال نشست قطع است؛ موتور ساعت تا اتصال مجدد اجرا نمی‌شود."
+        await bot_edit(
+            chat_id,
+            message_id,
+            await clock_settings_text(user_id) + note,
+            await clock_main_markup_async(user_id),
+        )
         return
 
     if data in {"clock_dest_name","clock_dest_bio","clock_dest_last"}:

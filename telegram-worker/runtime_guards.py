@@ -1,0 +1,53 @@
+"""Pure runtime guards shared by SALF1 event handling and clock setup."""
+from __future__ import annotations
+
+CLOCK_DESTINATION_KEYS = (
+    "destination_name",
+    "destination_bio",
+    "destination_last_name",
+)
+
+
+def classify_chat_type(event) -> str:
+    """Return a stable Telegram chat type, treating megagroups as groups.
+
+    Telethon may expose a megagroup as both is_channel and is_group. Some
+    event/entity combinations only expose chat.megagroup or chat.gigagroup;
+    those are groups too. Broadcast channels stay channels.
+    """
+    if bool(getattr(event, "is_private", False)):
+        return "pm"
+
+    chat = getattr(event, "chat", None)
+    if (
+        bool(getattr(event, "is_group", False))
+        or bool(getattr(chat, "megagroup", False))
+        or bool(getattr(chat, "gigagroup", False))
+    ):
+        return "group"
+
+    if bool(getattr(event, "is_channel", False)):
+        return "channel"
+    return "other"
+
+
+def clock_destination_keys(config: dict) -> tuple[str, ...]:
+    """Only destinations currently supported by the live clock engine."""
+    return tuple(key for key in CLOCK_DESTINATION_KEYS if bool((config or {}).get(key)))
+
+
+def clock_runtime_blocker(
+    config: dict,
+    *,
+    account_connected: bool,
+    salf_enabled: bool,
+    client_connected: bool,
+) -> str | None:
+    """Explain why an enabled clock cannot make profile updates."""
+    if not account_connected or not client_connected:
+        return "account_disconnected"
+    if not salf_enabled:
+        return "salf_disabled"
+    if not clock_destination_keys(config):
+        return "destination_missing"
+    return None

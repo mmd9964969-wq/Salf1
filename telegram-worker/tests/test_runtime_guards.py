@@ -1,0 +1,106 @@
+import unittest
+from types import SimpleNamespace
+
+from runtime_guards import classify_chat_type, clock_destination_keys, clock_runtime_blocker
+
+
+class ChatTypeTests(unittest.TestCase):
+    def event(self, *, private=False, group=False, channel=False, megagroup=False, gigagroup=False, broadcast=False):
+        return SimpleNamespace(
+            is_private=private,
+            is_group=group,
+            is_channel=channel,
+            chat=SimpleNamespace(
+                megagroup=megagroup,
+                gigagroup=gigagroup,
+                broadcast=broadcast,
+            ),
+        )
+
+    def test_private_chat_is_private(self):
+        self.assertEqual(classify_chat_type(self.event(private=True)), "pm")
+
+    def test_megagroup_marked_as_both_channel_and_group_is_group(self):
+        self.assertEqual(classify_chat_type(self.event(group=True, channel=True, megagroup=True)), "group")
+
+    def test_megagroup_entity_fallback_is_group(self):
+        self.assertEqual(classify_chat_type(self.event(channel=True, megagroup=True)), "group")
+
+    def test_gigagroup_entity_fallback_is_group(self):
+        self.assertEqual(classify_chat_type(self.event(channel=True, gigagroup=True)), "group")
+
+    def test_broadcast_channel_is_not_group(self):
+        self.assertEqual(classify_chat_type(self.event(channel=True, broadcast=True)), "channel")
+
+    def test_unknown_chat_is_other(self):
+        self.assertEqual(classify_chat_type(self.event()), "other")
+
+
+class ClockRuntimeGuardTests(unittest.TestCase):
+    def test_destination_keys_exclude_unimplemented_profile_photo(self):
+        self.assertEqual(
+            clock_destination_keys({
+                "destination_name": True,
+                "destination_bio": False,
+                "destination_last_name": True,
+                "destination_profile": True,
+            }),
+            ("destination_name", "destination_last_name"),
+        )
+
+    def test_clock_requires_connected_account_and_client(self):
+        config = {"destination_name": True}
+        self.assertEqual(
+            clock_runtime_blocker(
+                config,
+                account_connected=False,
+                salf_enabled=True,
+                client_connected=True,
+            ),
+            "account_disconnected",
+        )
+        self.assertEqual(
+            clock_runtime_blocker(
+                config,
+                account_connected=True,
+                salf_enabled=True,
+                client_connected=False,
+            ),
+            "account_disconnected",
+        )
+
+    def test_clock_requires_salf_enabled(self):
+        self.assertEqual(
+            clock_runtime_blocker(
+                {"destination_name": True},
+                account_connected=True,
+                salf_enabled=False,
+                client_connected=True,
+            ),
+            "salf_disabled",
+        )
+
+    def test_clock_requires_a_live_destination(self):
+        self.assertEqual(
+            clock_runtime_blocker(
+                {"destination_profile": True},
+                account_connected=True,
+                salf_enabled=True,
+                client_connected=True,
+            ),
+            "destination_missing",
+        )
+
+    def test_clock_is_ready_with_one_live_destination(self):
+        self.assertIsNone(
+            clock_runtime_blocker(
+                {"destination_bio": True},
+                account_connected=True,
+                salf_enabled=True,
+                client_connected=True,
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
