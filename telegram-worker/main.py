@@ -20,8 +20,9 @@ from telethon.tl.types import MessageEntityCustomEmoji, SendMessageTypingAction,
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sticker_renderer import StickerRenderError, render_static_sticker, render_video_sticker, static_sticker_dimensions
 from auto_replies import (
-    init_auto_reply_tables, list_auto_reply_rules, create_auto_reply_rule,
-    set_auto_reply_enabled, delete_auto_reply_rule, update_auto_reply_rule, claim_auto_reply,
+    DEFAULT_COOLDOWN_SECONDS, init_auto_reply_tables, list_auto_reply_rules,
+    create_auto_reply_rule, set_auto_reply_enabled, delete_auto_reply_rule,
+    update_auto_reply_rule, claim_auto_reply,
 )
 from telethon.errors import (
     ApiIdInvalidError,
@@ -3764,7 +3765,7 @@ async def message_event(event, customer_id: str):
         "customer_id": customer_id,
         "message": {
             "chat_id": getattr(event.chat, "id", None),
-            "sender_id": getattr(event.sender, "id", None) if event.sender else None,
+            "sender_id": getattr(event, "sender_id", None),
             "text": text[:4000],
             "message_id": getattr(event.message, "id", None),
             "date": event.message.date.isoformat() if event.message and event.message.date else None,
@@ -3785,6 +3786,7 @@ async def message_event(event, customer_id: str):
                 db_pool,
                 int(customer_id),
                 int(getattr(event, "chat_id", 0) or 0),
+                int(payload["message"]["sender_id"] or 0),
                 int(getattr(event.message, "id", 0) or 0),
                 text,
             )
@@ -6371,7 +6373,7 @@ async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
             f"عبارت : <code>{html.escape(str(rule['trigger_text']))}</code>",
             f"نوع تشخیص : {mode}",
             f"پاسخ : {html.escape(str(rule['response_text'])[:220])}",
-            f"فاصله پاسخ : {int(rule['cooldown_seconds'])} ثانیه",
+            f"فاصله پاسخ : ۵ ساعت برای هر کاربر",
             "",
         ])
         toggle_label = "› غیرفعال‌سازی" if rule["enabled"] else "› فعال‌سازی"
@@ -7256,7 +7258,7 @@ async def process_bot_message(message: dict):
             try:
                 await create_auto_reply_rule(
                     db_pool, user_id, target_group, group_title,
-                    trigger, response_text, "contains", 30,
+                    trigger, response_text, "contains", DEFAULT_COOLDOWN_SECONDS,
                 )
             except ValueError as exc:
                 current_state["state"] = "auto_reply_trigger"
