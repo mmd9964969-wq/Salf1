@@ -9461,6 +9461,14 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         return
 
     if data == "disconnect":
+        if call_presence_controller is not None:
+            try:
+                await call_presence_controller.deactivate(user_id)
+            except Exception as exc:
+                print(
+                    f"Call presence logout cleanup failed for {customer_key(str(user_id))}: "
+                    f"{type(exc).__name__}"
+                )
         await presence_stop_all(user_id, mark_offline=True)
         presence_next_online.pop(str(user_id), None)
         presence_last_online_state.pop(str(user_id), None)
