@@ -3,10 +3,17 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from call_presence import CallPresenceController
+from call_presence import CallPresenceController, format_duration
 
 
 class CallPresenceControllerTests(unittest.TestCase):
+
+    def test_format_duration_uses_persian_units(self):
+        self.assertEqual(format_duration(0), "کمتر از یک دقیقه")
+        self.assertEqual(format_duration(125), "۲ دقیقه و ۵ ثانیه")
+        self.assertEqual(format_duration(3661), "۱ ساعت و ۱ دقیقه")
+        self.assertEqual(format_duration(90061), "۱ روز و ۱ ساعت و ۱ دقیقه")
+
     def test_waiting_status_has_persian_label(self):
         self.assertIn("کال", CallPresenceController.status_label("waiting"))
 
