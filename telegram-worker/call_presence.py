@@ -38,6 +38,8 @@ class CallPresenceController:
         "ChatForbiddenError",
         "UserBannedInChannelError",
         "UserNotParticipantError",
+        "ChatAdminRequiredError",
+        "GroupcallForbiddenError",
     }
 
     def __init__(self, pool: Any, clients: dict[str, Any]):
@@ -168,9 +170,10 @@ class CallPresenceController:
                     await engine.leave_call(chat_id)
                 except Exception as exc:
                     print(
-                        f"Call presence leave deferred for {key}: "
+                        f"Call presence leave fallback for {key}: "
                         f"{type(exc).__name__}"
                     )
+                    await self._leave_stale_local_call(engine, chat_id)
             self.joined.pop(key, None)
             self.reconnect_pending.discard(key)
             self.retry_at.pop(key, None)
@@ -188,7 +191,6 @@ class CallPresenceController:
         value = (status, normalized_error)
         if self.last_written.get(key) == value:
             return
-        self.last_written[key] = value
         await self.pool.execute(
             """
             UPDATE salf1_call_presence
@@ -199,6 +201,7 @@ class CallPresenceController:
             status,
             normalized_error,
         )
+        self.last_written[key] = value
 
     async def _engine_for(self, user_id: int, client: Any) -> Any:
         key = str(user_id)
@@ -353,7 +356,7 @@ class CallPresenceController:
                     await self._write_state(user_id, "in_call")
                 except Exception as exc:
                     error_name = type(exc).__name__
-                    if error_name == "NoActiveGroupCall":
+                    if error_name in {"NoActiveGroupCall", "GroupcallInvalidError"}:
                         self.joined.pop(key, None)
                         self.retry_at[key] = time.monotonic() + self.NO_CALL_RETRY_SECONDS
                         await self._write_state(user_id, "waiting")
