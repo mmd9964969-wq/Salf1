@@ -77,10 +77,14 @@ class CallPresenceController:
                 status TEXT NOT NULL DEFAULT 'unconfigured',
                 last_error TEXT,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                total_seconds BIGINT NOT NULL DEFAULT 0,
+                call_started_at TIMESTAMPTZ,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
             """
         )
+        await self.pool.execute("ALTER TABLE salf1_call_presence ADD COLUMN IF NOT EXISTS total_seconds BIGINT NOT NULL DEFAULT 0")
+        await self.pool.execute("ALTER TABLE salf1_call_presence ADD COLUMN IF NOT EXISTS call_started_at TIMESTAMPTZ")
 
     async def get_record(self, user_id: int) -> dict[str, Any] | None:
         if self.pool is None:
@@ -88,13 +92,34 @@ class CallPresenceController:
         row = await self.pool.fetchrow(
             """
             SELECT telegram_user_id, chat_id, chat_title, enabled, status,
-                   last_error, updated_at
+                   last_error, total_seconds, call_started_at, updated_at
             FROM salf1_call_presence
             WHERE telegram_user_id=$1
             """,
             int(user_id),
         )
         return dict(row) if row else None
+
+    async def get_stats(self, user_id: int) -> dict[str, Any]:
+        row = await self.pool.fetchrow(
+            """
+            SELECT total_seconds,
+                   CASE WHEN call_started_at IS NOT NULL
+                        THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - call_started_at))::BIGINT)
+                        ELSE 0 END AS current_seconds,
+                   call_started_at
+            FROM salf1_call_presence
+            WHERE telegram_user_id=$1
+            """,
+            int(user_id),
+        )
+        if row is None:
+            return {"total_seconds": 0, "current_seconds": 0, "call_started_at": None}
+        return {
+            "total_seconds": int(row["total_seconds"] or 0),
+            "current_seconds": int(row["current_seconds"] or 0),
+            "call_started_at": row["call_started_at"],
+        }
 
     async def set_target(self, user_id: int, chat_id: int, title: str) -> None:
         row = await self.pool.fetchrow(
@@ -158,7 +183,12 @@ class CallPresenceController:
             await self.pool.execute(
                 """
                 UPDATE salf1_call_presence
-                SET enabled=FALSE, status='stopped', last_error=NULL, updated_at=now()
+                SET total_seconds = total_seconds + CASE
+                        WHEN call_started_at IS NOT NULL
+                        THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - call_started_at))::BIGINT)
+                        ELSE 0 END,
+                    call_started_at=NULL,
+                    enabled=FALSE, status='stopped', last_error=NULL, updated_at=now()
                 WHERE telegram_user_id=$1
                 """,
                 int(user_id),
@@ -194,7 +224,14 @@ class CallPresenceController:
         await self.pool.execute(
             """
             UPDATE salf1_call_presence
-            SET status=$2, last_error=$3, updated_at=now()
+            SET total_seconds = total_seconds + CASE
+                    WHEN call_started_at IS NOT NULL AND $2 <> 'in_call'
+                    THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - call_started_at))::BIGINT)
+                    ELSE 0 END,
+                call_started_at = CASE
+                    WHEN $2 = 'in_call' THEN COALESCE(call_started_at, now())
+                    ELSE NULL END,
+                status=$2, last_error=$3, updated_at=now()
             WHERE telegram_user_id=$1
             """,
             int(user_id),
