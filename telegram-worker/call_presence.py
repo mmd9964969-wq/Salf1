@@ -14,7 +14,7 @@ from typing import Any
 
 class CallPresenceController:
     POLL_SECONDS = 4.0
-    NO_CALL_RETRY_SECONDS = 5.0
+    NO_CALL_RETRY_SECONDS = 3.0
     MAX_BACKOFF_SECONDS = 60.0
     MAX_CONCURRENT_USERS = 3
 
