@@ -1,8 +1,8 @@
-"""Persistent, per-group automatic replies for SALF1.
+"""Persistent, per-user automatic replies for SALF1.
 
-The Telegram runtime calls this module only for incoming group messages.  The
-database transaction reserves each source message and applies a per-rule
-cooldown atomically, preventing duplicate replies across worker restarts.
+Each user receives a matching rule's response at most once every five hours.
+Cooldowns are stored per customer, group, rule, and Telegram sender in
+PostgreSQL, so they survive worker restarts and do not affect other members.
 """
 from __future__ import annotations
 
@@ -11,9 +11,7 @@ from typing import Any
 
 MAX_TRIGGER_LENGTH = 100
 MAX_REPLY_LENGTH = 4000
-DEFAULT_COOLDOWN_SECONDS = 30
-MIN_COOLDOWN_SECONDS = 5
-MAX_COOLDOWN_SECONDS = 3600
+DEFAULT_COOLDOWN_SECONDS = 5 * 60 * 60
 
 
 def normalize_auto_reply_text(value: str) -> str:
@@ -26,7 +24,6 @@ def normalize_auto_reply_text(value: str) -> str:
     text = text.replace("\u200c", " ").replace("\u200f", "").replace("\u200e", "")
     text = re.sub(r"[\u064b-\u065f\u0670\u0640]", "", text)
     return re.sub(r"\s+", " ", text).strip()
-
 
 
 def matches_auto_reply(trigger: str, message_text: str, match_mode: str = "contains") -> bool:
@@ -54,16 +51,18 @@ def validate_auto_reply_rule(trigger: str, response: str, match_mode: str = "con
         raise ValueError(f"متن پاسخ حداکثر {MAX_REPLY_LENGTH} کاراکتر است.")
     if mode not in {"exact", "contains"}:
         raise ValueError("نوع تطبیق معتبر نیست.")
-    cooldown = max(MIN_COOLDOWN_SECONDS, min(MAX_COOLDOWN_SECONDS, int(cooldown_seconds)))
-    normalized = normalize_auto_reply_text(trigger)
-    if not normalized:
+    if not normalize_auto_reply_text(trigger):
         raise ValueError("عبارت محرک پس از نرمال‌سازی معتبر نیست.")
-    return trigger, response, mode, cooldown
+
+    # SALF1 uses one fixed five-hour interval. Ignore old callers that still
+    # pass the former one-hour value so legacy paths cannot shorten the limit.
+    return trigger, response, mode, DEFAULT_COOLDOWN_SECONDS
 
 
 async def init_auto_reply_tables(pool: Any) -> None:
     if pool is None:
         return
+
     await pool.execute("""
         create table if not exists salf1_auto_reply_rules (
             id bigserial primary key,
@@ -76,15 +75,31 @@ async def init_auto_reply_tables(pool: Any) -> None:
             match_mode text not null default 'contains'
                 check (match_mode in ('exact','contains')),
             enabled boolean not null default true,
-            cooldown_seconds integer not null default 30
-                check (cooldown_seconds between 5 and 3600),
+            cooldown_seconds integer not null default 18000,
             last_sent_at timestamptz,
             created_at timestamptz not null default now(),
             updated_at timestamptz not null default now(),
             unique (customer_id, chat_id, trigger_normalized)
         );
+
         create index if not exists idx_salf1_auto_reply_lookup
             on salf1_auto_reply_rules (customer_id, chat_id, enabled);
+
+        -- Upgrade the legacy per-rule/one-hour setting to the fixed
+        -- five-hour interval. Drop the old CHECK before normalizing rows.
+        alter table salf1_auto_reply_rules
+            alter column cooldown_seconds set default 18000;
+        alter table salf1_auto_reply_rules
+            drop constraint if exists salf1_auto_reply_rules_cooldown_seconds_check;
+        alter table salf1_auto_reply_rules
+            drop constraint if exists salf1_auto_reply_rules_cooldown_fixed_check;
+        update salf1_auto_reply_rules
+            set cooldown_seconds=18000
+            where cooldown_seconds is distinct from 18000;
+        alter table salf1_auto_reply_rules
+            add constraint salf1_auto_reply_rules_cooldown_fixed_check
+            check (cooldown_seconds=18000);
+
         create table if not exists salf1_auto_reply_deliveries (
             customer_id bigint not null,
             chat_id bigint not null,
@@ -95,9 +110,24 @@ async def init_auto_reply_tables(pool: Any) -> None:
         );
         create index if not exists idx_salf1_auto_reply_deliveries_created
             on salf1_auto_reply_deliveries (created_at);
+
+        create table if not exists salf1_auto_reply_user_cooldowns (
+            customer_id bigint not null,
+            chat_id bigint not null,
+            rule_id bigint not null references salf1_auto_reply_rules(id) on delete cascade,
+            sender_id bigint not null,
+            last_sent_at timestamptz not null default now(),
+            primary key (customer_id, chat_id, rule_id, sender_id)
+        );
+        create index if not exists idx_salf1_auto_reply_user_cooldowns_last_sent
+            on salf1_auto_reply_user_cooldowns (last_sent_at);
     """)
+
     await pool.execute(
         "delete from salf1_auto_reply_deliveries where created_at < now() - interval '14 days'"
+    )
+    await pool.execute(
+        "delete from salf1_auto_reply_user_cooldowns where last_sent_at < now() - interval '30 days'"
     )
 
 
@@ -153,26 +183,25 @@ async def delete_auto_reply_rule(pool: Any, customer_id: int, chat_id: int,
     return result.endswith(" 1")
 
 
-
 async def update_auto_reply_rule(pool: Any, customer_id: int, chat_id: int,
                                  rule_id: int, trigger: str, response: str) -> bool:
     trigger, response, mode, cooldown = validate_auto_reply_rule(trigger, response)
     row = await pool.fetchrow("""
         update salf1_auto_reply_rules
         set trigger_text=$4, trigger_normalized=$5, response_text=$6,
-            updated_at=now()
+            cooldown_seconds=$7, updated_at=now()
         where customer_id=$1 and chat_id=$2 and id=$3
         returning id
     """, int(customer_id), int(chat_id), int(rule_id), trigger,
-        normalize_auto_reply_text(trigger), response)
+        normalize_auto_reply_text(trigger), response, cooldown)
     return bool(row)
 
 
 async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
-                           message_id: int, message_text: str) -> dict | None:
-    """Atomically select one matching rule, enforce cooldown and deduplicate."""
+                           sender_id: int, message_id: int, message_text: str) -> dict | None:
+    """Claim a reply once per sender/rule/five-hour window, atomically."""
     normalized = normalize_auto_reply_text(message_text)
-    if not normalized or normalized.startswith("/") or not message_id:
+    if not normalized or normalized.startswith("/") or not message_id or not sender_id:
         return None
 
     async with pool.acquire() as conn:
@@ -204,19 +233,24 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
             if not reserved:
                 return None
 
-            updated = await conn.fetchrow("""
-                update salf1_auto_reply_rules
-                set last_sent_at=now(), updated_at=now()
-                where id=$1
-                  and (last_sent_at is null or
-                       last_sent_at <= now() - make_interval(secs => cooldown_seconds))
-                returning response_text
-            """, int(rule["id"]))
-            if not updated:
-                await conn.execute("""
-                    delete from salf1_auto_reply_deliveries
-                    where customer_id=$1 and chat_id=$2 and message_id=$3
-                """, int(customer_id), int(chat_id), int(message_id))
+            cooldown_claim = await conn.fetchrow("""
+                insert into salf1_auto_reply_user_cooldowns
+                    (customer_id, chat_id, rule_id, sender_id, last_sent_at)
+                values ($1,$2,$3,$4,now())
+                on conflict (customer_id, chat_id, rule_id, sender_id)
+                do update set last_sent_at=now()
+                where salf1_auto_reply_user_cooldowns.last_sent_at
+                    <= now() - make_interval(secs => $5)
+                returning last_sent_at
+            """, int(customer_id), int(chat_id), int(rule["id"]),
+                int(sender_id), int(rule["cooldown_seconds"]))
+            if not cooldown_claim:
+                # Keep the delivery reservation: a duplicate Telegram update
+                # for this same message must never become eligible later.
                 return None
 
-            return {"rule_id": int(rule["id"]), "response_text": str(updated["response_text"])}
+            return {
+                "rule_id": int(rule["id"]),
+                "response_text": str(rule["response_text"]),
+                "cooldown_seconds": int(rule["cooldown_seconds"]),
+            }
