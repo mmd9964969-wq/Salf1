@@ -36,6 +36,13 @@ def clock_destination_keys(config: dict) -> tuple[str, ...]:
     return tuple(key for key in CLOCK_DESTINATION_KEYS if bool((config or {}).get(key)))
 
 
+def is_message_not_modified(result: dict) -> bool:
+    """Telegram returns this 400 response when an edit is already up to date."""
+    if not isinstance(result, dict) or int(result.get("error_code") or 0) != 400:
+        return False
+    return "message is not modified" in str(result.get("description") or "").casefold()
+
+
 def clock_runtime_blocker(
     config: dict,
     *,

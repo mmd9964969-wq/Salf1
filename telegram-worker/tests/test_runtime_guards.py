@@ -1,7 +1,12 @@
 import unittest
 from types import SimpleNamespace
 
-from runtime_guards import classify_chat_type, clock_destination_keys, clock_runtime_blocker
+from runtime_guards import (
+    classify_chat_type,
+    clock_destination_keys,
+    clock_runtime_blocker,
+    is_message_not_modified,
+)
 
 
 class ChatTypeTests(unittest.TestCase):
@@ -34,6 +39,27 @@ class ChatTypeTests(unittest.TestCase):
 
     def test_unknown_chat_is_other(self):
         self.assertEqual(classify_chat_type(self.event()), "other")
+
+
+class TelegramEditResponseTests(unittest.TestCase):
+    def test_message_not_modified_is_a_successful_noop(self):
+        self.assertTrue(is_message_not_modified({
+            "ok": False,
+            "error_code": 400,
+            "description": "Bad Request: message is not modified",
+        }))
+
+    def test_other_edit_errors_are_not_suppressed(self):
+        self.assertFalse(is_message_not_modified({
+            "ok": False,
+            "error_code": 400,
+            "description": "Bad Request: message to edit not found",
+        }))
+        self.assertFalse(is_message_not_modified({
+            "ok": False,
+            "error_code": 403,
+            "description": "Forbidden",
+        }))
 
 
 class ClockRuntimeGuardTests(unittest.TestCase):
