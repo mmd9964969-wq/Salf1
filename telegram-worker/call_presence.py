@@ -12,6 +12,26 @@ import time
 from typing import Any
 
 
+def format_duration(seconds: int) -> str:
+    """Format accumulated call presence as a readable Persian duration."""
+    value = max(0, int(seconds or 0))
+    days, value = divmod(value, 86400)
+    hours, value = divmod(value, 3600)
+    minutes, value = divmod(value, 60)
+    parts = []
+    if days:
+        parts.append(f"{days} روز")
+    if hours:
+        parts.append(f"{hours} ساعت")
+    if minutes:
+        parts.append(f"{minutes} دقیقه")
+    if value and not parts:
+        parts.append(f"{value} ثانیه")
+    if not parts:
+        parts.append("کمتر از یک دقیقه")
+    return " و ".join(parts).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
 class CallPresenceController:
     POLL_SECONDS = 4.0
     NO_CALL_RETRY_SECONDS = 3.0
@@ -284,7 +304,12 @@ class CallPresenceController:
                 await self.pool.execute(
                     """
                     UPDATE salf1_call_presence
-                    SET enabled=FALSE, status='access_lost',
+                    SET total_seconds = total_seconds + CASE
+                            WHEN call_started_at IS NOT NULL
+                            THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - call_started_at))::BIGINT)
+                            ELSE 0 END,
+                        call_started_at=NULL,
+                        enabled=FALSE, status='access_lost',
                         last_error='group_access_lost', updated_at=now()
                     WHERE telegram_user_id=$1
                     """,
