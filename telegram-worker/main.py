@@ -5208,7 +5208,7 @@ async def message_event(event, customer_id: str):
                     # Reply to the exact message that matched the rule.
                     await event.reply(claimed["response_text"])
                 except Exception:
-                    # Do not lock this sender out for an hour when Telegram rejected the reply.
+                    # Do not lock this sender out for five hours when Telegram rejected the reply.
                     await release_auto_reply_cooldown(
                         db_pool,
                         int(customer_id),
@@ -8867,7 +8867,7 @@ async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
             f"عبارت : <code>{html.escape(str(rule['trigger_text']))}</code>",
             f"نوع تشخیص : {mode}",
             f"پاسخ : {html.escape(str(rule['response_text'])[:220])}",
-            "محدودیت پاسخ : هر عضو، حداکثر یک‌بار در هر ساعت",
+            "محدودیت پاسخ : هر عضو، حداکثر یک‌بار در هر ۵ ساعت",
             "",
         ])
         toggle_label = "› غیرفعال‌سازی" if rule["enabled"] else "› فعال‌سازی"
