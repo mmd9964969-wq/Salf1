@@ -71,7 +71,7 @@ const copy = {
     scene:"میدان کیهانی /",
     footer1:"سازنده : Jawati",
     footer2:"تیم : Persian team",
-    footer3:"کانال ما : @Pers3anSelf",
+    footer3:"کانال ما : @FarvahrSelf",
     languages:["فارسی","English","العربية","中文","Español","Français","Deutsch"]
   },
   en:{
@@ -112,7 +112,7 @@ const copy = {
     scene:"COSMIC FIELD /",
     footer1:"Creator : Jawati",
     footer2:"Team : Persian team",
-    footer3:"Channel : @Pers3anSelf",
+    footer3:"Channel : @FarvahrSelf",
     languages:["فارسی","English","العربية","中文","Español","Français","Deutsch"]
   },
   ar:{
@@ -126,7 +126,7 @@ const copy = {
     back:"رجوع",security:"التشفير الآمن فعال",verifying:"جارٍ التحقق من الهوية...",shield:"درع الأمان نشط",
     access:"تم السماح بالدخول",ready:"بوابة المصادقة جاهزة",success:"تم منح الوصول",invalid:"بيانات المصادقة غير صحيحة.",
     mismatch:"كلمتا المرور غير متطابقتين.",masterRule:"12 حرفًا+ · كبير · صغير · رقم · رمز",scene:"المجال الكوني /",
-    footer1:"المنشئ : Jawati",footer2:"الفريق : Persian team",footer3:"القناة : @Pers3anSelf",
+    footer1:"المنشئ : Jawati",footer2:"الفريق : Persian team",footer3:"القناة : @FarvahrSelf",
     languages:["فارسی","English","العربية","中文","Español","Français","Deutsch"]
   },
   zh:{
@@ -140,7 +140,7 @@ const copy = {
     verifying:"正在验证身份...",shield:"安全护盾已启用",access:"访问已授权",ready:"身份验证入口已就绪",
     success:"访问已授予",invalid:"身份信息无效。",mismatch:"两次密码不一致。",
     masterRule:"至少12位 · 大写 · 小写 · 数字 · 符号",scene:"宇宙场 /",
-    footer1:"创建者：Jawati",footer2:"团队：Persian team",footer3:"频道：@Pers3anSelf",
+    footer1:"创建者：Jawati",footer2:"团队：Persian team",footer3:"频道：@FarvahrSelf",
     languages:["فارسی","English","العربية","中文","Español","Français","Deutsch"]
   },
   es:{
@@ -155,7 +155,7 @@ const copy = {
     access:"ACCESO AUTORIZADO",ready:"PUERTA DE AUTENTICACIÓN LISTA",success:"ACCESO CONCEDIDO",
     invalid:"Los datos de autenticación no son válidos.",mismatch:"Las contraseñas no coinciden.",
     masterRule:"12+ caracteres · mayúscula · minúscula · número · símbolo",scene:"CAMPO CÓSMICO /",
-    footer1:"Creador : Jawati",footer2:"Equipo : Persian team",footer3:"Canal : @Pers3anSelf",
+    footer1:"Creador : Jawati",footer2:"Equipo : Persian team",footer3:"Canal : @FarvahrSelf",
     languages:["فارسی","English","العربية","中文","Español","Français","Deutsch"]
   },
   fr:{
@@ -170,7 +170,7 @@ const copy = {
     shield:"BOUCLIER DE SÉCURITÉ ACTIF",access:"ACCÈS AUTORISÉ",ready:"PASSERELLE D'AUTHENTIFICATION PRÊTE",
     success:"ACCÈS ACCORDÉ",invalid:"Les informations d'authentification sont invalides.",
     mismatch:"Les mots de passe ne correspondent pas.",masterRule:"12+ caractères · majuscule · minuscule · nombre · symbole",
-    scene:"CHAMP COSMIQUE /",footer1:"Créateur : Jawati",footer2:"Équipe : Persian team",footer3:"Canal : @Pers3anSelf",
+    scene:"CHAMP COSMIQUE /",footer1:"Créateur : Jawati",footer2:"Équipe : Persian team",footer3:"Canal : @FarvahrSelf",
     languages:["فارسی","English","العربية","中文","Español","Français","Deutsch"]
   },
   de:{
@@ -185,7 +185,7 @@ const copy = {
     verifying:"IDENTITÄT WIRD VERIFIZIERT...",shield:"SICHERHEITSSCHILD AKTIV",access:"ZUGANG AUTORISIERT",
     ready:"AUTHENTIFIZIERUNGS-GATE BEREIT",success:"ZUGANG GEWÄHRT",invalid:"Authentifizierungsdaten sind ungültig.",
     mismatch:"Die Passwörter stimmen nicht überein.",masterRule:"12+ Zeichen · Groß · Klein · Zahl · Symbol",
-    scene:"KOSMISCHES FELD /",footer1:"Ersteller : Jawati",footer2:"Team : Persian team",footer3:"Kanal : @Pers3anSelf",
+    scene:"KOSMISCHES FELD /",footer1:"Ersteller : Jawati",footer2:"Team : Persian team",footer3:"Kanal : @FarvahrSelf",
     languages:["فارسی","English","العربية","中文","Español","Français","Deutsch"]
   }
 };
