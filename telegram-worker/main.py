@@ -6600,8 +6600,11 @@ async def call_presence_stats_command(event, user_id: int):
         return
 
     chat_id = getattr(event, "chat_id", None)
-    if chat_id is None or classify_chat_type(event) not in {"group", "channel"}:
-        await event.reply("این دستور را داخل گروه یا کانال مقصد حضور سلف اجرا کنید.")
+    chat_type = classify_chat_type(event)
+    # In private chat, show the currently selected destination's statistics.
+    # In groups/channels, keep the strict destination match to avoid mixing stats.
+    if chat_id is None or chat_type not in {"pm", "group", "channel"}:
+        await event.reply("این دستور فقط در گفت‌وگوی خصوصی سلف یا گروه/کانال مقصد قابل اجراست.")
         return
 
     record = await call_presence_controller.get_record(user_id)
@@ -6610,7 +6613,7 @@ async def call_presence_stats_command(event, user_id: int):
         return
 
     target_chat_id = int(record["chat_id"])
-    if int(chat_id) != target_chat_id:
+    if chat_type in {"group", "channel"} and int(chat_id) != target_chat_id:
         await event.reply(
             "این گروه یا کانال، مقصد ثبت‌شدهٔ حضور سلف نیست. "
             "دستور «آمار کال» را در مقصد انتخاب‌شده اجرا کنید."
