@@ -6532,66 +6532,60 @@ async def call_presence_page(user_id: int, note: str = ""):
 
 """ + rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))
 
-    record, account = await asyncio.gather(
-        call_presence_controller.get_record(user_id),
+    records, account = await asyncio.gather(
+        call_presence_controller.get_records(user_id),
         db_user(str(user_id)),
     )
-    selected = bool(record and record.get("chat_id") is not None)
-    enabled = bool(record and record.get("enabled"))
     connected = bool(account and account["account_connected"])
     salf_enabled = bool(account and account["salf_enabled"])
-    group_title = str(record.get("chat_title") or "مقصد انتخاب نشده") if record else "مقصد انتخاب نشده"
-    status = CallPresenceController.status_label(record.get("status") if record else "unconfigured")
-    stats = await call_presence_controller.get_stats(user_id, int(record["chat_id"])) if selected else {}
-    total_seconds = int(stats.get("total_seconds", 0) or 0) + int(stats.get("current_seconds", 0) or 0)
-    current_seconds = int(stats.get("current_seconds", 0) or 0)
-
+    active = [r for r in records if r.get("enabled")]
+    in_call = [r for r in records if r.get("status") == "in_call"]
     lines = [
-        "<b>Sᴀʟғ1 · حضور پایدار در کال</b>",
+        "<b>Sᴀʟғ1 · حضور پایدار چندمقصدی در کال</b>",
         "",
         "<blockquote><b>وضعیت حساب</b>",
         f"اکانت تلگرام : {'متصل' if connected else 'متصل نیست'}",
         f"سرویس سلف : {'فعال' if salf_enabled else 'خاموش'}",
-        f"مقصد انتخاب‌شده : <b>{html.escape(group_title)}</b>",
-        f"وضعیت فعالیت : <b>{html.escape(status)}</b>",
-        f"مجموع زمان حضور : <b>{html.escape(format_duration(total_seconds)) if selected else '۰ دقیقه'}</b>",
-        f"زمان اتصال جاری : <b>{html.escape(format_duration(current_seconds)) if stats.get('call_started_at') else 'اکنون خارج از کال'}</b>",
+        f"تعداد مقصدها : <b>{len(records)}</b>",
+        f"مقصدهای فعال : <b>{len(active)}</b>",
+        f"اتصال‌های تأییدشده : <b>{len(in_call)}</b>",
         "میکروفون : خاموش",
         "دوربین : خاموش",
-        "سلف فقط به کال فعال وصل می‌شود و کال جدیدی ایجاد نمی‌کند.",
-        f"پایش و تلاش مجدد خودکار : {'فعال' if enabled else 'آماده پس از شروع فعالیت'}",
+        "هر مقصد وضعیت و آمار مستقل دارد؛ افزودن مقصد جدید، مقصدهای قبلی را قطع نمی‌کند.",
         "</blockquote>",
         "",
-        "<b>دستور آمار حضور</b>",
-        "در همین گروه یا کانال بنویسید: <code>آمار کال</code>",
-        "گزارش فقط برای گروه یا کانال مقصد ثبت‌شده نمایش داده می‌شود.",
+        "<b>فهرست مقصدها</b>",
     ]
+    buttons = []
+    if not records:
+        lines.extend(["", "هنوز مقصدی انتخاب نشده است."])
+    for record in records:
+        cid = int(record["chat_id"])
+        title = html.escape(str(record.get("chat_title") or cid))
+        status = html.escape(CallPresenceController.status_label(record.get("status")))
+        stats = await call_presence_controller.get_stats(user_id, cid)
+        total = int(stats.get("total_seconds", 0) or 0) + int(stats.get("current_seconds", 0) or 0)
+        lines.extend([
+            "",
+            f"<b>◈ {title}</b>",
+            f"شناسه : <code>{cid}</code>",
+            f"وضعیت : <b>{status}</b>",
+            f"زمان حضور : <b>{html.escape(format_duration(total))}</b>",
+        ])
+        if record.get("last_error"):
+            lines.append(f"خطا : <code>{html.escape(str(record['last_error'])[:80])}</code>")
+        if record.get("enabled"):
+            buttons.append(rich_button_row(
+                rich_button(f"› توقف {str(record.get('chat_title') or cid)[:24]}", f"call_stop:{cid}", "danger")
+            ))
     if note:
         lines.extend(["", f"<blockquote>{html.escape(note)}</blockquote>"])
-    if record and record.get("last_error"):
-        lines.extend(["", f"آخرین وضعیت خطا : <code>{html.escape(str(record['last_error'])[:90])}</code>"])
-
-    if enabled:
-        buttons = [
-            rich_button_row(
-                rich_button("› تغییر مقصد بدون توقف", "call_groups:0", "success")
-            ),
-            rich_button_row(rich_button("› توقف فعالیت", "call_stop", "danger")),
-            rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh")),
-        ]
-    elif selected:
-        buttons = [
-            rich_button_row(
-                rich_button("› انتخاب مقصد دیگر", "call_groups:0"),
-                rich_button("› شروع فعالیت", "call_start", "success"),
-            ),
-            rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
-        ]
-    else:
-        buttons = [
-            rich_button_row(rich_button("› انتخاب مقصد", "call_groups:0")),
-            rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
-        ]
+    buttons.insert(0, rich_button_row(rich_button("› افزودن مقصد دیگر", "call_groups:0", "success")))
+    if records and len(active) < len(records):
+        buttons.insert(1, rich_button_row(rich_button("› شروع مقصدهای متوقف", "call_start", "success")))
+    if active:
+        buttons.append(rich_button_row(rich_button("› توقف همه مقصدها", "call_stop", "danger")))
+    buttons.append(rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh")))
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
     return "\n".join(lines) + "\n\n" + "\n".join(buttons)
 
@@ -6610,18 +6604,19 @@ async def call_presence_stats_command(event, user_id: int):
         await event.reply("این دستور فقط در گفت‌وگوی خصوصی سلف یا گروه/کانال مقصد قابل اجراست.")
         return
 
-    record = await call_presence_controller.get_record(user_id)
-    if not record or record.get("chat_id") is None:
+    records = await call_presence_controller.get_records(user_id)
+    if not records:
         await event.reply("هنوز گروه یا کانالی برای حضور پایدار در کال انتخاب نشده است.")
         return
 
+    if chat_type in {"group", "channel"}:
+        record = next((r for r in records if int(r["chat_id"]) == int(chat_id)), None)
+        if record is None:
+            await event.reply("این گروه یا کانال در فهرست مقصدهای حضور سلف ثبت نشده است.")
+            return
+    else:
+        record = next((r for r in records if r.get("enabled")), records[0])
     target_chat_id = int(record["chat_id"])
-    if chat_type in {"group", "channel"} and int(chat_id) != target_chat_id:
-        await event.reply(
-            "این گروه یا کانال، مقصد ثبت‌شدهٔ حضور سلف نیست. "
-            "دستور «آمار کال» را در مقصد انتخاب‌شده اجرا کنید."
-        )
-        return
 
     stats = await call_presence_controller.get_stats(user_id, target_chat_id)
     total_seconds = int(stats.get("total_seconds", 0) or 0)
@@ -8008,11 +8003,11 @@ async def process_callback(callback_query: dict):
                 await call_presence_page(user_id, str(exc)),
             )
             return
-        updated_record = await call_presence_controller.get_record(user_id)
-        if updated_record and updated_record.get("enabled"):
-            note = "مقصد تغییر کرد؛ فعالیت متوقف نشده و سلف مقصد جدید را بررسی می‌کند."
+        updated_records = await call_presence_controller.get_records(user_id)
+        if any(r.get("enabled") for r in updated_records):
+            note = "مقصد جدید اضافه شد؛ مقصدهای قبلی فعال باقی می‌مانند و مقصد جدید نیز به‌صورت خودکار وارد صف اتصال می‌شود."
         else:
-            note = "گروه مقصد ذخیره شد. برای آغاز پایش، «شروع فعالیت» را انتخاب کنید."
+            note = "مقصد ذخیره شد. برای شروع، «شروع مقصدهای متوقف» را انتخاب کنید."
         await bot_edit(
             chat_id,
             message_id,
@@ -8043,6 +8038,16 @@ async def process_callback(callback_query: dict):
         )
         return
 
+    if data.startswith("call_stop:"):
+        try:
+            target_chat = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            await bot_edit(chat_id, message_id, await call_presence_page(user_id, "شناسه مقصد معتبر نیست."))
+            return
+        await call_presence_controller.deactivate(user_id, target_chat)
+        await bot_edit(chat_id, message_id, await call_presence_page(user_id, "فقط مقصد انتخاب‌شده متوقف شد؛ سایر مقصدها فعال ماندند."))
+        return
+
     if data == "call_stop":
         if call_presence_controller is None:
             await bot_edit(chat_id, message_id, await call_presence_page(user_id))
@@ -8050,7 +8055,7 @@ async def process_callback(callback_query: dict):
         await bot_edit(
             chat_id,
             message_id,
-            await call_presence_page(user_id, "درخواست توقف ثبت شد؛ اتصال فعلی در حال خروج است."),
+            await call_presence_page(user_id, "درخواست توقف همه مقصدها ثبت شد."),
         )
         _spawn_callback_task(
             call_presence_stop_background(user_id, chat_id, message_id)
