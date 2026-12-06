@@ -6573,6 +6573,9 @@ async def call_presence_page(user_id: int, note: str = ""):
 
     if enabled:
         buttons = [
+            rich_button_row(
+                rich_button("› تغییر مقصد بدون توقف", "call_groups:0", "success")
+            ),
             rich_button_row(rich_button("› توقف فعالیت", "call_stop", "danger")),
             rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh")),
         ]
@@ -8005,10 +8008,15 @@ async def process_callback(callback_query: dict):
                 await call_presence_page(user_id, str(exc)),
             )
             return
+        updated_record = await call_presence_controller.get_record(user_id)
+        if updated_record and updated_record.get("enabled"):
+            note = "مقصد تغییر کرد؛ فعالیت متوقف نشده و سلف مقصد جدید را بررسی می‌کند."
+        else:
+            note = "گروه مقصد ذخیره شد. برای آغاز پایش، «شروع فعالیت» را انتخاب کنید."
         await bot_edit(
             chat_id,
             message_id,
-            await call_presence_page(user_id, "گروه مقصد ذخیره شد. برای آغاز پایش، «شروع فعالیت» را انتخاب کنید."),
+            await call_presence_page(user_id, note),
         )
         return
 
