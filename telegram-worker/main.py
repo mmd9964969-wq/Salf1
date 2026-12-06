@@ -6540,8 +6540,11 @@ async def call_presence_page(user_id: int, note: str = ""):
     enabled = bool(record and record.get("enabled"))
     connected = bool(account and account["account_connected"])
     salf_enabled = bool(account and account["salf_enabled"])
-    group_title = str(record.get("chat_title") or "گروه انتخاب نشده") if record else "گروه انتخاب نشده"
+    group_title = str(record.get("chat_title") or "مقصد انتخاب نشده") if record else "مقصد انتخاب نشده"
     status = CallPresenceController.status_label(record.get("status") if record else "unconfigured")
+    stats = await call_presence_controller.get_stats(user_id, int(record["chat_id"])) if selected else {}
+    total_seconds = int(stats.get("total_seconds", 0) or 0) + int(stats.get("current_seconds", 0) or 0)
+    current_seconds = int(stats.get("current_seconds", 0) or 0)
 
     lines = [
         "<b>Sᴀʟғ1 · حضور پایدار در کال</b>",
@@ -6549,16 +6552,19 @@ async def call_presence_page(user_id: int, note: str = ""):
         "<blockquote><b>وضعیت حساب</b>",
         f"اکانت تلگرام : {'متصل' if connected else 'متصل نیست'}",
         f"سرویس سلف : {'فعال' if salf_enabled else 'خاموش'}",
-        f"گروه مقصد : <b>{html.escape(group_title)}</b>",
+        f"مقصد انتخاب‌شده : <b>{html.escape(group_title)}</b>",
         f"وضعیت فعالیت : <b>{html.escape(status)}</b>",
+        f"مجموع زمان حضور : <b>{html.escape(format_duration(total_seconds)) if selected else '۰ دقیقه'}</b>",
+        f"زمان اتصال جاری : <b>{html.escape(format_duration(current_seconds)) if stats.get('call_started_at') else 'اکنون خارج از کال'}</b>",
         "میکروفون : خاموش",
         "دوربین : خاموش",
-        f"ورود مجدد پس از پایان کال : {'فعال' if enabled else 'آماده پس از شروع فعالیت'}",
+        "سلف فقط به کال فعال وصل می‌شود و کال جدیدی ایجاد نمی‌کند.",
+        f"پایش و تلاش مجدد خودکار : {'فعال' if enabled else 'آماده پس از شروع فعالیت'}",
         "</blockquote>",
         "",
         "<b>دستور آمار حضور</b>",
-        "در همین گروه بنویسید: <code>آمار کال</code>",
-        "گزارش فقط برای گروه مقصد ثبت‌شده نمایش داده می‌شود.",
+        "در همین گروه یا کانال بنویسید: <code>آمار کال</code>",
+        "گزارش فقط برای گروه یا کانال مقصد ثبت‌شده نمایش داده می‌شود.",
     ]
     if note:
         lines.extend(["", f"<blockquote>{html.escape(note)}</blockquote>"])
@@ -6573,14 +6579,14 @@ async def call_presence_page(user_id: int, note: str = ""):
     elif selected:
         buttons = [
             rich_button_row(
-                rich_button("› انتخاب گروه دیگر", "call_groups:0"),
+                rich_button("› انتخاب مقصد دیگر", "call_groups:0"),
                 rich_button("› شروع فعالیت", "call_start", "success"),
             ),
             rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
         ]
     else:
         buttons = [
-            rich_button_row(rich_button("› انتخاب گروه", "call_groups:0")),
+            rich_button_row(rich_button("› انتخاب مقصد", "call_groups:0")),
             rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh", "primary")),
         ]
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
@@ -6588,26 +6594,26 @@ async def call_presence_page(user_id: int, note: str = ""):
 
 
 async def call_presence_stats_command(event, user_id: int):
-    """Reply with durable call-presence totals, only in the configured group."""
+    """Reply with durable call-presence totals, only in the configured group or channel."""
     if call_presence_controller is None:
         await event.reply("سامانه آمار کال در دسترس نیست. کمی بعد دوباره تلاش کنید.")
         return
 
     chat_id = getattr(event, "chat_id", None)
-    if chat_id is None or classify_chat_type(event) != "group":
-        await event.reply("این دستور را داخل گروه مقصد حضور سلف اجرا کنید.")
+    if chat_id is None or classify_chat_type(event) not in {"group", "channel"}:
+        await event.reply("این دستور را داخل گروه یا کانال مقصد حضور سلف اجرا کنید.")
         return
 
     record = await call_presence_controller.get_record(user_id)
     if not record or record.get("chat_id") is None:
-        await event.reply("هنوز گروهی برای حضور پایدار در کال انتخاب نشده است.")
+        await event.reply("هنوز گروه یا کانالی برای حضور پایدار در کال انتخاب نشده است.")
         return
 
     target_chat_id = int(record["chat_id"])
     if int(chat_id) != target_chat_id:
         await event.reply(
-            "این گروه، مقصد ثبت‌شدهٔ حضور سلف نیست. "
-            "دستور «آمار کال» را در گروه انتخاب‌شده اجرا کنید."
+            "این گروه یا کانال، مقصد ثبت‌شدهٔ حضور سلف نیست. "
+            "دستور «آمار کال» را در مقصد انتخاب‌شده اجرا کنید."
         )
         return
 
@@ -6636,11 +6642,11 @@ async def call_presence_stats_command(event, user_id: int):
 
 ◈ دفتر کلانتر | آمار حضور در کال
 
-این گزارش فقط زمان‌هایی را حساب می‌کند که سلف واقعاً به تماس صوتی این گروه متصل بوده است؛ زمان انتظار بیرون کال جزو آمار نیست.
+این گزارش فقط زمان‌هایی را حساب می‌کند که سلف واقعاً به تماس صوتی مقصد متصل بوده است؛ زمان انتظار بیرون کال جزو آمار نیست.
 
 ★ - مشخصات شهر
-⛂ - نام گروه : {html.escape(str(record.get("chat_title") or "بدون نام"))}
-⛂ - شناسه گروه : <code>{target_chat_id}</code>
+⛂ - نام مقصد : {html.escape(str(record.get("chat_title") or "بدون نام"))}
+⛂ - شناسه مقصد : <code>{target_chat_id}</code>
 
 ★ - گزارش حضور
 ⛂ - مجموع زمان حضور : <b>{format_duration(total_with_current)}</b>
@@ -6658,7 +6664,7 @@ async def call_presence_stats_command(event, user_id: int):
 async def call_presence_groups_page(user_id: int, page: int = 0):
     client = clients.get(str(user_id))
     if client is None or not client.is_connected():
-        return """<b>Sᴀʟғ1 · انتخاب گروه برای کال</b>
+        return """<b>Sᴀʟғ1 · انتخاب مقصد برای کال</b>
 
 <blockquote>برای مشاهده گروه‌ها، ابتدا اکانت تلگرام را متصل کنید.</blockquote>
 
@@ -6667,17 +6673,20 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
     groups = []
     try:
         async for dialog in client.iter_dialogs(limit=200):
-            if not getattr(dialog, "is_group", False):
+            is_group = bool(getattr(dialog, "is_group", False))
+            is_channel = bool(getattr(dialog, "is_channel", False))
+            if not (is_group or is_channel):
                 continue
             group_id = int(dialog.id)
             title = str(getattr(dialog, "name", "") or group_id).strip()[:52]
-            groups.append((group_id, title))
+            kind = "کانال" if is_channel and not is_group else "گروه"
+            groups.append((group_id, f"{kind} · {title}"))
     except Exception as exc:
         print(
             f"Call presence group listing failed for {customer_key(str(user_id))}: "
             f"{type(exc).__name__}"
         )
-        return """<b>Sᴀʟғ1 · انتخاب گروه برای کال</b>
+        return """<b>Sᴀʟғ1 · انتخاب مقصد برای کال</b>
 
 <blockquote>فهرست گروه‌ها در دسترس نیست. اتصال اکانت را بررسی و دوباره تلاش کنید.</blockquote>
 
@@ -6687,9 +6696,9 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
         )
 
     if not groups:
-        return """<b>Sᴀʟғ1 · انتخاب گروه برای کال</b>
+        return """<b>Sᴀʟғ1 · انتخاب مقصد برای کال</b>
 
-در فهرست ۲۰۰ گفت‌وگوی اخیر اکانت، گروهی پیدا نشد.
+در فهرست ۲۰۰ گفت‌وگوی اخیر اکانت، گروه یا کانالی پیدا نشد.
 
 """ + rich_button_row(
             rich_button("› تازه‌سازی", "call_groups:0"),
@@ -6701,10 +6710,11 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
     page = max(0, min(int(page), max_page))
     start = page * page_size
     rows = [
-        f"<b>Sᴀʟғ1 · انتخاب گروه برای کال</b>",
+        f"<b>Sᴀʟғ1 · انتخاب مقصد برای کال</b>",
         "",
         f"صفحه {page + 1} از {max_page + 1}",
-        "گروهی را انتخاب کنید که اکانت باید هنگام فعال بودن کال آن در تماس بماند.",
+        "گروه یا کانالی را انتخاب کنید که اکانت باید هنگام فعال بودن کال آن در تماس بماند.",
+        "برای کانال خصوصی، ابتدا با همین اکانت تلگرام از لینک دعوت عضو شوید و سپس فهرست را تازه‌سازی کنید.",
         "",
     ]
     buttons = []
@@ -7970,7 +7980,7 @@ async def process_callback(callback_query: dict):
         selected_dialog = None
         try:
             async for dialog in client.iter_dialogs(limit=200):
-                if getattr(dialog, "is_group", False) and int(dialog.id) == target_group:
+                if (getattr(dialog, "is_group", False) or getattr(dialog, "is_channel", False)) and int(dialog.id) == target_group:
                     selected_dialog = dialog
                     break
         except Exception as exc:
@@ -8015,7 +8025,7 @@ async def process_callback(callback_query: dict):
         await bot_edit(
             chat_id,
             message_id,
-            await call_presence_page(user_id, "درخواست شروع ثبت شد؛ کال موجود بررسی می‌شود و در صورت نبود کال، سیستم در حالت انتظار می‌ماند."),
+            await call_presence_page(user_id, "درخواست شروع ثبت شد؛ کال فعال مقصد بررسی می‌شود. در صورت نبود کال، سلف در حالت انتظار می‌ماند و پس از فعال شدن کال وارد می‌شود."),
         )
         _spawn_callback_task(
             call_presence_start_background(user_id, chat_id, message_id)

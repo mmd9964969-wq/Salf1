@@ -99,12 +99,14 @@ class CallPresenceController:
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 total_seconds BIGINT NOT NULL DEFAULT 0,
                 call_started_at TIMESTAMPTZ,
+                last_seen_at TIMESTAMPTZ,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
             """
         )
         await self.pool.execute("ALTER TABLE salf1_call_presence ADD COLUMN IF NOT EXISTS total_seconds BIGINT NOT NULL DEFAULT 0")
         await self.pool.execute("ALTER TABLE salf1_call_presence ADD COLUMN IF NOT EXISTS call_started_at TIMESTAMPTZ")
+        await self.pool.execute("ALTER TABLE salf1_call_presence ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ")
         await self.pool.execute(
             """
             CREATE TABLE IF NOT EXISTS salf1_call_presence_stats (
@@ -112,6 +114,7 @@ class CallPresenceController:
                 chat_id BIGINT NOT NULL,
                 total_seconds BIGINT NOT NULL DEFAULT 0,
                 call_started_at TIMESTAMPTZ,
+                last_seen_at TIMESTAMPTZ,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 PRIMARY KEY (telegram_user_id, chat_id)
             )
@@ -125,6 +128,36 @@ class CallPresenceController:
             FROM salf1_call_presence
             WHERE chat_id IS NOT NULL
             ON CONFLICT (telegram_user_id, chat_id) DO NOTHING
+            """
+        )
+        await self.pool.execute("ALTER TABLE salf1_call_presence_stats ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ")
+        # On restart, only credit time up to the last heartbeat that confirmed the call.
+        await self.pool.execute(
+            """
+            UPDATE salf1_call_presence_stats
+            SET total_seconds = total_seconds + CASE
+                    WHEN call_started_at IS NOT NULL
+                    THEN GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(last_seen_at, call_started_at) - call_started_at))::BIGINT)
+                    ELSE 0 END,
+                call_started_at=NULL,
+                last_seen_at=NULL,
+                updated_at=now()
+            WHERE call_started_at IS NOT NULL
+            """
+        )
+        await self.pool.execute(
+            """
+            UPDATE salf1_call_presence
+            SET total_seconds = total_seconds + CASE
+                    WHEN call_started_at IS NOT NULL
+                    THEN GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(last_seen_at, call_started_at) - call_started_at))::BIGINT)
+                    ELSE 0 END,
+                call_started_at=NULL,
+                last_seen_at=NULL,
+                status=CASE WHEN enabled THEN 'reconnecting' ELSE 'stopped' END,
+                last_error=CASE WHEN enabled THEN 'runtime_restarted' ELSE last_error END,
+                updated_at=now()
+            WHERE call_started_at IS NOT NULL
             """
         )
 
@@ -147,7 +180,7 @@ class CallPresenceController:
             """
             SELECT total_seconds,
                    CASE WHEN call_started_at IS NOT NULL
-                        THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - call_started_at))::BIGINT)
+                        THEN GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(last_seen_at, call_started_at) - call_started_at))::BIGINT)
                         ELSE 0 END AS current_seconds,
                    call_started_at
             FROM salf1_call_presence_stats
@@ -179,6 +212,9 @@ class CallPresenceController:
                 call_started_at=CASE
                     WHEN salf1_call_presence.chat_id IS DISTINCT FROM EXCLUDED.chat_id THEN NULL
                     ELSE salf1_call_presence.call_started_at END,
+                last_seen_at=CASE
+                    WHEN salf1_call_presence.chat_id IS DISTINCT FROM EXCLUDED.chat_id THEN NULL
+                    ELSE salf1_call_presence.last_seen_at END,
                 status='selected',
                 last_error=NULL,
                 updated_at=now()
@@ -243,9 +279,10 @@ class CallPresenceController:
                 UPDATE salf1_call_presence_stats AS stats
                 SET total_seconds = stats.total_seconds + CASE
                         WHEN stats.call_started_at IS NOT NULL
-                        THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - stats.call_started_at))::BIGINT)
+                        THEN GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(stats.last_seen_at, stats.call_started_at) - stats.call_started_at))::BIGINT)
                         ELSE 0 END,
                     call_started_at=NULL,
+                    last_seen_at=NULL,
                     updated_at=now()
                 FROM salf1_call_presence AS presence
                 WHERE presence.telegram_user_id=$1
@@ -259,9 +296,10 @@ class CallPresenceController:
                 UPDATE salf1_call_presence
                 SET total_seconds = total_seconds + CASE
                         WHEN call_started_at IS NOT NULL
-                        THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - call_started_at))::BIGINT)
+                        THEN GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(last_seen_at, call_started_at) - call_started_at))::BIGINT)
                         ELSE 0 END,
                     call_started_at=NULL,
+                    last_seen_at=NULL,
                     enabled=FALSE, status='stopped', last_error=NULL, updated_at=now()
                 WHERE telegram_user_id=$1
                 """,
@@ -300,11 +338,12 @@ class CallPresenceController:
             UPDATE salf1_call_presence_stats AS stats
             SET total_seconds = stats.total_seconds + CASE
                     WHEN stats.call_started_at IS NOT NULL AND $2 <> 'in_call'
-                    THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - stats.call_started_at))::BIGINT)
+                    THEN GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(stats.last_seen_at, stats.call_started_at) - stats.call_started_at))::BIGINT)
                     ELSE 0 END,
                 call_started_at = CASE
                     WHEN $2 = 'in_call' THEN COALESCE(stats.call_started_at, now())
                     ELSE NULL END,
+                last_seen_at = CASE WHEN $2 = 'in_call' THEN now() ELSE NULL END,
                 updated_at=now()
             FROM salf1_call_presence AS presence
             WHERE presence.telegram_user_id=$1
@@ -319,11 +358,12 @@ class CallPresenceController:
             UPDATE salf1_call_presence
             SET total_seconds = total_seconds + CASE
                     WHEN call_started_at IS NOT NULL AND $2 <> 'in_call'
-                    THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - call_started_at))::BIGINT)
+                    THEN GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(last_seen_at, call_started_at) - call_started_at))::BIGINT)
                     ELSE 0 END,
                 call_started_at = CASE
                     WHEN $2 = 'in_call' THEN COALESCE(call_started_at, now())
                     ELSE NULL END,
+                last_seen_at = CASE WHEN $2 = 'in_call' THEN now() ELSE NULL END,
                 status=$2, last_error=$3, updated_at=now()
             WHERE telegram_user_id=$1
             """,
@@ -332,6 +372,29 @@ class CallPresenceController:
             normalized_error,
         )
         self.last_written[key] = value
+
+    async def _touch_presence(self, user_id: int) -> None:
+        """Refresh the durable heartbeat only while the call is verified active."""
+        await self.pool.execute(
+            """
+            UPDATE salf1_call_presence_stats AS stats
+            SET last_seen_at=now(), updated_at=now()
+            FROM salf1_call_presence AS presence
+            WHERE presence.telegram_user_id=$1
+              AND stats.telegram_user_id=$1
+              AND stats.chat_id=presence.chat_id
+              AND stats.call_started_at IS NOT NULL
+            """,
+            int(user_id),
+        )
+        await self.pool.execute(
+            """
+            UPDATE salf1_call_presence
+            SET last_seen_at=now(), updated_at=now()
+            WHERE telegram_user_id=$1 AND call_started_at IS NOT NULL
+            """,
+            int(user_id),
+        )
 
     async def _engine_for(self, user_id: int, client: Any) -> Any:
         key = str(user_id)
@@ -379,9 +442,10 @@ class CallPresenceController:
                     UPDATE salf1_call_presence_stats AS stats
                     SET total_seconds = stats.total_seconds + CASE
                             WHEN stats.call_started_at IS NOT NULL
-                            THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - stats.call_started_at))::BIGINT)
+                            THEN GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(stats.last_seen_at, stats.call_started_at) - stats.call_started_at))::BIGINT)
                             ELSE 0 END,
                         call_started_at=NULL,
+                        last_seen_at=NULL,
                         updated_at=now()
                     FROM salf1_call_presence AS presence
                     WHERE presence.telegram_user_id=$1
@@ -395,9 +459,10 @@ class CallPresenceController:
                     UPDATE salf1_call_presence
                     SET total_seconds = total_seconds + CASE
                             WHEN call_started_at IS NOT NULL
-                            THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - call_started_at))::BIGINT)
+                            THEN GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(last_seen_at, call_started_at) - call_started_at))::BIGINT)
                             ELSE 0 END,
                         call_started_at=NULL,
+                        last_seen_at=NULL,
                         enabled=FALSE, status='access_lost',
                         last_error='group_access_lost', updated_at=now()
                     WHERE telegram_user_id=$1
@@ -482,6 +547,7 @@ class CallPresenceController:
                     except Exception:
                         active_calls = []
                     if chat_id in active_calls:
+                        await self._touch_presence(user_id)
                         return
                     self.joined.pop(key, None)
                     self.reconnect_pending.add(key)
