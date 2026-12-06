@@ -198,47 +198,99 @@ class CallPresenceController:
         }
 
     async def set_target(self, user_id: int, chat_id: int, title: str) -> None:
-        row = await self.pool.fetchrow(
-            """
-            INSERT INTO salf1_call_presence
-                (telegram_user_id, chat_id, chat_title, enabled, status, last_error)
-            VALUES ($1, $2, $3, FALSE, 'selected', NULL)
-            ON CONFLICT (telegram_user_id) DO UPDATE SET
-                chat_id=EXCLUDED.chat_id,
-                chat_title=EXCLUDED.chat_title,
-                total_seconds=CASE
-                    WHEN salf1_call_presence.chat_id IS DISTINCT FROM EXCLUDED.chat_id THEN 0
-                    ELSE salf1_call_presence.total_seconds END,
-                call_started_at=CASE
-                    WHEN salf1_call_presence.chat_id IS DISTINCT FROM EXCLUDED.chat_id THEN NULL
-                    ELSE salf1_call_presence.call_started_at END,
-                last_seen_at=CASE
-                    WHEN salf1_call_presence.chat_id IS DISTINCT FROM EXCLUDED.chat_id THEN NULL
-                    ELSE salf1_call_presence.last_seen_at END,
-                status='selected',
-                last_error=NULL,
-                updated_at=now()
-            WHERE salf1_call_presence.enabled=FALSE
-            RETURNING telegram_user_id
-            """,
-            int(user_id),
-            int(chat_id),
-            str(title).strip()[:100],
-        )
-        if row is None:
-            raise RuntimeError("برای تغییر گروه، ابتدا فعالیت فعلی را متوقف کنید.")
-        self.joined.pop(str(user_id), None)
-        self.retry_at.pop(str(user_id), None)
-        self.backoff_attempts.pop(str(user_id), None)
-        await self.pool.execute(
-            """
-            INSERT INTO salf1_call_presence_stats (telegram_user_id, chat_id)
-            VALUES ($1, $2)
-            ON CONFLICT (telegram_user_id, chat_id) DO NOTHING
-            """,
-            int(user_id),
-            int(chat_id),
-        )
+        """Switch the configured destination without requiring manual deactivation."""
+        key = str(user_id)
+        lock = self.locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            current = await self.get_record(user_id)
+            old_chat_id = (
+                int(current["chat_id"])
+                if current and current.get("chat_id") is not None
+                else None
+            )
+            was_enabled = bool(current and current.get("enabled"))
+
+            if old_chat_id == int(chat_id):
+                await self.pool.execute(
+                    """
+                    UPDATE salf1_call_presence
+                    SET chat_title=$2, updated_at=now()
+                    WHERE telegram_user_id=$1
+                    """,
+                    int(user_id),
+                    str(title).strip()[:100],
+                )
+                return
+
+            # Close and account for the old destination before changing the
+            # configured chat. Per-user lock prevents the supervisor joining
+            # the old and new destinations at the same time.
+            engine = self.engines.get(key)
+            if engine is not None and old_chat_id is not None:
+                if self.joined.get(key) == old_chat_id:
+                    try:
+                        await engine.leave_call(old_chat_id)
+                    except Exception as exc:
+                        print(
+                            f"Call presence destination switch leave for {key}: "
+                            f"{type(exc).__name__}"
+                        )
+                        await self._leave_stale_local_call(engine, old_chat_id)
+
+            if old_chat_id is not None:
+                await self.pool.execute(
+                    """
+                    UPDATE salf1_call_presence_stats
+                    SET total_seconds = total_seconds + CASE
+                            WHEN call_started_at IS NOT NULL
+                            THEN GREATEST(0, EXTRACT(EPOCH FROM
+                                (COALESCE(last_seen_at, call_started_at) - call_started_at))::BIGINT)
+                            ELSE 0 END,
+                        call_started_at=NULL,
+                        last_seen_at=NULL,
+                        updated_at=now()
+                    WHERE telegram_user_id=$1 AND chat_id=$2
+                    """,
+                    int(user_id),
+                    old_chat_id,
+                )
+
+            await self.pool.execute(
+                """
+                INSERT INTO salf1_call_presence
+                    (telegram_user_id, chat_id, chat_title, enabled, status, last_error)
+                VALUES ($1, $2, $3, FALSE, 'selected', NULL)
+                ON CONFLICT (telegram_user_id) DO UPDATE SET
+                    chat_id=EXCLUDED.chat_id,
+                    chat_title=EXCLUDED.chat_title,
+                    total_seconds=0,
+                    call_started_at=NULL,
+                    last_seen_at=NULL,
+                    enabled=$4,
+                    status=CASE WHEN $4 THEN 'starting' ELSE 'selected' END,
+                    last_error=NULL,
+                    updated_at=now()
+                """,
+                int(user_id),
+                int(chat_id),
+                str(title).strip()[:100],
+                was_enabled,
+            )
+            await self.pool.execute(
+                """
+                INSERT INTO salf1_call_presence_stats (telegram_user_id, chat_id)
+                VALUES ($1, $2)
+                ON CONFLICT (telegram_user_id, chat_id) DO NOTHING
+                """,
+                int(user_id),
+                int(chat_id),
+            )
+
+            self.joined.pop(key, None)
+            self.reconnect_pending.discard(key)
+            self.retry_at.pop(key, None)
+            self.backoff_attempts.pop(key, None)
+            self.last_written.pop(key, None)
 
     async def activate(self, user_id: int) -> None:
         row = await self.pool.fetchrow(
