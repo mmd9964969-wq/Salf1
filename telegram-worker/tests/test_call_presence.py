@@ -13,6 +13,10 @@ class CallPresenceControllerTests(unittest.TestCase):
         self.assertEqual(format_duration(125), "۲ دقیقه و ۵ ثانیه")
         self.assertEqual(format_duration(3661), "۱ ساعت و ۱ دقیقه")
         self.assertEqual(format_duration(90061), "۱ روز و ۱ ساعت و ۱ دقیقه")
+        self.assertEqual(format_duration(48 * 3600), "۲ روز")
+        self.assertEqual(format_duration(60 * 3600), "۲ روز و ۱۲ ساعت")
+        self.assertEqual(format_duration(5 * 86400), "۵ روز")
+        self.assertEqual(format_duration(7 * 86400), "۷ روز")
 
     def test_waiting_status_has_persian_label(self):
         self.assertIn("کال", CallPresenceController.status_label("waiting"))
