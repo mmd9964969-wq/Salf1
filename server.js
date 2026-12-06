@@ -1150,7 +1150,7 @@ async function passkeyRegistrationOptions(req,res) {
   );
 
   const options=await generateRegistrationOptions({
-    rpName:"Pᴇʀsɪᴀɴ ᴮᵒᵗ",
+    rpName:"Fᴀʀᴠᴀʜʀ Sᴇʟғ",
     rpID:passkeyRpId(),
     userID:Buffer.from(String(session.id)),
     userName:session.username || String(session.id),
