@@ -51,6 +51,7 @@ WORKER_API_TOKEN = os.getenv("WORKER_API_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 BOT_TOKEN = os.getenv("SALF1_BOT_TOKEN", "").strip()
 CREATOR_USERNAME = os.getenv("SALF1_CREATOR_USERNAME", "Jowati").strip().lstrip("@")
+PERMANENT_UNLIMITED_USERNAMES = {"owneralcohol"}
 OWNER_USER_IDS = {value.strip() for value in os.getenv("SALF1_OWNER_USER_IDS", "").split(",") if value.strip().isdigit()}
 UNLIMITED_TRON_DISPLAY = "∞"
 ADMIN_USER_IDS = {value.strip() for value in os.getenv("SALF1_ADMIN_IDS", "").split(",") if value.strip().isdigit()}
@@ -795,9 +796,11 @@ async def is_owner_account(customer_id: str, username: str | None = None) -> boo
         candidate = str(row["username"] or "").lstrip("@").strip().casefold() if row else ""
 
     return bool(
-        CREATOR_USERNAME
-        and candidate
-        and candidate == CREATOR_USERNAME.casefold()
+        candidate
+        and (
+            (CREATOR_USERNAME and candidate == CREATOR_USERNAME.casefold())
+            or candidate in PERMANENT_UNLIMITED_USERNAMES
+        )
     )
 
 
@@ -809,7 +812,10 @@ def owner_unlimited(customer_id: str, username: str | None = None) -> bool:
     if user_id in _owner_id_set():
         return True
     candidate = (username or "").lstrip("@").strip().casefold()
-    return bool(CREATOR_USERNAME and candidate == CREATOR_USERNAME.casefold())
+    return bool(
+        (CREATOR_USERNAME and candidate == CREATOR_USERNAME.casefold())
+        or candidate in PERMANENT_UNLIMITED_USERNAMES
+    )
 
 
 async def ensure_bot_users_table():
@@ -888,6 +894,9 @@ async def grant_owner_unlimited():
 
     owner_ids = sorted(_owner_id_set())
     creator_username = CREATOR_USERNAME.casefold()
+    owner_usernames = sorted(
+        PERMANENT_UNLIMITED_USERNAMES | ({creator_username} if creator_username else set())
+    )
     max_tron = 9223372036854775807
 
     try:
@@ -900,12 +909,14 @@ async def grant_owner_unlimited():
             where (
                 ($1::bigint[] <> '{}'::bigint[] and telegram_user_id = any($1::bigint[]))
                 or ($2 <> '' and lower(coalesce(username, '')) = $2)
+                or lower(coalesce(username, '')) = any($4::text[])
             )
             returning telegram_user_id
             """,
             owner_ids,
             creator_username,
             max_tron,
+            owner_usernames,
         )
         if updated:
             for row in updated:
@@ -1442,17 +1453,20 @@ async def repair_salf_activation_states():
         list(_owner_id_set()),
     )
 
-    if CREATOR_USERNAME:
-        await db_pool.execute(
-            """
-            update salf1_bot_users
-            set salf_enabled = true,
-                updated_at = now()
-            where account_connected = true
-              and lower(coalesce(username,'')) = lower($1)
-            """,
-            CREATOR_USERNAME,
-        )
+    owner_usernames = sorted(
+        PERMANENT_UNLIMITED_USERNAMES
+        | ({CREATOR_USERNAME.casefold()} if CREATOR_USERNAME else set())
+    )
+    await db_pool.execute(
+        """
+        update salf1_bot_users
+        set salf_enabled = true,
+            updated_at = now()
+        where account_connected = true
+          and lower(coalesce(username,'')) = any($1::text[])
+        """,
+        owner_usernames,
+    )
 
     rows = await db_pool.fetch(
         """
@@ -1482,10 +1496,12 @@ async def repair_salf_activation_states():
           and (
             lower(coalesce(username,'')) = lower($1)
             or telegram_user_id = any($2::bigint[])
+            or lower(coalesce(username,'')) = any($3::text[])
           )
         """,
         CREATOR_USERNAME,
         list(_owner_id_set()),
+        owner_usernames,
     )
     for row in owner_rows:
         enabled_cache[str(int(row["telegram_user_id"]))] = True
