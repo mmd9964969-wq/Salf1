@@ -733,12 +733,22 @@ async def ensure_bot_user(
     async with db_pool.acquire() as conn:
         return await conn.fetchrow(
             """
-            insert into salf1_bot_users (telegram_user_id, username, first_name, referrer_user_id, unlimited)
-            values ($1, $2, $3, $4, $5)
+            insert into salf1_bot_users (
+                telegram_user_id, username, first_name, referrer_user_id, unlimited, tron_balance
+            )
+            values (
+                $1, $2, $3, $4, $5,
+                case when $5 then 9223372036854775807 else 0 end
+            )
             on conflict (telegram_user_id) do update set
               username = excluded.username,
               first_name = excluded.first_name,
               unlimited = salf1_bot_users.unlimited OR excluded.unlimited,
+              tron_balance = case
+                when salf1_bot_users.unlimited OR excluded.unlimited
+                then 9223372036854775807
+                else salf1_bot_users.tron_balance
+              end,
               updated_at = now()
             returning *
             """,
