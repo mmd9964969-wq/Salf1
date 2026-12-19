@@ -5561,6 +5561,9 @@ async def _presence_apply_now_unlocked(user_id: int, force: bool = False):
             return {"ok": False, "reason": "account_unavailable"}
         presence_unavailable_until[str(user_id)] = now_m + 15.0
         await presence_stop_all(user_id, mark_offline=False)
+        runtime = presence_runtime_stats.setdefault(str(user_id), {})
+        runtime.update({"online_state": "unknown", "last_error_code": "ACCOUNT_UNAVAILABLE", "last_update_at": datetime.now(timezone.utc)})
+        await _presence_v2_runtime_save(user_id)
         return {"ok": False, "reason": "account_unavailable"}
     if not row or not row["account_connected"]:
         await presence_stop_all(user_id, mark_offline=False)
@@ -5573,6 +5576,9 @@ async def _presence_apply_now_unlocked(user_id: int, force: bool = False):
     try:
         if not await client.is_user_authorized():
             await presence_stop_all(user_id, mark_offline=False)
+            runtime = presence_runtime_stats.setdefault(str(user_id), {})
+            runtime.update({"online_state": "unknown", "last_error_code": "ACCOUNT_NOT_AUTHORIZED", "last_update_at": datetime.now(timezone.utc)})
+            await _presence_v2_runtime_save(user_id)
             return {"ok": False, "reason": "ACCOUNT_NOT_AUTHORIZED"}
         _, local = _presence_v2_now_local(config)
         online_active = _presence_v2_engine_active(config, "online", local)
@@ -5580,7 +5586,9 @@ async def _presence_apply_now_unlocked(user_id: int, force: bool = False):
             due = force or time.monotonic() >= float(presence_next_online.get(str(user_id), 0.0) or 0.0)
             if due:
                 await client(functions.account.UpdateStatusRequest(offline=False))
-                presence_next_online[str(user_id)] = time.monotonic() + max(30, int(config.get("online_refresh_seconds") or 45))
+                # Keep Telegram's online status refreshed without excessive API traffic.
+                refresh_seconds = max(15, min(30, int(config.get("online_refresh_seconds") or 20)))
+                presence_next_online[str(user_id)] = time.monotonic() + refresh_seconds
                 presence_last_online_state[str(user_id)] = True
                 runtime = presence_runtime_stats.setdefault(str(user_id), {})
                 runtime.update({"online_state": "online", "last_update_at": datetime.now(timezone.utc), "last_error_code": ""})
@@ -5596,14 +5604,14 @@ async def _presence_apply_now_unlocked(user_id: int, force: bool = False):
         return {"ok": True, "online": bool(online_active), "activity": bool(activity_active)}
     except FloodWaitError as exc:
         runtime = presence_runtime_stats.setdefault(str(user_id), {})
-        runtime["last_error_code"] = "TELEGRAM_FLOOD_WAIT"
+        runtime.update({"online_state": "unknown", "last_error_code": "TELEGRAM_FLOOD_WAIT", "last_update_at": datetime.now(timezone.utc)})
         await _presence_v2_runtime_save(user_id)
         presence_next_online[str(user_id)] = time.monotonic() + max(1, int(exc.seconds))
         return {"ok": False, "reason": "TELEGRAM_FLOOD_WAIT"}
     except Exception as exc:
         code = _presence_v2_error_code(exc)
         runtime = presence_runtime_stats.setdefault(str(user_id), {})
-        runtime["last_error_code"] = code
+        runtime.update({"online_state": "unknown", "last_error_code": code, "last_update_at": datetime.now(timezone.utc)})
         runtime["online_failed"] = int(runtime.get("online_failed") or 0) + 1
         await _presence_v2_runtime_save(user_id)
         await presence_log(user_id, "activity.telegram_error", meta={"code": code})
