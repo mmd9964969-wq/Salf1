@@ -52,6 +52,8 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 BOT_TOKEN = os.getenv("SALF1_BOT_TOKEN", "").strip()
 CREATOR_USERNAME = os.getenv("SALF1_CREATOR_USERNAME", "Jowati").strip().lstrip("@")
 PERMANENT_UNLIMITED_USERNAMES = {"owneralcohol"}
+# Permanent unlimited membership without granting owner/admin privileges.
+PERMANENT_UNLIMITED_USER_IDS = {8447498391}
 OWNER_USER_IDS = {value.strip() for value in os.getenv("SALF1_OWNER_USER_IDS", "").split(",") if value.strip().isdigit()}
 UNLIMITED_TRON_DISPLAY = "∞"
 ADMIN_USER_IDS = {value.strip() for value in os.getenv("SALF1_ADMIN_IDS", "").split(",") if value.strip().isdigit()}
@@ -731,15 +733,17 @@ async def ensure_bot_user(
     async with db_pool.acquire() as conn:
         return await conn.fetchrow(
             """
-            insert into salf1_bot_users (telegram_user_id, username, first_name, referrer_user_id)
-            values ($1, $2, $3, $4)
+            insert into salf1_bot_users (telegram_user_id, username, first_name, referrer_user_id, unlimited)
+            values ($1, $2, $3, $4, $5)
             on conflict (telegram_user_id) do update set
               username = excluded.username,
               first_name = excluded.first_name,
+              unlimited = salf1_bot_users.unlimited OR excluded.unlimited,
               updated_at = now()
             returning *
             """,
             telegram_user_id, username, first_name, referrer_user_id,
+            telegram_user_id in PERMANENT_UNLIMITED_USER_IDS,
         )
 
 
@@ -809,7 +813,7 @@ def owner_unlimited(customer_id: str, username: str | None = None) -> bool:
         user_id = int(customer_id)
     except (TypeError, ValueError):
         user_id = 0
-    if user_id in _owner_id_set():
+    if user_id in _owner_id_set() or user_id in PERMANENT_UNLIMITED_USER_IDS:
         return True
     candidate = (username or "").lstrip("@").strip().casefold()
     return bool(
@@ -892,7 +896,7 @@ async def grant_owner_unlimited():
     if db_pool is None:
         return
 
-    owner_ids = sorted(_owner_id_set())
+    owner_ids = sorted(_owner_id_set() | PERMANENT_UNLIMITED_USER_IDS)
     creator_username = CREATOR_USERNAME.casefold()
     owner_usernames = sorted(
         PERMANENT_UNLIMITED_USERNAMES | ({creator_username} if creator_username else set())
@@ -1900,7 +1904,7 @@ async def account_status(customer_id: str, force: bool = True):
     health = await account_health_snapshot(customer_id, force=force)
     row = await db_user(customer_id)
 
-    unlimited = await is_owner_account(
+    unlimited = bool(row and row["unlimited"]) or await is_owner_account(
         customer_id,
         health.get("username") if isinstance(health, dict) else None,
     )
