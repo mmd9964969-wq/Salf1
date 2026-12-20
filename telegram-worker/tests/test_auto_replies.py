@@ -26,7 +26,7 @@ class _AsyncContext:
 
 class _FakeConnection:
     def __init__(self):
-        self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
         self.deliveries = set()
         self.daily_limits = {}
         self.rules = [{
@@ -173,7 +173,7 @@ class AutoReplyCooldownTests(unittest.IsolatedAsyncioTestCase):
         other_user = await claim_auto_reply(pool, 1, -100, 202, 3, "سلام")
         self.assertEqual(other_user["response_text"], "سلام، حالت خوبه؟")
 
-        pool.connection.now = now + timedelta(hours=23)
+        pool.connection.now = now + timedelta(hours=10)
         same_user_before_six_am = await claim_auto_reply(pool, 1, -100, 101, 4, "سلام")
         self.assertIsNone(same_user_before_six_am)
 
