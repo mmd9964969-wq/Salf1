@@ -28,15 +28,15 @@ class _FakeConnection:
     def __init__(self):
         self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self.deliveries = set()
-        self.cooldowns = {}
-        self.rule = {
+        self.daily_limits = {}
+        self.rules = [{
             "id": 7,
             "trigger_text": "سلام",
             "trigger_normalized": "سلام",
             "response_text": "سلام، حالت خوبه؟",
             "match_mode": "contains",
             "cooldown_seconds": DEFAULT_COOLDOWN_SECONDS,
-        }
+        }]
 
     def transaction(self):
         return _AsyncContext(self)
@@ -44,10 +44,16 @@ class _FakeConnection:
     async def fetch(self, query, *args):
         if "from salf1_auto_reply_rules" in query:
             _customer_id, _chat_id, normalized = args
-            trigger = self.rule["trigger_normalized"]
-            if self.rule["match_mode"] == "exact":
-                return [self.rule] if trigger == normalized else []
-            return [self.rule] if trigger in normalized else []
+            matches = []
+            for rule in self.rules:
+                trigger = rule["trigger_normalized"]
+                if rule["match_mode"] == "exact":
+                    matched = trigger == normalized
+                else:
+                    matched = trigger in normalized
+                if matched:
+                    matches.append(rule)
+            return matches
         raise AssertionError(f"Unexpected query: {query}")
 
     async def fetchrow(self, query, *args):
@@ -59,15 +65,18 @@ class _FakeConnection:
             self.deliveries.add(key)
             return {"message_id": message_id}
 
-        if "insert into salf1_auto_reply_user_cooldowns" in query:
-            customer_id, chat_id, rule_id, sender_id, cooldown_seconds = args
-            key = (customer_id, chat_id, rule_id, sender_id)
-            previous = self.cooldowns.get(key)
-            if previous is not None:
-                elapsed = (self.now - previous).total_seconds()
-                if elapsed < cooldown_seconds:
-                    return None
-            self.cooldowns[key] = self.now
+        if "insert into salf1_auto_reply_user_daily_limits" in query:
+            customer_id, chat_id, sender_id = args
+            key = (customer_id, chat_id, sender_id)
+            previous = self.daily_limits.get(key)
+            tehran_now = self.now.astimezone(__import__("zoneinfo").ZoneInfo("Asia/Tehran"))
+            window_start = tehran_now.replace(hour=6, minute=0, second=0, microsecond=0)
+            if tehran_now < window_start:
+                window_start -= timedelta(days=1)
+            window_start_utc = window_start.astimezone(timezone.utc)
+            if previous is not None and previous >= window_start_utc:
+                return None
+            self.daily_limits[key] = self.now
             return {"last_sent_at": self.now}
 
         raise AssertionError(f"Unexpected query: {query}")
@@ -114,14 +123,14 @@ class AutoReplyMatchingTests(unittest.TestCase):
 
 
 class AutoReplyValidationTests(unittest.TestCase):
-    def test_default_cooldown_is_five_hours(self):
-        self.assertEqual(DEFAULT_COOLDOWN_SECONDS, 5 * 60 * 60)
+    def test_default_cooldown_is_one_day(self):
+        self.assertEqual(DEFAULT_COOLDOWN_SECONDS, 24 * 60 * 60)
         self.assertEqual(
             validate_auto_reply_rule("سلام", "سلام، خوبی؟")[3],
             DEFAULT_COOLDOWN_SECONDS,
         )
 
-    def test_legacy_one_hour_value_is_upgraded_to_five_hours(self):
+    def test_legacy_rolling_value_is_upgraded_to_one_day(self):
         self.assertEqual(
             validate_auto_reply_rule("سلام", "پاسخ", cooldown_seconds=3600)[3],
             DEFAULT_COOLDOWN_SECONDS,
@@ -150,7 +159,7 @@ class AutoReplyCooldownTests(unittest.IsolatedAsyncioTestCase):
         valid = await claim_auto_reply(pool, 1, -100, 101, 10, "سلام، حالت خوبه؟")
         self.assertEqual(valid["response_text"], "سلام، حالت خوبه؟")
 
-    async def test_cooldown_is_independent_for_each_group_member(self):
+    async def test_daily_limit_is_independent_for_each_group_member(self):
         pool = _FakePool()
         now = pool.connection.now
 
@@ -164,9 +173,32 @@ class AutoReplyCooldownTests(unittest.IsolatedAsyncioTestCase):
         other_user = await claim_auto_reply(pool, 1, -100, 202, 3, "سلام")
         self.assertEqual(other_user["response_text"], "سلام، حالت خوبه؟")
 
-        pool.connection.now = now + timedelta(hours=5, seconds=1)
-        same_user_after_five_hours = await claim_auto_reply(pool, 1, -100, 101, 4, "سلام")
-        self.assertEqual(same_user_after_five_hours["response_text"], "سلام، حالت خوبه؟")
+        pool.connection.now = now + timedelta(hours=23)
+        same_user_before_six_am = await claim_auto_reply(pool, 1, -100, 101, 4, "سلام")
+        self.assertIsNone(same_user_before_six_am)
+
+        # 06:00 Tehran is 02:30 UTC in winter.
+        pool.connection.now = datetime(2026, 1, 2, 2, 30, tzinfo=timezone.utc)
+        same_user_next_daily_window = await claim_auto_reply(pool, 1, -100, 101, 5, "سلام")
+        self.assertEqual(same_user_next_daily_window["response_text"], "سلام، حالت خوبه؟")
+
+
+    async def test_daily_limit_is_shared_across_rules_in_the_same_group(self):
+        pool = _FakePool()
+        pool.connection.rules.append({
+            "id": 8,
+            "trigger_text": "درود",
+            "trigger_normalized": "درود",
+            "response_text": "وقت بخیر",
+            "match_mode": "contains",
+            "cooldown_seconds": DEFAULT_COOLDOWN_SECONDS,
+        })
+        first = await claim_auto_reply(pool, 1, -100, 101, 1, "سلام")
+        self.assertEqual(first["response_text"], "سلام، حالت خوبه؟")
+        second_rule_same_user = await claim_auto_reply(pool, 1, -100, 101, 2, "درود")
+        self.assertIsNone(second_rule_same_user)
+        other_user = await claim_auto_reply(pool, 1, -100, 202, 3, "درود")
+        self.assertEqual(other_user["response_text"], "وقت بخیر")
 
     async def test_duplicate_telegram_message_is_never_replied_to_twice(self):
         pool = _FakePool()
