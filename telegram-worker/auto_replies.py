@@ -1,8 +1,9 @@
 """Persistent, per-user automatic replies for SALF1.
 
-Each user receives a matching rule's response at most once every five hours.
-Cooldowns are stored per customer, group, rule, and Telegram sender in
-PostgreSQL, so they survive worker restarts and do not affect other members.
+Each user receives a matching rule's response once per Iran-local day window,
+from 06:00 Asia/Tehran until 06:00 the following day. Cooldowns are stored per
+customer, group, rule, and Telegram sender in PostgreSQL, so they survive
+worker restarts and do not affect other members.
 """
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ from typing import Any
 
 MAX_TRIGGER_LENGTH = 100
 MAX_REPLY_LENGTH = 4000
-DEFAULT_COOLDOWN_SECONDS = 5 * 60 * 60
+DEFAULT_COOLDOWN_SECONDS = 24 * 60 * 60
 
 
 def normalize_auto_reply_text(value: str) -> str:
@@ -59,8 +60,8 @@ def validate_auto_reply_rule(trigger: str, response: str, match_mode: str = "con
     if not normalize_auto_reply_text(trigger):
         raise ValueError("عبارت محرک پس از نرمال‌سازی معتبر نیست.")
 
-    # SALF1 uses one fixed five-hour interval. Ignore old callers that still
-    # pass the former one-hour value so legacy paths cannot shorten the limit.
+    # The actual limit is a fixed Tehran-local 06:00-to-06:00 daily window.
+    # Ignore caller-supplied rolling cooldowns so legacy paths cannot shorten it.
     return trigger, response, mode, DEFAULT_COOLDOWN_SECONDS
 
 
@@ -80,7 +81,7 @@ async def init_auto_reply_tables(pool: Any) -> None:
             match_mode text not null default 'contains'
                 check (match_mode in ('exact','contains')),
             enabled boolean not null default true,
-            cooldown_seconds integer not null default 18000,
+            cooldown_seconds integer not null default 86400,
             last_sent_at timestamptz,
             created_at timestamptz not null default now(),
             updated_at timestamptz not null default now(),
@@ -91,19 +92,19 @@ async def init_auto_reply_tables(pool: Any) -> None:
             on salf1_auto_reply_rules (customer_id, chat_id, enabled);
 
         -- Upgrade the legacy per-rule/one-hour setting to the fixed
-        -- five-hour interval. Drop the old CHECK before normalizing rows.
+        -- daily 06:00 Asia/Tehran window. Drop the old CHECK before normalizing rows.
         alter table salf1_auto_reply_rules
-            alter column cooldown_seconds set default 18000;
+            alter column cooldown_seconds set default 86400;
         alter table salf1_auto_reply_rules
             drop constraint if exists salf1_auto_reply_rules_cooldown_seconds_check;
         alter table salf1_auto_reply_rules
             drop constraint if exists salf1_auto_reply_rules_cooldown_fixed_check;
         update salf1_auto_reply_rules
-            set cooldown_seconds=18000
-            where cooldown_seconds is distinct from 18000;
+            set cooldown_seconds=86400
+            where cooldown_seconds is distinct from 86400;
         alter table salf1_auto_reply_rules
             add constraint salf1_auto_reply_rules_cooldown_fixed_check
-            check (cooldown_seconds=18000);
+            check (cooldown_seconds=86400);
 
         create table if not exists salf1_auto_reply_deliveries (
             customer_id bigint not null,
@@ -204,7 +205,7 @@ async def update_auto_reply_rule(pool: Any, customer_id: int, chat_id: int,
 
 async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
                            sender_id: int, message_id: int, message_text: str) -> dict | None:
-    """Claim a reply once per sender/rule/five-hour window, atomically."""
+    """Claim a reply once per sender/rule/daily 06:00 Asia/Tehran window, atomically."""
     normalized = normalize_auto_reply_text(message_text)
     if not normalized or normalized.startswith("/") or not message_id or not sender_id:
         return None
@@ -254,8 +255,14 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
                 values ($1,$2,$3,$4,now())
                 on conflict (customer_id, chat_id, rule_id, sender_id)
                 do update set last_sent_at=now()
-                where salf1_auto_reply_user_cooldowns.last_sent_at
-                    <= now() - make_interval(secs => $5)
+                where salf1_auto_reply_user_cooldowns.last_sent_at < (
+                    (
+                        date_trunc(
+                            'day',
+                            (now() at time zone 'Asia/Tehran') - interval '6 hours'
+                        ) + interval '6 hours'
+                    ) at time zone 'Asia/Tehran'
+                )
                 returning last_sent_at
             """, int(customer_id), int(chat_id), int(rule["id"]),
                 int(sender_id), int(rule["cooldown_seconds"]))
