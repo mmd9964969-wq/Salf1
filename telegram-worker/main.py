@@ -6474,7 +6474,7 @@ async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
             f"عبارت : <code>{html.escape(str(rule['trigger_text']))}</code>",
             f"نوع تشخیص : {mode}",
             f"پاسخ : {html.escape(str(rule['response_text'])[:220])}",
-            f"فاصله پاسخ : ۵ ساعت برای هر کاربر",
+            f"محدودیت : روزی یک پاسخ برای هر کاربر (از ساعت ۰۶:۰۰ ایران)",
             "",
         ])
         toggle_label = "› غیرفعال‌سازی" if rule["enabled"] else "› فعال‌سازی"
