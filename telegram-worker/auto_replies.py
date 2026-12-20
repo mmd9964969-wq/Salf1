@@ -132,8 +132,34 @@ async def init_auto_reply_tables(pool: Any) -> None:
     await pool.execute(
         "delete from salf1_auto_reply_deliveries where created_at < now() - interval '14 days'"
     )
+    await pool.execute("""
+        create table if not exists salf1_auto_reply_user_daily_limits (
+            customer_id bigint not null,
+            chat_id bigint not null,
+            sender_id bigint not null,
+            last_sent_at timestamptz not null default now(),
+            primary key (customer_id, chat_id, sender_id)
+        )
+    """)
+    # Carry forward the latest historical response per user/group so deployment
+    # does not reset anyone's current daily allowance.
+    await pool.execute("""
+        insert into salf1_auto_reply_user_daily_limits
+            (customer_id, chat_id, sender_id, last_sent_at)
+        select customer_id, chat_id, sender_id, max(last_sent_at)
+        from salf1_auto_reply_user_cooldowns
+        group by customer_id, chat_id, sender_id
+        on conflict (customer_id, chat_id, sender_id)
+        do update set last_sent_at = greatest(
+            salf1_auto_reply_user_daily_limits.last_sent_at,
+            excluded.last_sent_at
+        )
+    """)
     await pool.execute(
         "delete from salf1_auto_reply_user_cooldowns where last_sent_at < now() - interval '30 days'"
+    )
+    await pool.execute(
+        "delete from salf1_auto_reply_user_daily_limits where last_sent_at < now() - interval '30 days'"
     )
 
 
@@ -250,12 +276,12 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
                 return None
 
             cooldown_claim = await conn.fetchrow("""
-                insert into salf1_auto_reply_user_cooldowns
-                    (customer_id, chat_id, rule_id, sender_id, last_sent_at)
-                values ($1,$2,$3,$4,now())
-                on conflict (customer_id, chat_id, rule_id, sender_id)
+                insert into salf1_auto_reply_user_daily_limits
+                    (customer_id, chat_id, sender_id, last_sent_at)
+                values ($1,$2,$3,now())
+                on conflict (customer_id, chat_id, sender_id)
                 do update set last_sent_at=now()
-                where salf1_auto_reply_user_cooldowns.last_sent_at < (
+                where salf1_auto_reply_user_daily_limits.last_sent_at < (
                     (
                         date_trunc(
                             'day',
@@ -264,8 +290,7 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
                     ) at time zone 'Asia/Tehran'
                 )
                 returning last_sent_at
-            """, int(customer_id), int(chat_id), int(rule["id"]),
-                int(sender_id), int(rule["cooldown_seconds"]))
+            """, int(customer_id), int(chat_id), int(sender_id))
             if not cooldown_claim:
                 # Keep the delivery reservation: a duplicate Telegram update
                 # for this same message must never become eligible later.
