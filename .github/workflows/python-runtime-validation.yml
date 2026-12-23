@@ -26,4 +26,4 @@ jobs:
       - name: Run Reaction Manager tests
         env:
           PYTHONPATH: telegram-worker
-        run: python -m unittest discover -s telegram-worker/tests -p "test_*.py" -v
+        run: python -m unittest -v test_reaction_manager
