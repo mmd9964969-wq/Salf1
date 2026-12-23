@@ -1,0 +1,23 @@
+name: SALF1 Python Runtime Validation
+
+on:
+  push:
+    branches:
+      - main
+      - feature/reaction-manager
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  python-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile Telegram runtime
+        run: python -m compileall -q telegram-worker
