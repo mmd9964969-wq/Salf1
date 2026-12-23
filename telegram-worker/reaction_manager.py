@@ -6,6 +6,7 @@ provides the management UI because user sessions cannot send inline keyboards.
 from __future__ import annotations
 
 import asyncio
+import html
 import re
 import time
 from typing import Any
@@ -298,54 +299,80 @@ async def _log_manual(pool: Any, customer_id: int, peer_id: int, message_id: int
     await record_manual_log(pool, customer_id, peer_id, message_id, emojis, success, error_code)
 
 
-def _button(text: str, data: str) -> dict:
-    return {"text": text, "callback_data": data}
+def _button(text: str, data: str, style: str | None = None) -> str:
+    callback = str(data or "").strip()
+    if not callback or len(callback.encode("utf-8")) > 64:
+        raise ValueError("Reaction Manager callback data is invalid.")
+    styles = {"primary": "primary", "success": "success", "danger": "danger"}
+    selected = styles.get(str(style or "").strip().lower())
+    style_attr = f' style="{selected}"' if selected else ""
+    return (
+        f'<tg-button type="callback_data" data="{html.escape(callback, quote=True)}"'
+        f'{style_attr}>{html.escape(str(text or "").strip())}</tg-button>'
+    )
 
 
-def _main_markup(rule: dict) -> dict:
-    status = "› توقف واکنش خودکار" if rule["enabled"] else "› فعال‌سازی واکنش خودکار"
-    return {"inline_keyboard": [
-        [_button("› مدیریت کاربران", "rx:list:user"), _button("› مدیریت گروه‌ها", "rx:list:group")],
-        [_button("› مدیریت کانال‌ها", "rx:list:channel")],
-        [_button("› قوانین سراسری", "rx:global"), _button("› راهنمای واکنش دستی", "rx:manual")],
-        [_button("› گزارش عملکرد", "rx:stats")],
-        [_button(status, "rx:toggle")],
-    ]}
+def _row(*buttons: str) -> str:
+    items = [str(value) for value in buttons if value]
+    if not items:
+        return ""
+    if len(items) > 8:
+        raise ValueError("A Reaction Manager button row supports at most 8 buttons.")
+    return f'<tg-button-row align="center">{"".join(items)}</tg-button-row>'
 
 
-def _global_markup(rule: dict) -> dict:
+def _main_markup(rule: dict) -> str:
+    active = bool(rule["enabled"])
+    status = "› توقف واکنش خودکار" if active else "› فعال‌سازی واکنش خودکار"
+    status_style = "danger" if active else "success"
+    return "\n".join([
+        _row(_button("› مدیریت کاربران", "rx:list:user"), _button("› مدیریت گروه‌ها", "rx:list:group")),
+        _row(_button("› مدیریت کانال‌ها", "rx:list:channel")),
+        _row(_button("› قوانین سراسری", "rx:global"), _button("› راهنمای واکنش دستی", "rx:manual")),
+        _row(_button("› گزارش عملکرد", "rx:stats")),
+        _row(_button(status, "rx:toggle", status_style)),
+    ])
+
+
+def _global_markup(rule: dict) -> str:
     chosen = set(rule.get("reaction_emojis") or [])
     rows = []
     row = []
     for emoji in REACTION_CHOICES:
-        row.append(_button(("› انتخاب‌شده " if emoji in chosen else "› افزودن ") + emoji, "rx:emoji:" + emoji))
+        selected = emoji in chosen
+        row.append(_button(
+            ("› انتخاب‌شده " if selected else "› افزودن ") + emoji,
+            "rx:emoji:" + emoji,
+            "success" if selected else None,
+        ))
         if len(row) == 4:
-            rows.append(row)
+            rows.append(_row(*row))
             row = []
     if row:
-        rows.append(row)
+        rows.append(_row(*row))
     rows.extend([
-        [_button("› ذخیره واکنش‌ها", "rx:emoji:save")],
-        [_button("‹ بازگشت", "rx:home")],
+        _row(_button("› ذخیره واکنش‌ها", "rx:emoji:save", "success")),
+        _row(_button("‹ بازگشت", "rx:home", "primary")),
     ])
-    return {"inline_keyboard": rows}
+    return "\n".join(rows)
 
 
-def _targets_markup(targets: list[dict], kind: str) -> dict:
+def _targets_markup(targets: list[dict], kind: str) -> str:
     rows = []
     for target in targets[:20]:
         peer_id = int(target["peer_id"])
         title = str(target.get("title") or peer_id)[:22]
         enabled = bool(target.get("enabled"))
-        rows.append([
-            _button(("› غیرفعال‌سازی " if enabled else "› فعال‌سازی ") + title, f"rx:target:toggle:{peer_id}"),
-            _button("› حذف", f"rx:target:remove:{peer_id}"),
-        ])
+        rows.append(_row(
+            _button(("› غیرفعال‌سازی " if enabled else "› فعال‌سازی ") + title,
+                    f"rx:target:toggle:{peer_id}", "danger" if enabled else "success"),
+            _button("› حذف", f"rx:target:remove:{peer_id}", "danger"),
+        ))
     rows.extend([
-        [_button("› افزودن مقصد", f"rx:target:add:{kind}")],
-        [_button("‹ بازگشت", "rx:home")],
+        _row(_button("› افزودن مقصد", f"rx:target:add:{kind}")),
+        _row(_button("‹ بازگشت", "rx:home", "primary")),
     ])
-    return {"inline_keyboard": rows}
+    return "\n".join(rows)
 
 
 def _manager_text(rule: dict, targets: list[dict]) -> str:
@@ -397,7 +424,7 @@ def _global_text(rule: dict) -> str:
 async def _show_home(user_id: int, chat_id: int, message_id: int, pool: Any, bot_edit: Any) -> None:
     rule = await get_rule(pool, user_id)
     targets = await list_targets(pool, user_id)
-    await bot_edit(chat_id, message_id, _manager_text(rule, targets), _main_markup(rule))
+    await bot_edit(chat_id, message_id, _manager_text(rule, targets) + "\n\n" + _main_markup(rule))
 
 
 async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot_send: Any) -> bool:
@@ -484,7 +511,7 @@ async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot
             return True
         rule = await get_rule(pool, cid)
         targets = await list_targets(pool, cid)
-        result = await bot_send(cid, _manager_text(rule, targets), _main_markup(rule))
+        result = await bot_send(cid, _manager_text(rule, targets) + "\n\n" + _main_markup(rule))
         if not result or not result.get("ok"):
             await event.respond(
                 "<b>پنل مدیریت واکنش ارسال نشد.</b>\n\n"
@@ -510,7 +537,7 @@ async def handle_bot_message(message: dict, user_id: int, pool: Any,
         _pending_target.pop(key, None)
         rule = await get_rule(pool, user_id)
         targets = await list_targets(pool, user_id)
-        await bot_send(chat_id, _manager_text(rule, targets), _main_markup(rule))
+        await bot_send(chat_id, _manager_text(rule, targets) + "\n\n" + _main_markup(rule))
         return True
     pending = _pending_target.get(key)
     if pending:
@@ -519,7 +546,7 @@ async def handle_bot_message(message: dict, user_id: int, pool: Any,
         panel_message_id = int(pending.get("message_id") or 0)
         if normalize_command(text) in {"لغو", "انصراف", "cancel"}:
             _pending_target.pop(key, None)
-            await bot_edit(panel_chat_id, panel_message_id, "<b>افزودن مقصد لغو شد.</b>", {"inline_keyboard": [[_button("‹ بازگشت", f"rx:list:{pending_kind}")]]})
+            await bot_edit(panel_chat_id, panel_message_id, "<b>افزودن مقصد لغو شد.</b>\n\n" + _row(_button("‹ بازگشت", f"rx:list:{pending_kind}", "primary")))
             return True
         try:
             if client is None or not client.is_connected():
@@ -529,14 +556,14 @@ async def handle_bot_message(message: dict, user_id: int, pool: Any,
             _pending_target.pop(key, None)
             targets = await list_targets(pool, user_id, pending_kind)
             result_text = "<b>مقصد با موفقیت اضافه شد.</b>" if created else "<b>این مقصد قبلاً ثبت شده است.</b>"
-            await bot_edit(panel_chat_id, panel_message_id, result_text + "\n\n" + _category_text(pending_kind, targets), _targets_markup(targets, pending_kind))
+            await bot_edit(panel_chat_id, panel_message_id, result_text + "\n\n" + _category_text(pending_kind, targets) + "\n\n" + _targets_markup(targets, pending_kind))
         except Exception as exc:
             await bot_edit(
                 panel_chat_id, panel_message_id,
                 "<b>افزودن مقصد انجام نشد.</b>\n\n"
                 f"علت : <code>{type(exc).__name__}</code>\n"
                 "شناسه عددی یا نام کاربری معتبر را دوباره ارسال کنید؛ برای لغو بنویسید «لغو».",
-                {"inline_keyboard": [[_button("‹ بازگشت", f"rx:list:{pending_kind}")]]},
+                _row(_button("‹ بازگشت", f"rx:list:{pending_kind}", "primary")),
             )
         return True
     return False
@@ -564,7 +591,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
             return True
         if data == "rx:global":
             rule = await get_rule(pool, cid)
-            await bot_edit(chat_id, message_id, _global_text(rule), _global_markup(rule))
+            await bot_edit(chat_id, message_id, _global_text(rule) + "\n\n" + _global_markup(rule))
             return True
         if data.startswith("rx:emoji:"):
             value = data.split(":", 2)[2]
@@ -575,7 +602,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                     chat_id, message_id,
                     "<b>قانون سراسری ذخیره شد.</b>\n\n"
                     f"واکنش‌ها : {' '.join(selected)}",
-                    {"inline_keyboard": [[_button("‹ بازگشت", "rx:global")]]},
+                    _row(_button("‹ بازگشت", "rx:global", "primary")),
                 )
                 return True
             if value in selected:
@@ -583,7 +610,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
             elif value in REACTION_CHOICES and len(selected) < MAX_REACTIONS:
                 selected.append(value)
             else:
-                await bot_edit(chat_id, message_id, f"حداکثر {MAX_REACTIONS} واکنش قابل انتخاب است.", _global_markup(rule))
+                await bot_edit(chat_id, message_id, f"حداکثر {MAX_REACTIONS} واکنش قابل انتخاب است.\n\n" + _global_markup(rule))
                 return True
             await save_emojis(pool, cid, selected or ["🫀"])
             rule = await get_rule(pool, cid)
@@ -595,7 +622,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
             if kind not in TARGET_KINDS:
                 return True
             targets = await list_targets(pool, cid, kind)
-            await bot_edit(chat_id, message_id, _category_text(kind, targets), _targets_markup(targets, kind))
+            await bot_edit(chat_id, message_id, _category_text(kind, targets) + "\n\n" + _targets_markup(targets, kind))
             return True
         if data.startswith("rx:target:add:"):
             kind = data.split(":", 3)[3]
@@ -605,7 +632,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 await bot_edit(
                     chat_id, message_id,
                     "برای افزودن مقصد، ابتدا اکانت سلف را متصل کنید.",
-                    {"inline_keyboard": [[_button("‹ بازگشت", f"rx:list:{kind}")]]},
+                    _row(_button("‹ بازگشت", f"rx:list:{kind}", "primary")),
                 )
                 return True
             _pending_target[str(cid)] = {"kind": kind, "chat_id": int(chat_id), "message_id": int(message_id)}
@@ -615,7 +642,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 "شناسه عددی یا نام کاربری مقصد را ارسال کنید.\n"
                 "نمونه : <code>@username</code>\n"
                 "برای لغو، عبارت «لغو» را ارسال کنید.",
-                {"inline_keyboard": [[_button("‹ بازگشت", f"rx:list:{kind}")]]},
+                _row(_button("‹ بازگشت", f"rx:list:{kind}", "primary")),
             )
             return True
         if data.startswith("rx:target:toggle:"):
@@ -643,10 +670,10 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 await bot_edit(
                     chat_id, message_id,
                     f"<b>حذف مقصد</b>\n\nآیا مقصد «{title}» از فهرست واکنش‌ها حذف شود؟",
-                    {"inline_keyboard": [
-                        [_button("› تأیید حذف", f"rx:target:delete:{peer_id}")],
-                        [_button("‹ انصراف", f"rx:list:{kind}")],
-                    ]},
+                    "\\n".join([
+                    _row(_button("› تأیید حذف", f"rx:target:delete:{peer_id}", "danger")),
+                    _row(_button("‹ انصراف", f"rx:list:{kind}", "primary")),
+                ]),
                 )
             return True
         if data.startswith("rx:target:delete:"):
@@ -659,7 +686,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 kind = str(row["peer_type"])
                 await delete_target(pool, cid, peer_id)
                 targets = await list_targets(pool, cid, kind)
-                await bot_edit(chat_id, message_id, "<b>مقصد حذف شد.</b>\n\n" + _category_text(kind, targets), _targets_markup(targets, kind))
+                await bot_edit(chat_id, message_id, "<b>مقصد حذف شد.</b>\n\n" + _category_text(kind, targets) + "\n\n" + _targets_markup(targets, kind))
             return True
         if data == "rx:manual":
             await bot_edit(
@@ -669,7 +696,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 "<code>تنظیم ری‌اکشن 🫀</code>\n"
                 "یا\n<code>حذف ری‌اکشن</code>\n\n"
                 "دستور را در پاسخ به پیام موردنظر ارسال کنید.",
-                {"inline_keyboard": [[_button("‹ بازگشت", "rx:home")]]},
+                _row(_button("‹ بازگشت", "rx:home", "primary")),
             )
             return True
         if data == "rx:stats":
@@ -682,7 +709,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 f"واکنش دستی موفق : <b>{int(stats.get('manual_success') or 0)}</b>\n"
                 f"واکنش دستی ناموفق : <b>{int(stats.get('manual_failed') or 0)}</b>"
             )
-            await bot_edit(chat_id, message_id, text, {"inline_keyboard": [[_button("‹ بازگشت", "rx:home")]]})
+            await bot_edit(chat_id, message_id, text + "\n\n" + _row(_button("‹ بازگشت", "rx:home", "primary")))
             return True
     except Exception as exc:
         print(f"Reaction callback failed for customer={cid}: {type(exc).__name__}: {exc}")
