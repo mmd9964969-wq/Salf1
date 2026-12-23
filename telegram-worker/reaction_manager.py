@@ -72,7 +72,7 @@ async def send_reactions(client: Any, message: Any, emojis: list[str]) -> None:
         msg_id=int(message.id),
         reaction=reactions,
         big=False,
-    ))
+    ), flood_sleep_threshold=0)
 
 
 async def init_schema(pool: Any) -> None:
@@ -122,6 +122,11 @@ async def init_schema(pool: Any) -> None:
         select telegram_user_id
         from salf1_bot_users
         on conflict (customer_id) do nothing
+    """)
+    await pool.execute("""
+        update salf1_reaction_logs
+        set status='failed', error_code='interrupted'
+        where status='pending' and created_at < now() - interval '2 minutes'
     """)
     await pool.execute("""
         delete from salf1_reaction_logs
@@ -584,7 +589,11 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
             if kind not in TARGET_KINDS:
                 return True
             if client is None or not client.is_connected():
-                await bot_edit(chat_id, message_id, "برای افزودن مقصد، ابتدا اکانت سلف را متصل کنید.")
+                await bot_edit(
+                    chat_id, message_id,
+                    "برای افزودن مقصد، ابتدا اکانت سلف را متصل کنید.",
+                    {"inline_keyboard": [[_button("‹ بازگشت", f"rx:list:{kind}")]]},
+                )
                 return True
             _pending_target[str(cid)] = {"kind": kind, "chat_id": int(chat_id), "message_id": int(message_id)}
             await bot_edit(
