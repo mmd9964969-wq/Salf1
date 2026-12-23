@@ -22,6 +22,7 @@ KIND_LABELS = {"user": "کاربران", "group": "گروه‌ها", "channel": 
 EVENT_TYPES = {"pm": "user", "group": "group", "channel": "channel"}
 GLOBAL_RULE_NAME = "واکنش عمومی"
 
+SCHEMA_READY = False
 _pending_target: dict[str, dict] = {}
 _pending_manual: dict[str, tuple[int, int]] = {}
 _reaction_locks: dict[str, asyncio.Lock] = {}
@@ -77,6 +78,8 @@ async def send_reactions(client: Any, message: Any, emojis: list[str]) -> None:
 
 
 async def init_schema(pool: Any) -> None:
+    global SCHEMA_READY
+    SCHEMA_READY = False
     if pool is None:
         return
     await pool.execute("""
@@ -133,6 +136,7 @@ async def init_schema(pool: Any) -> None:
         delete from salf1_reaction_logs
         where created_at < now() - interval '30 days'
     """)
+    SCHEMA_READY = True
 
 
 async def get_rule(pool: Any, customer_id: int) -> dict:
@@ -294,7 +298,7 @@ async def record_manual_log(pool: Any, customer_id: int, peer_id: int, message_i
 
 async def _log_manual(pool: Any, customer_id: int, peer_id: int, message_id: int,
                       emojis: list[str], success: bool, error_code: str = "") -> None:
-    if pool is None:
+    if pool is None or not SCHEMA_READY:
         return
     await record_manual_log(pool, customer_id, peer_id, message_id, emojis, success, error_code)
 
@@ -506,7 +510,7 @@ async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot
     if is_manager_command(text):
         _pending_target.pop(key, None)
         _pending_manual.pop(key, None)
-        if pool is None:
+        if pool is None or not SCHEMA_READY:
             await event.respond("<b>Reaction Manager</b>\n\nذخیره‌سازی موقتاً در دسترس نیست.", parse_mode="html")
             return True
         rule = await get_rule(pool, cid)
@@ -525,7 +529,7 @@ async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot
 async def handle_bot_message(message: dict, user_id: int, pool: Any,
                              bot_send: Any, bot_edit: Any, client: Any) -> bool:
     """Handle Reaction Manager text input in the bot's private chat."""
-    if pool is None:
+    if pool is None or not SCHEMA_READY:
         return False
     chat = message.get("chat") or {}
     chat_id = int(chat.get("id") or 0)
@@ -576,7 +580,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
     if int(chat_id) != int(user_id):
         await bot_edit(chat_id, message_id, "این پنل فقط در گفت‌وگوی خصوصی مالک قابل استفاده است.")
         return True
-    if pool is None:
+    if pool is None or not SCHEMA_READY:
         await bot_edit(chat_id, message_id, "<b>Reaction Manager</b>\n\nذخیره‌سازی موقتاً در دسترس نیست.")
         return True
     cid = int(user_id)
@@ -714,7 +718,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
 
 async def handle_auto_message(event: Any, customer_id: str, pool: Any) -> bool:
     """Apply the global rule to a new incoming message in a selected target."""
-    if pool is None or bool(getattr(event, "out", False)):
+    if pool is None or not SCHEMA_READY or bool(getattr(event, "out", False)):
         return False
     message = getattr(event, "message", None)
     if message is None or not getattr(message, "id", None):
