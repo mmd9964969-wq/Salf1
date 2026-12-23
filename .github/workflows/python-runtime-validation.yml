@@ -10,7 +10,7 @@ on:
       - main
 
 jobs:
-  python-syntax:
+  python-runtime:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -19,5 +19,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install runtime test dependency
+        run: python -m pip install telethon==1.45.0
       - name: Compile Telegram runtime
         run: python -m compileall -q telegram-worker
+      - name: Run Reaction Manager tests
+        env:
+          PYTHONPATH: telegram-worker
+        run: python -m unittest discover -s telegram-worker/tests -p "test_*.py" -v
