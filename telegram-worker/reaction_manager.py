@@ -491,6 +491,12 @@ async def handle_bot_message(message: dict, user_id: int, pool: Any,
         return False
     text = str(message.get("text") or "").strip()
     key = str(int(user_id))
+    if is_manager_command(text):
+        _pending_target.pop(key, None)
+        rule = await get_rule(pool, user_id)
+        targets = await list_targets(pool, user_id)
+        await bot_send(chat_id, _manager_text(rule, targets), _main_markup(rule))
+        return True
     pending = _pending_target.get(key)
     if pending:
         pending_kind = str(pending.get("kind") or "")
@@ -517,11 +523,6 @@ async def handle_bot_message(message: dict, user_id: int, pool: Any,
                 "شناسه عددی یا نام کاربری معتبر را دوباره ارسال کنید؛ برای لغو بنویسید «لغو».",
                 {"inline_keyboard": [[_button("‹ بازگشت", f"rx:list:{pending_kind}")]]},
             )
-        return True
-    if is_manager_command(text):
-        rule = await get_rule(pool, user_id)
-        targets = await list_targets(pool, user_id)
-        await bot_send(chat_id, _manager_text(rule, targets), _main_markup(rule))
         return True
     return False
 
@@ -571,6 +572,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
             await bot_edit(chat_id, message_id, _global_text(rule), _global_markup(rule))
             return True
         if data.startswith("rx:list:"):
+            _pending_target.pop(str(cid), None)
             kind = data.split(":", 2)[2]
             if kind not in TARGET_KINDS:
                 return True
