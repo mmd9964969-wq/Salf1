@@ -32,6 +32,7 @@ from runtime_guards import (
     apply_clock_font,
     is_message_not_modified,
 )
+import reaction_manager
 from telethon.errors import (
     ApiIdInvalidError,
     PasswordHashInvalidError,
@@ -3453,6 +3454,9 @@ async def handle_self_command(event, customer_id: str, text: str):
     if not is_self_author:
         return False
 
+    if await reaction_manager.handle_command(event, customer_id, text, db_pool):
+        return True
+
     if normalized == normalize_text("آمار کال"):
         await call_presence_stats_command(event, user_id)
         return True
@@ -3846,16 +3850,21 @@ async def handle_self_command(event, customer_id: str, text: str):
 
 async def message_event(event, customer_id: str):
     text = (event.raw_text or "").strip()
-    if not text:
-        return
 
-    if await handle_self_command(event, customer_id, text):
+    if text and await handle_self_command(event, customer_id, text):
         return
 
     if event.out:
         return
 
     if not enabled_cache.get(customer_id, False):
+        return
+
+    # Process media-only messages too: the automatic reaction engine is not
+    # limited to messages with text or captions.
+    await reaction_manager.handle_auto_message(event, customer_id, db_pool)
+
+    if not text:
         return
 
     # Telethon can mark a megagroup as both a channel and a group. Classify
@@ -3931,6 +3940,17 @@ def attach_events(client: TelegramClient, customer_id: str):
             traceback.print_exc()
 
     client.add_event_handler(handler, events.NewMessage(incoming=True, outgoing=True))
+
+    async def reaction_callback_handler(event):
+        try:
+            await reaction_manager.handle_callback(event, customer_id, db_pool)
+        except Exception as exc:
+            print(
+                f"Reaction callback handler failed for {customer_key(customer_id)}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+    client.add_event_handler(reaction_callback_handler, events.CallbackQuery())
 
 
 async def init_loaded_sessions():
@@ -9919,6 +9939,7 @@ async def main():
             await init_clock_settings_table()
             await init_presence_settings_table()
             await init_auto_reply_tables(db_pool)
+            await reaction_manager.init_schema(db_pool)
             await init_presence_runtime_state_table()
             await presence_restore_runtime_state()
             await ensure_admin_ledger_table()
