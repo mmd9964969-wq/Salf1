@@ -32,6 +32,7 @@ from runtime_guards import (
     apply_clock_font,
     is_message_not_modified,
 )
+import reaction_manager
 from telethon.errors import (
     ApiIdInvalidError,
     PasswordHashInvalidError,
@@ -3453,6 +3454,10 @@ async def handle_self_command(event, customer_id: str, text: str):
     if not is_self_author:
         return False
 
+    if await reaction_manager.handle_command(event, customer_id, text, db_pool, bot_send):
+        bot_states.pop(user_id, None)
+        return True
+
     if normalized == normalize_text("آمار کال"):
         await call_presence_stats_command(event, user_id)
         return True
@@ -3846,16 +3851,23 @@ async def handle_self_command(event, customer_id: str, text: str):
 
 async def message_event(event, customer_id: str):
     text = (event.raw_text or "").strip()
-    if not text:
-        return
 
-    if await handle_self_command(event, customer_id, text):
+    if text and await handle_self_command(event, customer_id, text):
         return
 
     if event.out:
         return
 
     if not enabled_cache.get(customer_id, False):
+        return
+
+    # Process media-only messages too: the automatic reaction engine is not
+    # limited to messages with text or captions.
+    _spawn_callback_task(
+        reaction_manager.handle_auto_message(event, customer_id, db_pool)
+    )
+
+    if not text:
         return
 
     # Telethon can mark a megagroup as both a channel and a group. Classify
@@ -3931,7 +3943,6 @@ def attach_events(client: TelegramClient, customer_id: str):
             traceback.print_exc()
 
     client.add_event_handler(handler, events.NewMessage(incoming=True, outgoing=True))
-
 
 async def init_loaded_sessions():
     if not configured() or db_pool is None:
@@ -4152,7 +4163,6 @@ def manage_menu_markup(connected: bool = False, enabled: bool = False):
         keyboard.append([
             {"text": "خروج اکانت ›", "callback_data": "disconnect"},
         ])
-
     keyboard.append([{"text": "‹ بازگشت", "callback_data": "home"}])
     return {"inline_keyboard": keyboard}
 
@@ -7439,6 +7449,17 @@ async def process_bot_message(message: dict):
 
     await ensure_bot_user(user_id, username, first_name)
 
+    if await reaction_manager.handle_bot_message(
+        message,
+        user_id,
+        db_pool,
+        bot_send,
+        bot_edit,
+        clients.get(str(user_id)),
+    ):
+        bot_states.pop(user_id, None)
+        return
+
     # Dual-entry panel architecture:
     # - connected self account: ANYWHERE
     # - Bot API: only this bot's own private chat
@@ -7872,6 +7893,20 @@ async def process_callback(callback_query: dict):
     chat_id = int(chat["id"])
     message_id = int(message.get("message_id", 0))
     _spawn_callback_task(bot_answer_callback(callback_id))
+
+    if data.startswith("rx:"):
+        bot_states.pop(user_id, None)
+        await reaction_manager.handle_bot_callback(
+            user_id,
+            chat_id,
+            message_id,
+            data,
+            db_pool,
+            clients.get(str(user_id)),
+            bot_edit,
+        )
+        return
+
     # Panel session persistence is intentionally kept off the button-response path.
     if data in PANEL_CALLBACKS or data.startswith(("call_groups:", "call_select:")):
         _spawn_callback_task(
@@ -9919,6 +9954,15 @@ async def main():
             await init_clock_settings_table()
             await init_presence_settings_table()
             await init_auto_reply_tables(db_pool)
+            try:
+                await reaction_manager.init_schema(db_pool)
+                print("Salf1 Reaction Manager schema ready.")
+            except Exception as reaction_schema_exc:
+                print(
+                    "WARNING: Reaction Manager is unavailable; "
+                    f"other SALF1 features will continue: "
+                    f"{type(reaction_schema_exc).__name__}: {reaction_schema_exc}"
+                )
             await init_presence_runtime_state_table()
             await presence_restore_runtime_state()
             await ensure_admin_ledger_table()

@@ -1,0 +1,29 @@
+name: SALF1 Python Runtime Validation
+
+on:
+  push:
+    branches:
+      - main
+      - feature/reaction-manager
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  python-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime test dependency
+        run: python -m pip install telethon==1.45.0
+      - name: Compile Telegram runtime
+        run: python -m compileall -q telegram-worker
+      - name: Run Reaction Manager tests
+        env:
+          PYTHONPATH: telegram-worker:telegram-worker/tests
+        run: python -m unittest -v test_reaction_manager
