@@ -601,8 +601,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 await bot_edit(
                     chat_id, message_id,
                     "<b>قانون سراسری ذخیره شد.</b>\n\n"
-                    f"واکنش‌ها : {' '.join(selected)}",
-                    _row(_button("‹ بازگشت", "rx:global", "primary")),
+                    f"واکنش‌ها : {' '.join(selected)}" + "\n\n" + _row(_button("‹ بازگشت", "rx:global", "primary")),
                 )
                 return True
             if value in selected:
@@ -614,7 +613,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 return True
             await save_emojis(pool, cid, selected or ["🫀"])
             rule = await get_rule(pool, cid)
-            await bot_edit(chat_id, message_id, _global_text(rule), _global_markup(rule))
+            await bot_edit(chat_id, message_id, _global_text(rule) + "\n\n" + _global_markup(rule))
             return True
         if data.startswith("rx:list:"):
             _pending_target.pop(str(cid), None)
@@ -631,8 +630,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
             if client is None or not client.is_connected():
                 await bot_edit(
                     chat_id, message_id,
-                    "برای افزودن مقصد، ابتدا اکانت سلف را متصل کنید.",
-                    _row(_button("‹ بازگشت", f"rx:list:{kind}", "primary")),
+                    "برای افزودن مقصد، ابتدا اکانت سلف را متصل کنید." + "\n\n" + _row(_button("‹ بازگشت", f"rx:list:{kind}", "primary")),
                 )
                 return True
             _pending_target[str(cid)] = {"kind": kind, "chat_id": int(chat_id), "message_id": int(message_id)}
@@ -641,8 +639,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 f"<b>افزودن مقصد به {KIND_LABELS[kind]}</b>\n\n"
                 "شناسه عددی یا نام کاربری مقصد را ارسال کنید.\n"
                 "نمونه : <code>@username</code>\n"
-                "برای لغو، عبارت «لغو» را ارسال کنید.",
-                _row(_button("‹ بازگشت", f"rx:list:{kind}", "primary")),
+                "برای لغو، عبارت «لغو» را ارسال کنید." + "\n\n" + _row(_button("‹ بازگشت", f"rx:list:{kind}", "primary")),
             )
             return True
         if data.startswith("rx:target:toggle:"):
@@ -656,7 +653,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
             if row:
                 kind = str(row["peer_type"])
                 targets = await list_targets(pool, cid, kind)
-                await bot_edit(chat_id, message_id, _category_text(kind, targets), _targets_markup(targets, kind))
+                await bot_edit(chat_id, message_id, _category_text(kind, targets) + "\n\n" + _targets_markup(targets, kind))
             return True
         if data.startswith("rx:target:remove:"):
             peer_id = int(data.rsplit(":", 1)[1])
@@ -669,8 +666,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 title = str(row["title"] or peer_id).replace("<", "&lt;").replace(">", "&gt;")
                 await bot_edit(
                     chat_id, message_id,
-                    f"<b>حذف مقصد</b>\n\nآیا مقصد «{title}» از فهرست واکنش‌ها حذف شود؟",
-                    "\\n".join([
+                    f"<b>حذف مقصد</b>\n\nآیا مقصد «{title}» از فهرست واکنش‌ها حذف شود؟" + "\n\n" + "\\n".join([
                     _row(_button("› تأیید حذف", f"rx:target:delete:{peer_id}", "danger")),
                     _row(_button("‹ انصراف", f"rx:list:{kind}", "primary")),
                 ]),
@@ -695,8 +691,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                 "این عملیات را از اکانت سلف انجام دهید:\n"
                 "<code>تنظیم ری‌اکشن 🫀</code>\n"
                 "یا\n<code>حذف ری‌اکشن</code>\n\n"
-                "دستور را در پاسخ به پیام موردنظر ارسال کنید.",
-                _row(_button("‹ بازگشت", "rx:home", "primary")),
+                "دستور را در پاسخ به پیام موردنظر ارسال کنید." + "\n\n" + _row(_button("‹ بازگشت", "rx:home", "primary")),
             )
             return True
         if data == "rx:stats":
