@@ -306,7 +306,7 @@ def _global_markup(rule: dict) -> dict:
     rows = []
     row = []
     for emoji in REACTION_CHOICES:
-        row.append(_button(("✓ " if emoji in chosen else "+ ") + emoji, "rx:emoji:" + emoji))
+        row.append(_button(("› انتخاب‌شده " if emoji in chosen else "› افزودن ") + emoji, "rx:emoji:" + emoji))
         if len(row) == 4:
             rows.append(row)
             row = []
@@ -326,7 +326,7 @@ def _targets_markup(targets: list[dict], kind: str) -> dict:
         title = str(target.get("title") or peer_id)[:22]
         enabled = bool(target.get("enabled"))
         rows.append([
-            _button(("● " if enabled else "○ ") + title, f"rx:target:toggle:{peer_id}"),
+            _button(("› غیرفعال‌سازی " if enabled else "› فعال‌سازی ") + title, f"rx:target:toggle:{peer_id}"),
             _button("› حذف", f"rx:target:remove:{peer_id}"),
         ])
     rows.extend([
