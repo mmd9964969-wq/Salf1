@@ -3455,6 +3455,7 @@ async def handle_self_command(event, customer_id: str, text: str):
         return False
 
     if await reaction_manager.handle_command(event, customer_id, text, db_pool, bot_send):
+        bot_states.pop(user_id, None)
         return True
 
     if normalized == normalize_text("آمار کال"):
@@ -7456,6 +7457,7 @@ async def process_bot_message(message: dict):
         bot_edit,
         clients.get(str(user_id)),
     ):
+        bot_states.pop(user_id, None)
         return
 
     # Dual-entry panel architecture:
@@ -7893,6 +7895,7 @@ async def process_callback(callback_query: dict):
     _spawn_callback_task(bot_answer_callback(callback_id))
 
     if data.startswith("rx:"):
+        bot_states.pop(user_id, None)
         await reaction_manager.handle_bot_callback(
             user_id,
             chat_id,
