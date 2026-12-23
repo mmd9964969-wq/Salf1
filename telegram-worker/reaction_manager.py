@@ -291,6 +291,13 @@ async def record_manual_log(pool: Any, customer_id: int, peer_id: int, message_i
         "success" if success else "failed", emojis, str(error_code or "")[:160])
 
 
+async def _log_manual(pool: Any, customer_id: int, peer_id: int, message_id: int,
+                      emojis: list[str], success: bool, error_code: str = "") -> None:
+    if pool is None:
+        return
+    await record_manual_log(pool, customer_id, peer_id, message_id, emojis, success, error_code)
+
+
 def _button(text: str, data: str) -> dict:
     return {"text": text, "callback_data": data}
 
@@ -395,8 +402,6 @@ async def _show_home(user_id: int, chat_id: int, message_id: int, pool: Any, bot
 
 async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot_send: Any) -> bool:
     """Handle slashless self-account commands and manual reply reactions."""
-    if pool is None:
-        return False
     cid = int(customer_id)
     key = str(cid)
     command = parse_manual_command(text)
@@ -413,10 +418,10 @@ async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot
             if message is None:
                 raise ValueError("پیام پیدا نشد.")
             await send_reactions(client, message, [emoji])
-            await record_manual_log(pool, cid, chat_id, message_id, [emoji], True)
+            await _log_manual(pool, cid, chat_id, message_id, [emoji], True)
             await event.respond(f"<b>واکنش {emoji} با موفقیت ثبت شد.</b>", parse_mode="html")
         except Exception as exc:
-            await record_manual_log(pool, cid, chat_id, message_id, [emoji], False, type(exc).__name__)
+            await _log_manual(pool, cid, chat_id, message_id, [emoji], False, type(exc).__name__)
             await event.respond(f"<b>ثبت واکنش انجام نشد.</b>\n\nعلت : <code>{type(exc).__name__}</code>", parse_mode="html")
         return True
 
@@ -440,10 +445,10 @@ async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot
         if action == "delete":
             try:
                 await send_reactions(event.client, target_message, [])
-                await record_manual_log(pool, cid, int(event.chat_id), int(target_message.id), [], True)
+                await _log_manual(pool, cid, int(event.chat_id), int(target_message.id), [], True)
                 await event.respond("<b>واکنش حذف شد.</b>\n\nواکنش‌های متعلق به اکانت شما از پیام حذف شدند.", parse_mode="html")
             except Exception as exc:
-                await record_manual_log(pool, cid, int(event.chat_id), int(target_message.id), [], False, type(exc).__name__)
+                await _log_manual(pool, cid, int(event.chat_id), int(target_message.id), [], False, type(exc).__name__)
                 await event.respond(f"<b>حذف واکنش انجام نشد.</b>\n\nعلت : <code>{type(exc).__name__}</code>", parse_mode="html")
             return True
         if emoji:
@@ -455,10 +460,10 @@ async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot
                 return True
             try:
                 await send_reactions(event.client, target_message, [emoji])
-                await record_manual_log(pool, cid, int(event.chat_id), int(target_message.id), [emoji], True)
+                await _log_manual(pool, cid, int(event.chat_id), int(target_message.id), [emoji], True)
                 await event.respond(f"<b>واکنش {emoji} ثبت شد.</b>", parse_mode="html")
             except Exception as exc:
-                await record_manual_log(pool, cid, int(event.chat_id), int(target_message.id), [emoji], False, type(exc).__name__)
+                await _log_manual(pool, cid, int(event.chat_id), int(target_message.id), [emoji], False, type(exc).__name__)
                 await event.respond(f"<b>ثبت واکنش انجام نشد.</b>\n\nعلت : <code>{type(exc).__name__}</code>", parse_mode="html")
             return True
         _pending_manual[key] = (int(event.chat_id), int(target_message.id))
@@ -474,6 +479,9 @@ async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot
     if is_manager_command(text):
         _pending_target.pop(key, None)
         _pending_manual.pop(key, None)
+        if pool is None:
+            await event.respond("<b>Reaction Manager</b>\n\nذخیره‌سازی موقتاً در دسترس نیست.", parse_mode="html")
+            return True
         rule = await get_rule(pool, cid)
         targets = await list_targets(pool, cid)
         result = await bot_send(cid, _manager_text(rule, targets), _main_markup(rule))
@@ -490,6 +498,8 @@ async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot
 async def handle_bot_message(message: dict, user_id: int, pool: Any,
                              bot_send: Any, bot_edit: Any, client: Any) -> bool:
     """Handle Reaction Manager text input in the bot's private chat."""
+    if pool is None:
+        return False
     chat = message.get("chat") or {}
     chat_id = int(chat.get("id") or 0)
     if chat.get("type") != "private" or chat_id != int(user_id):
@@ -536,8 +546,11 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                               pool: Any, client: Any, bot_edit: Any) -> bool:
     if not str(data or "").startswith("rx:"):
         return False
-    if pool is None or int(chat_id) != int(user_id):
+    if int(chat_id) != int(user_id):
         await bot_edit(chat_id, message_id, "این پنل فقط در گفت‌وگوی خصوصی مالک قابل استفاده است.")
+        return True
+    if pool is None:
+        await bot_edit(chat_id, message_id, "<b>Reaction Manager</b>\n\nذخیره‌سازی موقتاً در دسترس نیست.")
         return True
     cid = int(user_id)
     try:
