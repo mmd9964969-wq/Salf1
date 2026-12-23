@@ -9949,7 +9949,15 @@ async def main():
             await init_clock_settings_table()
             await init_presence_settings_table()
             await init_auto_reply_tables(db_pool)
-            await reaction_manager.init_schema(db_pool)
+            try:
+                await reaction_manager.init_schema(db_pool)
+                print("Salf1 Reaction Manager schema ready.")
+            except Exception as reaction_schema_exc:
+                print(
+                    "WARNING: Reaction Manager is unavailable; "
+                    f"other SALF1 features will continue: "
+                    f"{type(reaction_schema_exc).__name__}: {reaction_schema_exc}"
+                )
             await init_presence_runtime_state_table()
             await presence_restore_runtime_state()
             await ensure_admin_ledger_table()
