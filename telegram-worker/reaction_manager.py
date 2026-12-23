@@ -25,6 +25,7 @@ GLOBAL_RULE_NAME = "واکنش عمومی"
 SCHEMA_READY = False
 _pending_target: dict[str, dict] = {}
 _pending_manual: dict[str, tuple[int, int]] = {}
+_pending_emojis: dict[str, list[str]] = {}
 _reaction_locks: dict[str, asyncio.Lock] = {}
 _next_reaction_at: dict[str, float] = {}
 
@@ -332,8 +333,8 @@ def _main_markup(rule: dict) -> str:
     ])
 
 
-def _global_markup(rule: dict) -> str:
-    chosen = set(rule.get("reaction_emojis") or [])
+def _global_markup(rule: dict, selected_emojis: list[str] | None = None) -> str:
+    chosen = set(selected_emojis if selected_emojis is not None else (rule.get("reaction_emojis") or []))
     rows = []
     row = []
     for emoji in REACTION_CHOICES:
@@ -407,13 +408,14 @@ def _category_text(kind: str, targets: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def _global_text(rule: dict) -> str:
-    emojis = " ".join(rule.get("reaction_emojis") or [])
+def _global_text(rule: dict, selected_emojis: list[str] | None = None) -> str:
+    emojis_selected = selected_emojis if selected_emojis is not None else (rule.get("reaction_emojis") or [])
+    emojis = " ".join(emojis_selected)
     return (
         "<b>قانون سراسری واکنش</b>\n\n"
         f"نام قانون : <b>{GLOBAL_RULE_NAME}</b>\n"
         f"وضعیت : <b>{'فعال' if rule['enabled'] else 'غیرفعال'}</b>\n"
-        f"تعداد واکنش : <b>{len(rule.get('reaction_emojis') or [])}</b>\n"
+        f"تعداد واکنش : <b>{len(emojis_selected)}</b>\n"
         f"واکنش‌ها : <b>{emojis}</b>\n\n"
         "این قانون برای تمام مقصدهای فعال در سه دسته کاربران، گروه‌ها و کانال‌ها استفاده می‌شود."
     )
@@ -580,6 +582,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
     cid = int(user_id)
     try:
         if data == "rx:home":
+            _pending_emojis.pop(str(cid), None)
             await _show_home(cid, chat_id, message_id, pool, bot_edit)
             return True
         if data == "rx:toggle":
@@ -589,32 +592,61 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
             return True
         if data == "rx:global":
             rule = await get_rule(pool, cid)
-            await bot_edit(chat_id, message_id, _global_text(rule) + "\n\n" + _global_markup(rule))
+            selected = list(rule.get("reaction_emojis") or ["🫀"])
+            _pending_emojis[str(cid)] = selected
+            await bot_edit(
+                chat_id, message_id,
+                _global_text(rule, selected) + "\n\n" + _global_markup(rule, selected),
+            )
             return True
         if data.startswith("rx:emoji:"):
             value = data.split(":", 2)[2]
             rule = await get_rule(pool, cid)
-            selected = list(rule.get("reaction_emojis") or [])
+            selected = list(_pending_emojis.get(str(cid)) or rule.get("reaction_emojis") or ["🫀"])
             if value == "save":
+                selected = validate_emojis(selected)
+                await save_emojis(pool, cid, selected)
+                _pending_emojis.pop(str(cid), None)
+                rule = await get_rule(pool, cid)
                 await bot_edit(
                     chat_id, message_id,
                     "<b>قانون سراسری ذخیره شد.</b>\n\n"
-                    f"واکنش‌ها : {' '.join(selected)}" + "\n\n" + _row(_button("‹ بازگشت", "rx:global", "primary")),
+                    + _global_text(rule)
+                    + "\n\n"
+                    + _row(_button("‹ بازگشت", "rx:home", "primary")),
                 )
                 return True
             if value in selected:
+                if len(selected) == 1:
+                    await bot_edit(
+                        chat_id, message_id,
+                        "حداقل یک واکنش باید انتخاب‌شده باقی بماند.\n\n"
+                        + _global_text(rule, selected)
+                        + "\n\n"
+                        + _global_markup(rule, selected),
+                    )
+                    return True
                 selected.remove(value)
             elif value in REACTION_CHOICES and len(selected) < MAX_REACTIONS:
                 selected.append(value)
             else:
-                await bot_edit(chat_id, message_id, f"حداکثر {MAX_REACTIONS} واکنش قابل انتخاب است.\n\n" + _global_markup(rule))
+                await bot_edit(
+                    chat_id, message_id,
+                    f"حداکثر {MAX_REACTIONS} واکنش قابل انتخاب است.\n\n"
+                    + _global_text(rule, selected)
+                    + "\n\n"
+                    + _global_markup(rule, selected),
+                )
                 return True
-            await save_emojis(pool, cid, selected or ["🫀"])
-            rule = await get_rule(pool, cid)
-            await bot_edit(chat_id, message_id, _global_text(rule) + "\n\n" + _global_markup(rule))
+            _pending_emojis[str(cid)] = selected
+            await bot_edit(
+                chat_id, message_id,
+                _global_text(rule, selected) + "\n\n" + _global_markup(rule, selected),
+            )
             return True
         if data.startswith("rx:list:"):
             _pending_target.pop(str(cid), None)
+            _pending_emojis.pop(str(cid), None)
             kind = data.split(":", 2)[2]
             if kind not in TARGET_KINDS:
                 return True
