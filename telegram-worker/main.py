@@ -4160,10 +4160,6 @@ def manage_menu_markup(connected: bool = False, enabled: bool = False):
         keyboard.append([
             {"text": "خروج اکانت ›", "callback_data": "disconnect"},
         ])
-        keyboard.append([
-            {"text": "› مدیریت ری‌اکشن", "callback_data": "rx:home"},
-        ])
-
     keyboard.append([{"text": "‹ بازگشت", "callback_data": "home"}])
     return {"inline_keyboard": keyboard}
 
