@@ -3862,7 +3862,9 @@ async def message_event(event, customer_id: str):
 
     # Process media-only messages too: the automatic reaction engine is not
     # limited to messages with text or captions.
-    await reaction_manager.handle_auto_message(event, customer_id, db_pool)
+    _spawn_callback_task(
+        reaction_manager.handle_auto_message(event, customer_id, db_pool)
+    )
 
     if not text:
         return
