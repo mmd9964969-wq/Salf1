@@ -1,7 +1,7 @@
-"""Reaction Manager for SALF1.
+"""Persistent Reaction Manager for SALF1.
 
-Per-account global reaction policy with explicit user/group/channel targets,
-manual reply-based reactions, persistent settings and bounded audit history.
+The Telegram user session performs MTProto reactions. The SALF1 Bot API
+provides the management UI because user sessions cannot send inline keyboards.
 """
 from __future__ import annotations
 
@@ -10,14 +10,15 @@ import re
 import time
 from typing import Any
 
-from telethon import Button, utils
+from telethon import functions, types, utils
 from telethon.errors import FloodWaitError
+from runtime_guards import classify_chat_type
 
 REACTION_CHOICES = ("🫀", "❤️", "🔥", "😂", "👍", "👎", "😍", "🎉")
 MAX_REACTIONS = 3
 TARGET_KINDS = {"user", "group", "channel"}
-KIND_LABELS = {"user": "کاربر", "group": "گروه", "channel": "کانال"}
-TARGET_EVENT_TYPES = {"pm": "user", "group": "group", "channel": "channel"}
+KIND_LABELS = {"user": "کاربران", "group": "گروه‌ها", "channel": "کانال‌ها"}
+EVENT_TYPES = {"pm": "user", "group": "group", "channel": "channel"}
 GLOBAL_RULE_NAME = "واکنش عمومی"
 
 _pending_target: dict[str, str] = {}
@@ -27,7 +28,6 @@ _next_reaction_at: dict[str, float] = {}
 
 
 def normalize_command(value: str) -> str:
-    """Normalize command spelling without changing the original message."""
     text = str(value or "").strip().casefold()
     text = text.translate(str.maketrans({"ي": "ی", "ك": "ک"}))
     return re.sub(r"[\s\u200c\u200d\u200e\u200f]+", "", text)
@@ -38,8 +38,7 @@ def parse_manual_command(value: str) -> tuple[str, str | None] | None:
     set_prefix = "تنظیمریاکشن"
     delete_prefix = "حذفریاکشن"
     if compact.startswith(set_prefix):
-        emoji = compact[len(set_prefix):].strip()
-        return "set", emoji or None
+        return "set", compact[len(set_prefix):] or None
     if compact == delete_prefix:
         return "delete", None
     return None
@@ -62,6 +61,18 @@ def validate_emojis(values: list[str] | tuple[str, ...]) -> list[str]:
     if len(selected) > MAX_REACTIONS:
         raise ValueError(f"حداکثر {MAX_REACTIONS} واکنش قابل انتخاب است.")
     return selected
+
+
+async def send_reactions(client: Any, message: Any, emojis: list[str]) -> None:
+    """Send or clear the current account's reactions through MTProto."""
+    peer = await client.get_input_entity(message.peer_id)
+    reactions = [types.ReactionEmoji(emoticon=emoji) for emoji in emojis]
+    await client(functions.messages.SendReactionRequest(
+        peer=peer,
+        msg_id=int(message.id),
+        reaction=reactions,
+        big=False,
+    ))
 
 
 async def init_schema(pool: Any) -> None:
@@ -158,16 +169,14 @@ async def list_targets(pool: Any, customer_id: int, kind: str | None = None) -> 
             select peer_id, peer_type, title, enabled, created_at
             from salf1_reaction_targets
             where customer_id=$1 and peer_type=$2
-            order by created_at desc
-            limit 100
+            order by created_at desc limit 100
         """, int(customer_id), kind)
     else:
         rows = await pool.fetch("""
             select peer_id, peer_type, title, enabled, created_at
             from salf1_reaction_targets
             where customer_id=$1
-            order by created_at desc
-            limit 300
+            order by created_at desc limit 300
         """, int(customer_id))
     return [dict(row) for row in rows]
 
@@ -277,22 +286,22 @@ async def record_manual_log(pool: Any, customer_id: int, peer_id: int, message_i
         "success" if success else "failed", emojis, str(error_code or "")[:160])
 
 
-def _button(text: str, data: str) -> Any:
-    return Button.inline(text, data.encode("utf-8"))
+def _button(text: str, data: str) -> dict:
+    return {"text": text, "callback_data": data}
 
 
-def _main_markup(rule: dict) -> list:
+def _main_markup(rule: dict) -> dict:
     status = "› توقف واکنش خودکار" if rule["enabled"] else "› فعال‌سازی واکنش خودکار"
-    return [
+    return {"inline_keyboard": [
         [_button("› مدیریت کاربران", "rx:list:user"), _button("› مدیریت گروه‌ها", "rx:list:group")],
         [_button("› مدیریت کانال‌ها", "rx:list:channel")],
-        [_button("› قوانین سراسری", "rx:global"), _button("› واکنش دستی", "rx:manual")],
+        [_button("› قوانین سراسری", "rx:global"), _button("› راهنمای واکنش دستی", "rx:manual")],
         [_button("› گزارش عملکرد", "rx:stats")],
         [_button(status, "rx:toggle")],
-    ]
+    ]}
 
 
-def _global_markup(rule: dict) -> list:
+def _global_markup(rule: dict) -> dict:
     chosen = set(rule.get("reaction_emojis") or [])
     rows = []
     row = []
@@ -307,10 +316,10 @@ def _global_markup(rule: dict) -> list:
         [_button("› ذخیره واکنش‌ها", "rx:emoji:save")],
         [_button("‹ بازگشت", "rx:home")],
     ])
-    return rows
+    return {"inline_keyboard": rows}
 
 
-def _targets_markup(targets: list[dict], kind: str) -> list:
+def _targets_markup(targets: list[dict], kind: str) -> dict:
     rows = []
     for target in targets[:20]:
         peer_id = int(target["peer_id"])
@@ -324,7 +333,7 @@ def _targets_markup(targets: list[dict], kind: str) -> list:
         [_button("› افزودن مقصد", f"rx:target:add:{kind}")],
         [_button("‹ بازگشت", "rx:home")],
     ])
-    return rows
+    return {"inline_keyboard": rows}
 
 
 def _manager_text(rule: dict, targets: list[dict]) -> str:
@@ -333,7 +342,7 @@ def _manager_text(rule: dict, targets: list[dict]) -> str:
     active = sum(1 for item in targets if item.get("enabled"))
     return (
         "<b>Reaction Manager</b>\n\n"
-        "مدیریت واکنش‌های خودکار و دستی اکانت\n\n"
+        "مرکز مدیریت واکنش‌های خودکار و دستی\n\n"
         f"وضعیت موتور : <b>{enabled}</b>\n"
         f"قانون سراسری : <b>{GLOBAL_RULE_NAME}</b>\n"
         f"واکنش‌ها : <b>{emoji_text or 'انتخاب نشده'}</b>\n"
@@ -345,7 +354,7 @@ def _manager_text(rule: dict, targets: list[dict]) -> str:
 def _category_text(kind: str, targets: list[dict]) -> str:
     active = sum(1 for item in targets if item.get("enabled"))
     lines = [
-        f"<b>مدیریت {KIND_LABELS[kind]}‌ها</b>",
+        f"<b>مدیریت {KIND_LABELS[kind]}</b>",
         "",
         f"مقصدهای ثبت‌شده : <b>{len(targets)}</b>",
         f"مقصدهای فعال : <b>{active}</b>",
@@ -373,22 +382,41 @@ def _global_text(rule: dict) -> str:
     )
 
 
-async def _show_home(event: Any, pool: Any, customer_id: int) -> None:
-    rule = await get_rule(pool, customer_id)
-    targets = await list_targets(pool, customer_id)
-    await event.edit(_manager_text(rule, targets), buttons=_main_markup(rule), parse_mode="html")
+async def _show_home(user_id: int, chat_id: int, message_id: int, pool: Any, bot_edit: Any) -> None:
+    rule = await get_rule(pool, user_id)
+    targets = await list_targets(pool, user_id)
+    await bot_edit(chat_id, message_id, _manager_text(rule, targets), _main_markup(rule))
 
 
-async def handle_command(event: Any, customer_id: str, text: str, pool: Any) -> bool:
-    """Handle the self-account menu and the two manual reaction commands."""
+async def handle_command(event: Any, customer_id: str, text: str, pool: Any, bot_send: Any) -> bool:
+    """Handle slashless self-account commands and manual reply reactions."""
     if pool is None:
         return False
     cid = int(customer_id)
+    key = str(cid)
     command = parse_manual_command(text)
 
-    # A pending target or manual selection is cancelled explicitly.
+    # Complete a manual selection started by a reply-based command without emoji.
+    pending = _pending_manual.get(key)
+    if pending and str(text or "").strip() in REACTION_CHOICES:
+        chat_id, message_id = pending
+        emoji = str(text).strip()
+        _pending_manual.pop(key, None)
+        try:
+            client = getattr(event, "client", None)
+            message = await client.get_messages(chat_id, ids=message_id) if client else None
+            if message is None:
+                raise ValueError("پیام پیدا نشد.")
+            await send_reactions(client, message, [emoji])
+            await record_manual_log(pool, cid, chat_id, message_id, [emoji], True)
+            await event.respond(f"<b>واکنش {emoji} با موفقیت ثبت شد.</b>", parse_mode="html")
+        except Exception as exc:
+            await record_manual_log(pool, cid, chat_id, message_id, [emoji], False, type(exc).__name__)
+            await event.respond(f"<b>ثبت واکنش انجام نشد.</b>\n\nعلت : <code>{type(exc).__name__}</code>", parse_mode="html")
+        return True
+
     if normalize_command(text) in {"لغو", "انصراف", "cancel"}:
-        if _pending_target.pop(str(cid), None) is not None or _pending_manual.pop(str(cid), None) is not None:
+        if _pending_target.pop(key, None) is not None or _pending_manual.pop(key, None) is not None:
             await event.respond("<b>Reaction Manager</b>\n\nعملیات لغو شد.", parse_mode="html")
             return True
 
@@ -406,129 +434,125 @@ async def handle_command(event: Any, customer_id: str, text: str, pool: Any) -> 
             return True
         if action == "delete":
             try:
-                await target_message.react([])
-                await record_manual_log(
-                    pool, cid, int(event.chat_id), int(target_message.id), [], True
-                )
+                await send_reactions(event.client, target_message, [])
+                await record_manual_log(pool, cid, int(event.chat_id), int(target_message.id), [], True)
                 await event.respond("<b>واکنش حذف شد.</b>\n\nواکنش‌های متعلق به اکانت شما از پیام حذف شدند.", parse_mode="html")
             except Exception as exc:
-                await record_manual_log(
-                    pool, cid, int(event.chat_id), int(target_message.id), [], False, type(exc).__name__
-                )
-                await event.respond(
-                    f"<b>حذف واکنش انجام نشد.</b>\n\nعلت : <code>{type(exc).__name__}</code>",
-                    parse_mode="html",
-                )
+                await record_manual_log(pool, cid, int(event.chat_id), int(target_message.id), [], False, type(exc).__name__)
+                await event.respond(f"<b>حذف واکنش انجام نشد.</b>\n\nعلت : <code>{type(exc).__name__}</code>", parse_mode="html")
             return True
         if emoji:
             if emoji not in REACTION_CHOICES:
                 await event.respond(
-                    "<b>واکنش نامعتبر</b>\n\nاز واکنش‌های استاندارد موجود در منوی Reaction Manager استفاده کنید.",
+                    "<b>واکنش نامعتبر</b>\n\nاز واکنش‌های استاندارد پشتیبانی‌شده استفاده کنید.",
                     parse_mode="html",
                 )
                 return True
             try:
-                await target_message.react(emoji)
-                await record_manual_log(
-                    pool, cid, int(event.chat_id), int(target_message.id), [emoji], True
-                )
+                await send_reactions(event.client, target_message, [emoji])
+                await record_manual_log(pool, cid, int(event.chat_id), int(target_message.id), [emoji], True)
                 await event.respond(f"<b>واکنش {emoji} ثبت شد.</b>", parse_mode="html")
             except Exception as exc:
-                await record_manual_log(
-                    pool, cid, int(event.chat_id), int(target_message.id), [emoji], False, type(exc).__name__
-                )
-                await event.respond(
-                    f"<b>ثبت واکنش انجام نشد.</b>\n\nعلت : <code>{type(exc).__name__}</code>",
-                    parse_mode="html",
-                )
+                await record_manual_log(pool, cid, int(event.chat_id), int(target_message.id), [emoji], False, type(exc).__name__)
+                await event.respond(f"<b>ثبت واکنش انجام نشد.</b>\n\nعلت : <code>{type(exc).__name__}</code>", parse_mode="html")
             return True
-        _pending_manual[str(cid)] = (int(event.chat_id), int(target_message.id))
-        rows = [
-            [_button(emoji, "rx:manual:set:" + emoji) for emoji in REACTION_CHOICES[:4]],
-            [_button(emoji, "rx:manual:set:" + emoji) for emoji in REACTION_CHOICES[4:]],
-            [_button("‹ لغو", "rx:manual:cancel")],
-        ]
+        _pending_manual[key] = (int(event.chat_id), int(target_message.id))
         await event.respond(
-            "<b>تنظیم ری‌اکشن</b>\n\nواکنش موردنظر را برای پیام انتخاب‌شده مشخص کنید.",
-            buttons=rows,
+            "<b>تنظیم ری‌اکشن</b>\n\n"
+            "اکنون یکی از این واکنش‌ها را در پیام بعدی ارسال کنید:\n"
+            + " ".join(REACTION_CHOICES)
+            + "\n\nبرای لغو، بنویسید «لغو».",
             parse_mode="html",
         )
         return True
 
     if is_manager_command(text):
-        _pending_target.pop(str(cid), None)
-        _pending_manual.pop(str(cid), None)
+        _pending_target.pop(key, None)
+        _pending_manual.pop(key, None)
         rule = await get_rule(pool, cid)
         targets = await list_targets(pool, cid)
-        await event.respond(_manager_text(rule, targets), buttons=_main_markup(rule), parse_mode="html")
-        return True
-
-    pending_kind = _pending_target.get(str(cid))
-    if pending_kind:
-        client = getattr(event, "client", None)
-        try:
-            if client is None:
-                raise RuntimeError("اکانت متصل نیست.")
-            peer_id, title = await resolve_target(client, text, pending_kind)
-            created = await add_target(pool, cid, peer_id, pending_kind, title)
-            _pending_target.pop(str(cid), None)
-            targets = await list_targets(pool, cid, pending_kind)
-            result_text = (
-                "<b>مقصد با موفقیت اضافه شد.</b>"
-                if created else
-                "<b>این مقصد قبلاً ثبت شده است.</b>"
-            )
+        result = await bot_send(cid, _manager_text(rule, targets), _main_markup(rule))
+        if not result or not result.get("ok"):
             await event.respond(
-                result_text + "\n\n" + _category_text(pending_kind, targets),
-                buttons=_targets_markup(targets, pending_kind),
-                parse_mode="html",
-            )
-        except Exception as exc:
-            await event.respond(
-                "<b>افزودن مقصد انجام نشد.</b>\n\n"
-                f"علت : <code>{type(exc).__name__}</code>\n"
-                "شناسه عددی یا نام کاربری معتبر را ارسال کنید؛ برای لغو بنویسید «لغو».",
+                "<b>پنل مدیریت واکنش ارسال نشد.</b>\n\n"
+                "ابتدا وارد گفت‌وگوی ربات SALF1 شوید و دستور <code>/start</code> را اجرا کنید.",
                 parse_mode="html",
             )
         return True
     return False
 
 
-async def handle_callback(event: Any, customer_id: str, pool: Any) -> bool:
-    if pool is None:
+async def handle_bot_message(message: dict, user_id: int, pool: Any,
+                             bot_send: Any, bot_edit: Any, client: Any) -> bool:
+    """Handle Reaction Manager text input in the bot's private chat."""
+    chat = message.get("chat") or {}
+    chat_id = int(chat.get("id") or 0)
+    if chat.get("type") != "private" or chat_id != int(user_id):
         return False
-    raw = getattr(event, "data", b"")
+    text = str(message.get("text") or "").strip()
+    key = str(int(user_id))
+    pending_kind = _pending_target.get(key)
+    if pending_kind:
+        if normalize_command(text) in {"لغو", "انصراف", "cancel"}:
+            _pending_target.pop(key, None)
+            await bot_send(chat_id, "<b>افزودن مقصد لغو شد.</b>")
+            return True
+        try:
+            if client is None or not client.is_connected():
+                raise RuntimeError("اکانت سلف متصل نیست.")
+            peer_id, title = await resolve_target(client, text, pending_kind)
+            created = await add_target(pool, user_id, peer_id, pending_kind, title)
+            _pending_target.pop(key, None)
+            targets = await list_targets(pool, user_id, pending_kind)
+            result_text = "<b>مقصد با موفقیت اضافه شد.</b>" if created else "<b>این مقصد قبلاً ثبت شده است.</b>"
+            await bot_send(chat_id, result_text + "\n\n" + _category_text(pending_kind, targets), _targets_markup(targets, pending_kind))
+        except Exception as exc:
+            await bot_send(
+                chat_id,
+                "<b>افزودن مقصد انجام نشد.</b>\n\n"
+                f"علت : <code>{type(exc).__name__}</code>\n"
+                "شناسه عددی یا نام کاربری معتبر را ارسال کنید؛ برای لغو بنویسید «لغو».",
+            )
+        return True
+    if is_manager_command(text):
+        rule = await get_rule(pool, user_id)
+        targets = await list_targets(pool, user_id)
+        await bot_send(chat_id, _manager_text(rule, targets), _main_markup(rule))
+        return True
+    return False
+
+
+async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data: str,
+                              pool: Any, client: Any, bot_edit: Any) -> bool:
+    if not str(data or "").startswith("rx:"):
+        return False
+    if pool is None or int(chat_id) != int(user_id):
+        await bot_edit(chat_id, message_id, "این پنل فقط در گفت‌وگوی خصوصی مالک قابل استفاده است.")
+        return True
+    cid = int(user_id)
     try:
-        data = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-    except Exception:
-        return False
-    if not data.startswith("rx:"):
-        return False
-    cid = int(customer_id)
-    try:
-        await event.answer()
         if data == "rx:home":
-            await _show_home(event, pool, cid)
+            await _show_home(cid, chat_id, message_id, pool, bot_edit)
             return True
         if data == "rx:toggle":
             rule = await get_rule(pool, cid)
             await set_global_enabled(pool, cid, not bool(rule["enabled"]))
-            await _show_home(event, pool, cid)
+            await _show_home(cid, chat_id, message_id, pool, bot_edit)
             return True
         if data == "rx:global":
             rule = await get_rule(pool, cid)
-            await event.edit(_global_text(rule), buttons=_global_markup(rule), parse_mode="html")
+            await bot_edit(chat_id, message_id, _global_text(rule), _global_markup(rule))
             return True
         if data.startswith("rx:emoji:"):
             value = data.split(":", 2)[2]
             rule = await get_rule(pool, cid)
             selected = list(rule.get("reaction_emojis") or [])
             if value == "save":
-                await event.edit(
+                await bot_edit(
+                    chat_id, message_id,
                     "<b>قانون سراسری ذخیره شد.</b>\n\n"
-                    f"واکنش‌های فعال : {' '.join(selected)}",
-                    buttons=[[_button("‹ بازگشت", "rx:global")]],
-                    parse_mode="html",
+                    f"واکنش‌ها : {' '.join(selected)}",
+                    {"inline_keyboard": [[_button("‹ بازگشت", "rx:global")]]},
                 )
                 return True
             if value in selected:
@@ -536,49 +560,48 @@ async def handle_callback(event: Any, customer_id: str, pool: Any) -> bool:
             elif value in REACTION_CHOICES and len(selected) < MAX_REACTIONS:
                 selected.append(value)
             else:
-                await event.answer(f"حداکثر {MAX_REACTIONS} واکنش قابل انتخاب است.", alert=True)
+                await bot_edit(chat_id, message_id, f"حداکثر {MAX_REACTIONS} واکنش قابل انتخاب است.", _global_markup(rule))
                 return True
             await save_emojis(pool, cid, selected or ["🫀"])
             rule = await get_rule(pool, cid)
-            await event.edit(_global_text(rule), buttons=_global_markup(rule), parse_mode="html")
+            await bot_edit(chat_id, message_id, _global_text(rule), _global_markup(rule))
             return True
         if data.startswith("rx:list:"):
             kind = data.split(":", 2)[2]
             if kind not in TARGET_KINDS:
                 return True
             targets = await list_targets(pool, cid, kind)
-            await event.edit(
-                _category_text(kind, targets),
-                buttons=_targets_markup(targets, kind),
-                parse_mode="html",
-            )
+            await bot_edit(chat_id, message_id, _category_text(kind, targets), _targets_markup(targets, kind))
             return True
         if data.startswith("rx:target:add:"):
             kind = data.split(":", 3)[3]
             if kind not in TARGET_KINDS:
                 return True
+            if client is None or not client.is_connected():
+                await bot_edit(chat_id, message_id, "برای افزودن مقصد، ابتدا اکانت سلف را متصل کنید.")
+                return True
             _pending_target[str(cid)] = kind
-            await event.edit(
-                f"<b>افزودن {KIND_LABELS[kind]}</b>\n\n"
+            await bot_edit(
+                chat_id, message_id,
+                f"<b>افزودن مقصد به {KIND_LABELS[kind]}</b>\n\n"
                 "شناسه عددی یا نام کاربری مقصد را ارسال کنید.\n"
                 "نمونه : <code>@username</code>\n"
                 "برای لغو، عبارت «لغو» را ارسال کنید.",
-                buttons=[[_button("‹ بازگشت", f"rx:list:{kind}")]],
-                parse_mode="html",
+                {"inline_keyboard": [[_button("‹ بازگشت", f"rx:list:{kind}")]]},
             )
             return True
         if data.startswith("rx:target:toggle:"):
             peer_id = int(data.rsplit(":", 1)[1])
-            rows = await pool.fetchrow("""
+            row = await pool.fetchrow("""
                 update salf1_reaction_targets
                 set enabled=not enabled, updated_at=now()
                 where customer_id=$1 and peer_id=$2
                 returning peer_type
             """, cid, peer_id)
-            if rows:
-                kind = str(rows["peer_type"])
+            if row:
+                kind = str(row["peer_type"])
                 targets = await list_targets(pool, cid, kind)
-                await event.edit(_category_text(kind, targets), buttons=_targets_markup(targets, kind), parse_mode="html")
+                await bot_edit(chat_id, message_id, _category_text(kind, targets), _targets_markup(targets, kind))
             return True
         if data.startswith("rx:target:remove:"):
             peer_id = int(data.rsplit(":", 1)[1])
@@ -589,13 +612,13 @@ async def handle_callback(event: Any, customer_id: str, pool: Any) -> bool:
             if row:
                 kind = str(row["peer_type"])
                 title = str(row["title"] or peer_id).replace("<", "&lt;").replace(">", "&gt;")
-                await event.edit(
+                await bot_edit(
+                    chat_id, message_id,
                     f"<b>حذف مقصد</b>\n\nآیا مقصد «{title}» از فهرست واکنش‌ها حذف شود؟",
-                    buttons=[
+                    {"inline_keyboard": [
                         [_button("› تأیید حذف", f"rx:target:delete:{peer_id}")],
                         [_button("‹ انصراف", f"rx:list:{kind}")],
-                    ],
-                    parse_mode="html",
+                    ]},
                 )
             return True
         if data.startswith("rx:target:delete:"):
@@ -608,52 +631,18 @@ async def handle_callback(event: Any, customer_id: str, pool: Any) -> bool:
                 kind = str(row["peer_type"])
                 await delete_target(pool, cid, peer_id)
                 targets = await list_targets(pool, cid, kind)
-                await event.edit(
-                    "<b>مقصد حذف شد.</b>\n\n" + _category_text(kind, targets),
-                    buttons=_targets_markup(targets, kind),
-                    parse_mode="html",
-                )
+                await bot_edit(chat_id, message_id, "<b>مقصد حذف شد.</b>\n\n" + _category_text(kind, targets), _targets_markup(targets, kind))
             return True
         if data == "rx:manual":
-            await event.edit(
+            await bot_edit(
+                chat_id, message_id,
                 "<b>واکنش دستی</b>\n\n"
-                "برای تنظیم واکنش، روی پیام موردنظر ریپلای کنید و بنویسید:\n"
-                "<code>تنظیم ری‌اکشن 🫀</code>\n\n"
-                "برای حذف واکنش خودتان:\n"
-                "<code>حذف ری‌اکشن</code>",
-                buttons=[[_button("‹ بازگشت", "rx:home")]],
-                parse_mode="html",
+                "این عملیات را از اکانت سلف انجام دهید:\n"
+                "<code>تنظیم ری‌اکشن 🫀</code>\n"
+                "یا\n<code>حذف ری‌اکشن</code>\n\n"
+                "دستور را در پاسخ به پیام موردنظر ارسال کنید.",
+                {"inline_keyboard": [[_button("‹ بازگشت", "rx:home")]]},
             )
-            return True
-        if data == "rx:manual:cancel":
-            _pending_manual.pop(str(cid), None)
-            await event.edit("<b>عملیات واکنش دستی لغو شد.</b>", buttons=[[_button("‹ بازگشت", "rx:home")]], parse_mode="html")
-            return True
-        if data.startswith("rx:manual:set:"):
-            emoji = data.split(":", 3)[3]
-            pending = _pending_manual.pop(str(cid), None)
-            if pending is None:
-                await event.answer("درخواست منقضی شده است؛ دستور را دوباره اجرا کنید.", alert=True)
-                return True
-            chat_id, message_id = pending
-            client = getattr(event, "client", None)
-            try:
-                if client is None:
-                    raise RuntimeError("اکانت متصل نیست.")
-                message = await client.get_messages(chat_id, ids=message_id)
-                if message is None:
-                    raise ValueError("پیام پیدا نشد.")
-                await message.react(emoji)
-                await record_manual_log(pool, cid, chat_id, message_id, [emoji], True)
-                await event.edit(f"<b>واکنش {emoji} با موفقیت ثبت شد.</b>", buttons=[[_button("‹ بازگشت", "rx:home")]], parse_mode="html")
-            except Exception as exc:
-                await record_manual_log(pool, cid, chat_id, message_id, [emoji], False, type(exc).__name__)
-                await event.edit(
-                    "<b>ثبت واکنش انجام نشد.</b>\n\n"
-                    f"علت : <code>{type(exc).__name__}</code>",
-                    buttons=[[_button("‹ بازگشت", "rx:home")]],
-                    parse_mode="html",
-                )
             return True
         if data == "rx:stats":
             stats = await get_stats(pool, cid)
@@ -665,19 +654,16 @@ async def handle_callback(event: Any, customer_id: str, pool: Any) -> bool:
                 f"واکنش دستی موفق : <b>{int(stats.get('manual_success') or 0)}</b>\n"
                 f"واکنش دستی ناموفق : <b>{int(stats.get('manual_failed') or 0)}</b>"
             )
-            await event.edit(text, buttons=[[_button("‹ بازگشت", "rx:home")]], parse_mode="html")
+            await bot_edit(chat_id, message_id, text, {"inline_keyboard": [[_button("‹ بازگشت", "rx:home")]]})
             return True
     except Exception as exc:
-        try:
-            await event.answer(f"عملیات انجام نشد: {type(exc).__name__}", alert=True)
-        except Exception:
-            pass
-        print(f"Reaction callback failed for customer={customer_id}: {type(exc).__name__}: {exc}")
+        print(f"Reaction callback failed for customer={cid}: {type(exc).__name__}: {exc}")
+        await bot_edit(chat_id, message_id, f"<b>عملیات انجام نشد.</b>\n\nعلت : <code>{type(exc).__name__}</code>")
     return True
 
 
 async def handle_auto_message(event: Any, customer_id: str, pool: Any) -> bool:
-    """Apply the per-account global rule to a new message in an enabled target."""
+    """Apply the global rule to a new incoming message in a selected target."""
     if pool is None or bool(getattr(event, "out", False)):
         return False
     message = getattr(event, "message", None)
@@ -688,23 +674,13 @@ async def handle_auto_message(event: Any, customer_id: str, pool: Any) -> bool:
         return False
     try:
         peer_id = int(chat_id)
-        chat_type = str(getattr(event, "chat_type", "") or "")
-        if not chat_type:
-            # Telethon's event exposes these flags directly.
-            if bool(getattr(event, "is_private", False)):
-                chat_type = "pm"
-            elif bool(getattr(event, "is_group", False)) or bool(getattr(getattr(event, "chat", None), "megagroup", False)):
-                chat_type = "group"
-            elif bool(getattr(event, "is_channel", False)):
-                chat_type = "channel"
-        kind = TARGET_EVENT_TYPES.get(chat_type)
+        kind = EVENT_TYPES.get(classify_chat_type(event))
         if kind is None:
             return False
         row = await pool.fetchrow("""
             select r.enabled, r.reaction_emojis, t.enabled as target_enabled
             from salf1_reaction_rules r
-            join salf1_reaction_targets t
-              on t.customer_id=r.customer_id
+            join salf1_reaction_targets t on t.customer_id=r.customer_id
             where r.customer_id=$1 and t.peer_id=$2 and t.peer_type=$3
             limit 1
         """, int(customer_id), peer_id, kind)
@@ -721,7 +697,7 @@ async def handle_auto_message(event: Any, customer_id: str, pool: Any) -> bool:
                 if wait > 0:
                     await asyncio.sleep(min(wait, 2.0))
                 _next_reaction_at[str(customer_id)] = time.monotonic() + 0.35
-                await event.react(emojis)
+                await send_reactions(event.client, message, emojis)
             await finish_log(pool, log_id, True)
             print({
                 "type": "reaction.auto.success",
