@@ -122,12 +122,6 @@ async def init_schema(pool: Any) -> None:
             on salf1_reaction_logs (customer_id, created_at desc);
     """)
     await pool.execute("""
-        insert into salf1_reaction_rules (customer_id)
-        select telegram_user_id
-        from salf1_bot_users
-        on conflict (customer_id) do nothing
-    """)
-    await pool.execute("""
         update salf1_reaction_logs
         set status='failed', error_code='interrupted'
         where status='pending' and created_at < now() - interval '2 minutes'
