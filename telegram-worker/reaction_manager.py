@@ -668,7 +668,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
                     chat_id, message_id,
                     f"<b>حذف مقصد</b>\n\nآیا مقصد «{title}» از فهرست واکنش‌ها حذف شود؟" + "\n\n" + "\n".join([
                     _row(_button("› تأیید حذف", f"rx:target:delete:{peer_id}", "danger")),
-                    _row(_button("‹ انصراف", f"rx:list:{kind}", "primary")),
+                    _row(_button("› انصراف", f"rx:list:{kind}", "danger")),
                 ]),
                 )
             return True
