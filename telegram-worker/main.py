@@ -3454,7 +3454,7 @@ async def handle_self_command(event, customer_id: str, text: str):
     if not is_self_author:
         return False
 
-    if await reaction_manager.handle_command(event, customer_id, text, db_pool):
+    if await reaction_manager.handle_command(event, customer_id, text, db_pool, bot_send):
         return True
 
     if normalized == normalize_text("آمار کال"):
@@ -3940,18 +3940,6 @@ def attach_events(client: TelegramClient, customer_id: str):
             traceback.print_exc()
 
     client.add_event_handler(handler, events.NewMessage(incoming=True, outgoing=True))
-
-    async def reaction_callback_handler(event):
-        try:
-            await reaction_manager.handle_callback(event, customer_id, db_pool)
-        except Exception as exc:
-            print(
-                f"Reaction callback handler failed for {customer_key(customer_id)}: "
-                f"{type(exc).__name__}: {exc}"
-            )
-
-    client.add_event_handler(reaction_callback_handler, events.CallbackQuery())
-
 
 async def init_loaded_sessions():
     if not configured() or db_pool is None:
@@ -7459,6 +7447,16 @@ async def process_bot_message(message: dict):
 
     await ensure_bot_user(user_id, username, first_name)
 
+    if await reaction_manager.handle_bot_message(
+        message,
+        user_id,
+        db_pool,
+        bot_send,
+        bot_edit,
+        clients.get(str(user_id)),
+    ):
+        return
+
     # Dual-entry panel architecture:
     # - connected self account: ANYWHERE
     # - Bot API: only this bot's own private chat
@@ -7892,6 +7890,19 @@ async def process_callback(callback_query: dict):
     chat_id = int(chat["id"])
     message_id = int(message.get("message_id", 0))
     _spawn_callback_task(bot_answer_callback(callback_id))
+
+    if data.startswith("rx:"):
+        await reaction_manager.handle_bot_callback(
+            user_id,
+            chat_id,
+            message_id,
+            data,
+            db_pool,
+            clients.get(str(user_id)),
+            bot_edit,
+        )
+        return
+
     # Panel session persistence is intentionally kept off the button-response path.
     if data in PANEL_CALLBACKS or data.startswith(("call_groups:", "call_select:")):
         _spawn_callback_task(
