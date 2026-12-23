@@ -21,7 +21,7 @@ KIND_LABELS = {"user": "کاربران", "group": "گروه‌ها", "channel": 
 EVENT_TYPES = {"pm": "user", "group": "group", "channel": "channel"}
 GLOBAL_RULE_NAME = "واکنش عمومی"
 
-_pending_target: dict[str, str] = {}
+_pending_target: dict[str, dict] = {}
 _pending_manual: dict[str, tuple[int, int]] = {}
 _reaction_locks: dict[str, asyncio.Lock] = {}
 _next_reaction_at: dict[str, float] = {}
@@ -491,11 +491,14 @@ async def handle_bot_message(message: dict, user_id: int, pool: Any,
         return False
     text = str(message.get("text") or "").strip()
     key = str(int(user_id))
-    pending_kind = _pending_target.get(key)
-    if pending_kind:
+    pending = _pending_target.get(key)
+    if pending:
+        pending_kind = str(pending.get("kind") or "")
+        panel_chat_id = int(pending.get("chat_id") or chat_id)
+        panel_message_id = int(pending.get("message_id") or 0)
         if normalize_command(text) in {"لغو", "انصراف", "cancel"}:
             _pending_target.pop(key, None)
-            await bot_send(chat_id, "<b>افزودن مقصد لغو شد.</b>")
+            await bot_edit(panel_chat_id, panel_message_id, "<b>افزودن مقصد لغو شد.</b>", {"inline_keyboard": [[_button("‹ بازگشت", f"rx:list:{pending_kind}")]]})
             return True
         try:
             if client is None or not client.is_connected():
@@ -505,13 +508,14 @@ async def handle_bot_message(message: dict, user_id: int, pool: Any,
             _pending_target.pop(key, None)
             targets = await list_targets(pool, user_id, pending_kind)
             result_text = "<b>مقصد با موفقیت اضافه شد.</b>" if created else "<b>این مقصد قبلاً ثبت شده است.</b>"
-            await bot_send(chat_id, result_text + "\n\n" + _category_text(pending_kind, targets), _targets_markup(targets, pending_kind))
+            await bot_edit(panel_chat_id, panel_message_id, result_text + "\n\n" + _category_text(pending_kind, targets), _targets_markup(targets, pending_kind))
         except Exception as exc:
-            await bot_send(
-                chat_id,
+            await bot_edit(
+                panel_chat_id, panel_message_id,
                 "<b>افزودن مقصد انجام نشد.</b>\n\n"
                 f"علت : <code>{type(exc).__name__}</code>\n"
-                "شناسه عددی یا نام کاربری معتبر را ارسال کنید؛ برای لغو بنویسید «لغو».",
+                "شناسه عددی یا نام کاربری معتبر را دوباره ارسال کنید؛ برای لغو بنویسید «لغو».",
+                {"inline_keyboard": [[_button("‹ بازگشت", f"rx:list:{pending_kind}")]]},
             )
         return True
     if is_manager_command(text):
@@ -580,7 +584,7 @@ async def handle_bot_callback(user_id: int, chat_id: int, message_id: int, data:
             if client is None or not client.is_connected():
                 await bot_edit(chat_id, message_id, "برای افزودن مقصد، ابتدا اکانت سلف را متصل کنید.")
                 return True
-            _pending_target[str(cid)] = kind
+            _pending_target[str(cid)] = {"kind": kind, "chat_id": int(chat_id), "message_id": int(message_id)}
             await bot_edit(
                 chat_id, message_id,
                 f"<b>افزودن مقصد به {KIND_LABELS[kind]}</b>\n\n"
