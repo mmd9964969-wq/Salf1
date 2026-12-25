@@ -54,7 +54,7 @@ class MemberAutomationTemplateTests(unittest.TestCase):
 
     def test_user_supplied_html_is_escaped(self):
         rendered = render_member_automation_message(
-            "<b>متن</b> {mention}",
+            "<b>متن</b> {group_name} {mention}",
             self.user,
             "<گروه>",
         )
