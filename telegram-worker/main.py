@@ -6846,17 +6846,31 @@ async def handle_member_automation_raw_update(update, customer_id: str):
         return
 
     entity = await client.get_entity(peer)
-    # Fast path: Telegram's service action already contains the joining user ID.
-    # Do not scan up to 1000 participants for every join; that makes bursts slow.
-    users = [
-        {
-            "id": int(user_id),
-            "username": "",
-            "first_name": "کاربر",
-            "last_name": "",
-        }
-        for user_id in user_ids
-    ]
+    # Fast path: use the IDs from Telegram's service action immediately.
+    # Resolve display names concurrently from the session entity cache/API so
+    # users without a public username are mentioned by their real name.
+    async def resolve_joining_user(user_id: int):
+        try:
+            resolved = await asyncio.wait_for(client.get_entity(int(user_id)), timeout=1.5)
+            return {
+                "id": int(user_id),
+                "username": str(getattr(resolved, "username", None) or ""),
+                "first_name": str(getattr(resolved, "first_name", None) or "کاربر"),
+                "last_name": str(getattr(resolved, "last_name", None) or ""),
+            }
+        except Exception:
+            # A clickable numeric-ID mention remains available if Telegram
+            # does not return profile data to this session.
+            return {
+                "id": int(user_id),
+                "username": "",
+                "first_name": "کاربر",
+                "last_name": "",
+            }
+
+    users = list(await asyncio.gather(
+        *(resolve_joining_user(user_id) for user_id in user_ids)
+    ))
 
     if not users:
         return
