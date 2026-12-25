@@ -6694,6 +6694,69 @@ def _ma_log(kind, customer_id, chat_id=0, user_id=0, **extra):
     print({"type": f"member_automation.{kind}", "customer": customer_key(str(customer_id)),
            "chat_id": int(chat_id or 0), "user_id": int(user_id or 0), **extra}, flush=True)
 
+
+def _ma_user_field(user, key):
+    if isinstance(user, dict):
+        return str(user.get(key) or "").strip()
+    return str(getattr(user, key, "") or "").strip()
+
+def _ma_profile_dict(user, uid):
+    return {
+        "id": int(uid),
+        "username": _ma_user_field(user, "username").lstrip("@"),
+        "first_name": _ma_user_field(user, "first_name"),
+        "last_name": _ma_user_field(user, "last_name"),
+        # Telethon User.ref carries the access hash; tg://user?id= alone
+        # can render as plain untagged text when the hash is not cached.
+        "mention_ref": _ma_user_field(user, "ref"),
+    }
+
+def _ma_profile_complete(profile):
+    return bool(profile.get("username")) or (
+        bool(profile.get("first_name")) and profile["first_name"] != "کاربر"
+        and bool(profile.get("mention_ref"))
+    )
+
+async def member_automation_resolve_profile(client, entity, uid, known=None):
+    """Targeted profile lookup for one joining member; never scans members.
+
+    Join updates often carry only the numeric id (or a min user), which
+    used to render the fallback name «کاربر» with an untagged link.
+    Resolve the real name/username/ref via the participant endpoint.
+    """
+    uid = int(uid)
+    profile = _ma_profile_dict(known, uid) if known is not None else {
+        "id": uid, "username": "", "first_name": "", "last_name": "", "mention_ref": ""}
+    if _ma_profile_complete(profile):
+        return profile
+    from telethon.tl.types import PeerUser
+    for attempt in range(3):
+        candidates = []
+        try:
+            candidates.append(await asyncio.wait_for(client.get_entity(PeerUser(uid)), timeout=5))
+        except Exception:
+            pass
+        if entity is not None:
+            try:
+                result = await asyncio.wait_for(
+                    client(functions.channels.GetParticipantRequest(entity, PeerUser(uid))),
+                    timeout=5)
+                candidates.extend(getattr(result, "users", None) or [])
+            except Exception:
+                pass
+        for cand in candidates:
+            if int(getattr(cand, "id", 0) or 0) != uid:
+                continue
+            got = _ma_profile_dict(cand, uid)
+            for key, value in got.items():
+                if value and not profile.get(key):
+                    profile[key] = value
+            if _ma_profile_complete(profile):
+                return profile
+        if attempt < 2:
+            await asyncio.sleep(0.7 * (attempt + 1))
+    return profile
+
 async def handle_member_automation_chat_action(event, customer_id: str):
     if db_pool is None or not enabled_cache.get(customer_id, False):
         _ma_log("skip", customer_id, getattr(event, "chat_id", 0), reason="db_or_account_disabled")
@@ -6740,6 +6803,16 @@ async def handle_member_automation_chat_action(event, customer_id: str):
         return
     own_user_id = int(me_cache.get(customer_id) or 0)
     title = str(getattr(entity, "title", "") or chat_id)
+    async def _enrich(u):
+        uid = int((u.get("id") if isinstance(u, dict) else getattr(u, "id", 0)) or 0)
+        if uid <= 0 or uid == own_user_id:
+            return u
+        profile = await member_automation_resolve_profile(client, entity, uid, u)
+        _ma_log("profile", customer_id, chat_id, uid,
+                resolved=bool(profile.get("username") or profile.get("first_name")),
+                has_ref=bool(profile.get("mention_ref")))
+        return profile
+    users = list(await asyncio.gather(*(_enrich(u) for u in users)))
     async def enqueue_user(user):
         user_id = int((user.get("id") if isinstance(user, dict) else getattr(user, "id", 0)) or 0)
         if user_id <= 0 or user_id == own_user_id:
@@ -6774,6 +6847,25 @@ async def _deliver_member_outbox_row(row):
         if client is None or not client.is_connected():
             raise ConnectionError("client_disconnected")
         entity = await client.get_entity(chat_id)
+        rendered_text = str(row["rendered_text"] or "")
+        import re as _re
+        _m = _re.search(r'tg://user\?id=(\d+)', rendered_text)
+        if _m:
+            profile = await member_automation_resolve_profile(
+                client, entity, int(_m.group(1)))
+            if profile.get("username"):
+                rendered_text = _re.sub(
+                    r'<a href="tg://user\?id=\d+">.*?</a>',
+                    "@" + profile["username"], rendered_text)
+            elif profile.get("first_name") and profile.get("mention_ref"):
+                display = " ".join(
+                    x for x in (profile["first_name"], profile["last_name"]) if x)
+                rendered_text = _re.sub(
+                    r'<a href="tg://user\?id=\d+">.*?</a>',
+                    f'<a href="tg://user?ref={profile["mention_ref"]}">'
+                    f'{html.escape(display)}</a>', rendered_text)
+            elif int(row.get("attempts") or 1) <= 3:
+                raise ConnectionError("mention_profile_unresolved")
         options = {"parse_mode": "html", "link_preview": False}
         if row["delivery_type"] == "pin":
             pinned = await find_member_automation_pinned_message(client, entity)
@@ -6782,7 +6874,7 @@ async def _deliver_member_outbox_row(row):
                 _ma_log("skip", customer_id, chat_id, user_id, reason="no_pinned_message")
                 return
             options["reply_to"] = int(pinned.id)
-        sent = await client.send_message(entity, row["rendered_text"], **options)
+        sent = await client.send_message(entity, rendered_text, **options)
         await mark_member_automation_sent(db_pool, row, getattr(sent, "id", 0))
         _ma_log("sent", customer_id, chat_id, user_id, delivery_type=row["delivery_type"],
                 message_id=int(getattr(sent, "id", 0) or 0), attempts=int(row.get("attempts") or 0))
@@ -6860,7 +6952,7 @@ async def handle_member_automation_raw_update(update, customer_id: str):
         try:
             return await asyncio.wait_for(client.get_entity(uid), timeout=5)
         except Exception:
-            return {"id": uid, "username": "", "first_name": "کاربر", "last_name": ""}
+            return {"id": uid, "username": "", "first_name": "", "last_name": ""}
     users = list(await asyncio.gather(*(resolve_profile(uid) for uid in user_ids)))
     class RawMemberJoinEvent:
         user_joined = True; user_added = True

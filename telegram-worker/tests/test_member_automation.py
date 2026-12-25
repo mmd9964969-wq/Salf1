@@ -131,3 +131,18 @@ class OutboxBurstTests(unittest.IsolatedAsyncioTestCase):
         status=await mark_member_automation_retry(pool,row,"FloodWait 30s",30)
         self.assertEqual(status,"pending")
         self.assertEqual(list(pool.rows.values())[0]["status"],"pending")
+
+class MentionRefTests(unittest.TestCase):
+    def test_ref_link_and_first_name_template_tag(self):
+        user = SimpleNamespace(id=555, username=None, first_name="سارا",
+                               last_name="", ref="u.555.Abc123")
+        rendered = render_member_automation_message(
+            "سلام خوش اومدی رفیق - {first_name}", user, "گروه")
+        self.assertIn('<a href="tg://user?ref=u.555.Abc123">سارا</a>', rendered)
+        self.assertNotIn("کاربر", rendered)
+
+    def test_no_username_no_name_still_linked(self):
+        user = SimpleNamespace(id=556, username="", first_name="", last_name="")
+        rendered = render_member_automation_message(
+            "سلام خوش اومدی رفیق - {username}", user, "گروه")
+        self.assertIn('<a href="tg://user?id=556">کاربر</a>', rendered)

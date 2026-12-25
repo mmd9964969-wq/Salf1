@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 from typing import Any
 
 MAX_TEMPLATE_LENGTH = 3500
@@ -53,8 +54,15 @@ def render_member_automation_message(template: str, user: Any, group_title: str)
     # Jawati's rule: a user with a username keeps @username only.
     # A numeric-id user without a username gets their account name
     # linked as a clickable tag, also in place of {username}.
+    # Telethon: tg://user?id= may fail when the sender has no cached
+    # access hash for this member; tg://user?ref= (User.ref) is reliable.
+    mention_ref = _user_value(user, "mention_ref") or _user_value(user, "ref")
+    if mention_ref and re.fullmatch(r"[A-Za-z0-9._-]+", mention_ref):
+        mention_href = f"tg://user?ref={mention_ref}"
+    else:
+        mention_href = f"tg://user?id={int(user_id)}"
     linked_name_html = (
-        f'<a href="tg://user?id={int(user_id)}">'
+        f'<a href="{mention_href}">'
         f"{html.escape(display_name)}</a>"
     )
     mention_html = html.escape(f"@{username}") if username else linked_name_html
@@ -68,7 +76,7 @@ def render_member_automation_message(template: str, user: Any, group_title: str)
     replacements = {
         "{mention}": mention_html,
         "{username}": username_html,
-        "{first_name}": html.escape(first_name),
+        "{first_name}": html.escape(first_name) if username else linked_name_html,
         "{user_id}": str(int(user_id)),
         "{group_name}": html.escape(str(group_title or "")),
     }
