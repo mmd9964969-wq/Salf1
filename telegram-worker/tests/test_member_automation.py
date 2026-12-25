@@ -34,14 +34,14 @@ class MemberAutomationTemplateTests(unittest.TestCase):
             last_name="Builder",
         )
 
-    def test_username_mention_stays_plain_username_and_variables_expand(self):
+    def test_username_user_name_is_linked_tag_and_variables_expand(self):
         rendered = render_member_automation_message(
             "سلام {first_name} · {group_name} · {mention} · {user_id}",
             self.user,
             "گروه آزمایشی",
         )
-        self.assertIn("@javad_test", rendered)
-        self.assertNotIn("tg://user?id=", rendered)
+        self.assertIn('<a href="tg://user?id=123456789">Javad Builder</a>', rendered)
+        self.assertNotIn("@javad_test", rendered)
         self.assertIn("Javad", rendered)
         self.assertIn("گروه آزمایشی", rendered)
         self.assertIn("123456789", rendered)
