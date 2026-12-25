@@ -6819,7 +6819,6 @@ async def handle_member_automation_raw_update(update, customer_id: str):
         return
 
     from telethon import utils as telethon_utils
-    from telethon.tl.types import PeerUser
 
     chat_id = int(telethon_utils.get_peer_id(peer))
     action_message_id = int(getattr(message, "id", 0) or 0)
@@ -6848,14 +6847,28 @@ async def handle_member_automation_raw_update(update, customer_id: str):
 
     entity = await client.get_entity(peer)
     users = []
-    for user_id in user_ids:
-        try:
-            users.append(await client.get_entity(PeerUser(user_id)))
-        except Exception as exc:
-            print(
-                f"Member automation could not resolve joining user "
-                f"{user_id} for {customer_key(customer_id)}: {type(exc).__name__}"
-            )
+    unresolved_user_ids = set(user_ids)
+    try:
+        # Raw Telegram service actions contain user IDs but usually omit access hashes.
+        # Resolve against recent group participants instead of get_entity(PeerUser(id)),
+        # which raises ValueError when the session has no cached access hash.
+        async for participant in client.iter_participants(entity, limit=1000):
+            participant_id = int(getattr(participant, "id", 0) or 0)
+            if participant_id in unresolved_user_ids:
+                users.append(participant)
+                unresolved_user_ids.discard(participant_id)
+                if not unresolved_user_ids:
+                    break
+    except Exception as exc:
+        print(
+            f"Member automation participant lookup failed for "
+            f"{customer_key(customer_id)} chat={chat_id}: {type(exc).__name__}: {exc}"
+        )
+    if unresolved_user_ids:
+        print(
+            f"Member automation could not resolve {len(unresolved_user_ids)} "
+            f"joining user(s) for {customer_key(customer_id)} chat={chat_id}"
+        )
     if not users:
         return
 
