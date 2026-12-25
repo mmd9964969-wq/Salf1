@@ -34,14 +34,14 @@ class MemberAutomationTemplateTests(unittest.TestCase):
             last_name="Builder",
         )
 
-    def test_username_user_name_is_linked_tag_and_variables_expand(self):
+    def test_username_user_keeps_username_only_and_variables_expand(self):
         rendered = render_member_automation_message(
-            "سلام {first_name} · {group_name} · {mention} · {user_id}",
+            "سلام {first_name} · {group_name} · {mention} · {username} · {user_id}",
             self.user,
             "گروه آزمایشی",
         )
-        self.assertIn('<a href="tg://user?id=123456789">Javad Builder</a>', rendered)
-        self.assertNotIn("@javad_test", rendered)
+        self.assertIn("@javad_test", rendered)
+        self.assertNotIn("tg://user?id=", rendered)
         self.assertIn("Javad", rendered)
         self.assertIn("گروه آزمایشی", rendered)
         self.assertIn("123456789", rendered)
@@ -50,7 +50,7 @@ class MemberAutomationTemplateTests(unittest.TestCase):
         user = SimpleNamespace(
             id=987654321, username=None, first_name="جواد", last_name="جوادی"
         )
-        rendered = render_member_automation_message("خوش آمدی", user, "گروه")
+        rendered = render_member_automation_message("خوش آمدی {username}", user, "گروه")
         self.assertIn('<a href="tg://user?id=987654321">جواد جوادی</a>', rendered)
         self.assertTrue(rendered.endswith("</a>"))
         self.assertIn("\n", rendered)

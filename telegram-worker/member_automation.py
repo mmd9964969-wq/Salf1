@@ -50,12 +50,15 @@ def render_member_automation_message(template: str, user: Any, group_title: str)
     first_name = _user_value(user, "first_name", "کاربر")
     last_name = _user_value(user, "last_name")
     display_name = " ".join(part for part in (first_name, last_name) if part).strip() or "کاربر"
-    # Jawati's rule: the user's name is always linked to their account
-    # as a clickable tag, whether or not they have a username.
-    mention_html = (
+    # Jawati's rule: a user with a username keeps @username only.
+    # A numeric-id user without a username gets their account name
+    # linked as a clickable tag, also in place of {username}.
+    linked_name_html = (
         f'<a href="tg://user?id={int(user_id)}">'
         f"{html.escape(display_name)}</a>"
     )
+    mention_html = html.escape(f"@{username}") if username else linked_name_html
+    username_html = html.escape(f"@{username}") if username else linked_name_html
 
     # The mention is mandatory for both welcome and pinned-message reminders.
     if "{mention}" not in value:
@@ -64,7 +67,7 @@ def render_member_automation_message(template: str, user: Any, group_title: str)
     rendered = html.escape(value, quote=False)
     replacements = {
         "{mention}": mention_html,
-        "{username}": html.escape(f"@{username}" if username else ""),
+        "{username}": username_html,
         "{first_name}": html.escape(first_name),
         "{user_id}": str(int(user_id)),
         "{group_name}": html.escape(str(group_title or "")),
