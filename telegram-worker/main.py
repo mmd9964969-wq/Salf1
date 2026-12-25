@@ -6852,8 +6852,16 @@ async def handle_member_automation_raw_update(update, customer_id: str):
     for u in (getattr(update, "users", None) or []):
         uid = int(getattr(u, "id", 0) or 0)
         if uid: profiles[uid] = u
-    users = [profiles.get(uid) or {"id": uid, "username": "", "first_name": "کاربر", "last_name": ""}
-             for uid in user_ids]
+    async def resolve_profile(uid):
+        if uid in profiles:
+            return profiles[uid]
+        # One targeted lookup (never a participant scan) so a member who
+        # has a username is not mistaken for one without it.
+        try:
+            return await asyncio.wait_for(client.get_entity(uid), timeout=5)
+        except Exception:
+            return {"id": uid, "username": "", "first_name": "کاربر", "last_name": ""}
+    users = list(await asyncio.gather(*(resolve_profile(uid) for uid in user_ids)))
     class RawMemberJoinEvent:
         user_joined = True; user_added = True
         def __init__(self):

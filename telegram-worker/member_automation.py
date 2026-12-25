@@ -50,10 +50,15 @@ def render_member_automation_message(template: str, user: Any, group_title: str)
     first_name = _user_value(user, "first_name", "کاربر")
     last_name = _user_value(user, "last_name")
     display_name = " ".join(part for part in (first_name, last_name) if part).strip() or "کاربر"
-    mention_label = f"@{username}" if username else display_name
-    mention_html = (
-        f'<a href="tg://user?id={int(user_id)}">{html.escape(mention_label)}</a>'
-    )
+    # Jawati's rule: keep @username as-is; only a member without a
+    # username gets their account name linked by numeric ID.
+    if username:
+        mention_html = html.escape(f"@{username}")
+    else:
+        mention_html = (
+            f'<a href="tg://user?id={int(user_id)}">'
+            f"{html.escape(display_name)}</a>"
+        )
 
     # The mention is mandatory for both welcome and pinned-message reminders.
     if "{mention}" not in value:
