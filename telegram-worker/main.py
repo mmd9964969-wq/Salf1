@@ -10379,6 +10379,14 @@ async def main():
             await init_clock_settings_table()
             await init_presence_settings_table()
             await init_auto_reply_tables(db_pool)
+            try:
+                await init_member_automation_tables(db_pool)
+                print("Salf1 member automation schema ready.")
+            except Exception as exc:
+                print(
+                    f"WARNING: member automation feature unavailable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
             await init_presence_runtime_state_table()
             await presence_restore_runtime_state()
             await ensure_admin_ledger_table()
