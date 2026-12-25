@@ -57,7 +57,7 @@ def render_member_automation_message(template: str, user: Any, group_title: str)
 
     # The mention is mandatory for both welcome and pinned-message reminders.
     if "{mention}" not in value:
-        value = value.rstrip() + "\\n{mention}"
+        value = value.rstrip() + "\n{mention}"
 
     rendered = html.escape(value, quote=False)
     replacements = {
