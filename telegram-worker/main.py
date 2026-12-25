@@ -6865,9 +6865,23 @@ async def handle_member_automation_raw_update(update, customer_id: str):
             f"{customer_key(customer_id)} chat={chat_id}: {type(exc).__name__}: {exc}"
         )
     if unresolved_user_ids:
+        # The service action always carries the numeric user ID, even when Telegram
+        # does not expose an access_hash/participant record to this session.
+        # A minimal user object is sufficient for a clickable tg://user?id= mention;
+        # never drop a valid join event just because username/profile lookup failed.
+        users.extend(
+            {
+                "id": int(user_id),
+                "username": "",
+                "first_name": "کاربر",
+                "last_name": "",
+            }
+            for user_id in sorted(unresolved_user_ids)
+        )
         print(
-            f"Member automation could not resolve {len(unresolved_user_ids)} "
-            f"joining user(s) for {customer_key(customer_id)} chat={chat_id}"
+            f"Member automation using ID-based mention fallback for "
+            f"{len(unresolved_user_ids)} joining user(s) "
+            f"for {customer_key(customer_id)} chat={chat_id}"
         )
     if not users:
         return
