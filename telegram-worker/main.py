@@ -6739,21 +6739,12 @@ async def handle_member_automation_chat_action(event, customer_id: str):
     if not users:
         return
 
-    pinned_message = None
-    if pin_enabled:
-        try:
-            pinned_message = await find_member_automation_pinned_message(client, entity)
-        except Exception as exc:
-            print(
-                f"Member automation pinned-message lookup failed for "
-                f"{customer_key(customer_id)}: {type(exc).__name__}"
-            )
-
     own_user_id = int(me_cache.get(customer_id) or 0)
-    for user in users:
+
+    async def process_joining_user(user):
         user_id = int(getattr(user, "id", 0) or 0)
         if user_id <= 0 or user_id == own_user_id:
-            continue
+            return
 
         async def deliver(delivery_type: str, template: str, reply_to=None):
             claimed = await claim_member_automation_delivery(
@@ -6769,8 +6760,12 @@ async def handle_member_automation_chat_action(event, customer_id: str):
                 options = {"parse_mode": "html", "link_preview": False}
                 if reply_to is not None:
                     options["reply_to"] = int(reply_to)
-                await client.send_message(entity, rendered, **options)
-            except Exception:
+                sent = await client.send_message(entity, rendered, **options)
+                print(
+                    f"Member {delivery_type} delivered for {customer_key(customer_id)} "
+                    f"chat={chat_id} user={user_id} message={getattr(sent, 'id', 0)}"
+                )
+            except Exception as exc:
                 try:
                     await release_member_automation_delivery(
                         db_pool, int(customer_id), chat_id, action_message_id,
@@ -6780,6 +6775,8 @@ async def handle_member_automation_chat_action(event, customer_id: str):
                     pass
                 raise
 
+        # The welcome is the latency-critical path. Never wait for pinned-message
+        # history lookup before greeting a newly joined member.
         if welcome_enabled:
             try:
                 await deliver("welcome", str(settings.get("welcome_text") or ""))
@@ -6789,14 +6786,20 @@ async def handle_member_automation_chat_action(event, customer_id: str):
                     f"chat={chat_id} user={user_id}: {type(exc).__name__}: {exc}"
                 )
 
-        if pin_enabled and pinned_message is not None:
+        if pin_enabled:
             try:
-                await deliver("pin", str(settings.get("pin_text") or ""), pinned_message.id)
+                pinned_message = await find_member_automation_pinned_message(client, entity)
+                if pinned_message is not None:
+                    await deliver("pin", str(settings.get("pin_text") or ""), pinned_message.id)
             except Exception as exc:
                 print(
                     f"Member pinned reminder failed for {customer_key(customer_id)} "
                     f"chat={chat_id} user={user_id}: {type(exc).__name__}: {exc}"
                 )
+
+    # A single service action can contain several added users. Process them
+    # concurrently so one slow delivery never blocks the next member.
+    await asyncio.gather(*(process_joining_user(user) for user in users))
 
 
 async def handle_member_automation_raw_update(update, customer_id: str):
@@ -6845,32 +6848,19 @@ async def handle_member_automation_raw_update(update, customer_id: str):
     if not user_ids:
         return
 
+    # Resolve the group once. User profile lookups are deliberately omitted:
+    # Telegram's action already supplies stable numeric IDs, and ID-based
+    # mentions work without usernames or access hashes.
     entity = await client.get_entity(peer)
-    # Fast path: use the IDs from Telegram's service action immediately.
-    # Resolve display names concurrently from the session entity cache/API so
-    # users without a public username are mentioned by their real name.
-    async def resolve_joining_user(user_id: int):
-        try:
-            resolved = await asyncio.wait_for(client.get_entity(int(user_id)), timeout=1.5)
-            return {
-                "id": int(user_id),
-                "username": str(getattr(resolved, "username", None) or ""),
-                "first_name": str(getattr(resolved, "first_name", None) or "کاربر"),
-                "last_name": str(getattr(resolved, "last_name", None) or ""),
-            }
-        except Exception:
-            # A clickable numeric-ID mention remains available if Telegram
-            # does not return profile data to this session.
-            return {
-                "id": int(user_id),
-                "username": "",
-                "first_name": "کاربر",
-                "last_name": "",
-            }
-
-    users = list(await asyncio.gather(
-        *(resolve_joining_user(user_id) for user_id in user_ids)
-    ))
+    users = [
+        {
+            "id": int(user_id),
+            "username": "",
+            "first_name": "کاربر",
+            "last_name": "",
+        }
+        for user_id in user_ids
+    ]
 
     # If Telegram did not resolve a profile from the session cache, look up
     # only the missing IDs in this group's participant list. This supplies the
