@@ -8308,6 +8308,121 @@ async def process_callback(callback_query: dict):
         await bot_edit(chat_id, message_id, await self_features_text(user_id))
         return
 
+    if data in {"member_automation", "ma_groups"}:
+        await bot_edit(chat_id, message_id, await member_automation_groups_view(user_id, 0))
+        return
+
+    if data.startswith("ma_groups:"):
+        try:
+            page = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            page = 0
+        await bot_edit(chat_id, message_id, await member_automation_groups_view(user_id, page))
+        return
+
+    if data.startswith("ma_group:"):
+        try:
+            target_group = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            await bot_edit(chat_id, message_id, "شناسه گروه معتبر نیست.")
+            return
+        await bot_edit(
+            chat_id, message_id,
+            await member_automation_group_view(user_id, target_group),
+        )
+        return
+
+    if data.startswith(("ma_toggle:", "ma_welcome_toggle:", "ma_pin_toggle:")):
+        action, raw_group = data.split(":", 1)
+        try:
+            target_group = int(raw_group)
+            _client, _entity, group_title = await member_automation_resolve_group(user_id, target_group)
+            settings = await get_member_automation_settings(db_pool, user_id, target_group)
+            if action == "ma_toggle":
+                settings["enabled"] = not bool(settings.get("enabled"))
+                note = "قابلیت برای این گروه فعال شد." if settings["enabled"] else "قابلیت برای این گروه غیرفعال شد."
+            elif action == "ma_welcome_toggle":
+                settings["welcome_enabled"] = not bool(settings.get("welcome_enabled"))
+                if settings["welcome_enabled"]:
+                    settings["enabled"] = True
+                note = "وضعیت خوشامدگویی تغییر کرد."
+            else:
+                settings["pin_enabled"] = not bool(settings.get("pin_enabled"))
+                if settings["pin_enabled"]:
+                    settings["enabled"] = True
+                note = "وضعیت یادآوری روی پیام پین‌شده تغییر کرد."
+            await save_member_automation_settings(
+                db_pool, user_id, target_group, group_title, settings
+            )
+            view = await member_automation_group_view(user_id, target_group, note)
+        except Exception as exc:
+            view = (
+                "<b>Sᴀʟғ1 · تنظیمات خوشامدگویی</b>\n\n"
+                f"<blockquote>{html.escape(str(exc))}</blockquote>\n\n"
+                + rich_button_row(rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"))
+            )
+        await bot_edit(chat_id, message_id, view)
+        return
+
+    if data.startswith("ma_edit_welcome:") or data.startswith("ma_edit_pin:"):
+        action, raw_group = data.split(":", 1)
+        try:
+            target_group = int(raw_group)
+            _client, _entity, group_title = await member_automation_resolve_group(user_id, target_group)
+        except Exception as exc:
+            await bot_edit(chat_id, message_id, "<b>تنظیم متن</b>\n\n" + html.escape(str(exc)))
+            return
+
+        if action == "ma_edit_welcome":
+            state = "member_auto_welcome_text"
+            prompt = """<b>Sᴀʟғ1 · متن خوشامدگویی</b>
+
+متن جدید خوشامدگویی را ارسال کنید.
+
+نمونه:
+<code>سلام خوش اومدی رفیق {mention}</code>
+
+متغیرها:
+<code>{mention}</code> تگ قابل کلیک عضو
+<code>{username}</code> نام کاربری
+<code>{first_name}</code> نام
+<code>{user_id}</code> شناسه عددی
+<code>{group_name}</code> نام گروه
+
+حداکثر ۳۵۰۰ کاراکتر. اگر {mention} درج نشود، تگ خودکار به انتهای پیام افزوده می‌شود.
+برای لغو، «لغو» را ارسال کنید."""
+        else:
+            state = "member_auto_pin_text"
+            prompt = """<b>Sᴀʟғ1 · متن یادآوری روی پین</b>
+
+متن یادآوری را ارسال کنید.
+
+نمونه:
+<code>رفیق یادت نره جواب بدی و لایک کنی. {mention}</code>
+
+متغیرها:
+<code>{mention}</code> تگ قابل کلیک عضو
+<code>{username}</code> نام کاربری
+<code>{first_name}</code> نام
+<code>{user_id}</code> شناسه عددی
+<code>{group_name}</code> نام گروه
+
+این پیام در پاسخ به پیام پین‌شده فعلی گروه ارسال می‌شود. حداکثر ۳۵۰۰ کاراکتر.
+برای لغو، «لغو» را ارسال کنید."""
+
+        bot_states[user_id] = {
+            "state": state,
+            "chat_id": target_group,
+            "chat_title": group_title,
+        }
+        await bot_edit(
+            chat_id, message_id,
+            prompt + "\n\n" + rich_button_row(
+                rich_button("‹ لغو", f"ma_group:{target_group}", "danger")
+            ),
+        )
+        return
+
     if data == "call_presence":
         await bot_edit(chat_id, message_id, await call_presence_page(user_id))
         return
