@@ -6872,6 +6872,42 @@ async def handle_member_automation_raw_update(update, customer_id: str):
         *(resolve_joining_user(user_id) for user_id in user_ids)
     ))
 
+    # If Telegram did not resolve a profile from the session cache, look up
+    # only the missing IDs in this group's participant list. This supplies the
+    # real first/last name for users without a public @username; the renderer
+    # turns that name into a clickable tg://user?id= mention.
+    unresolved_ids = {
+        int(user["id"])
+        for user in users
+        if str(user.get("first_name") or "").strip() in {"", "کاربر"}
+    }
+    if unresolved_ids:
+        try:
+            async for participant in client.iter_participants(entity, limit=1000):
+                participant_id = int(getattr(participant, "id", 0) or 0)
+                if participant_id not in unresolved_ids:
+                    continue
+                for user in users:
+                    if int(user["id"]) == participant_id:
+                        user["first_name"] = str(
+                            getattr(participant, "first_name", None) or "کاربر"
+                        )
+                        user["last_name"] = str(
+                            getattr(participant, "last_name", None) or ""
+                        )
+                        user["username"] = str(
+                            getattr(participant, "username", None) or ""
+                        )
+                        break
+                unresolved_ids.discard(participant_id)
+                if not unresolved_ids:
+                    break
+        except Exception as exc:
+            print(
+                f"Member automation name lookup failed for "
+                f"{customer_key(customer_id)} chat={chat_id}: {type(exc).__name__}"
+            )
+
     if not users:
         return
 
