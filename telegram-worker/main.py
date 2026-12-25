@@ -7988,6 +7988,26 @@ async def process_bot_message(message: dict):
             await bot_send(chat["id"], await auto_reply_group_view(user_id, target_group, "قانون با موفقیت ویرایش شد."))
             return
 
+        if state in {"member_auto_welcome_text", "member_auto_pin_text"}:
+            new_template = text.strip()
+            if not new_template or len(new_template) > 3500:
+                await bot_send(chat["id"], "متن باید بین ۱ تا ۳۵۰۰ کاراکتر باشد. دوباره ارسال کنید یا «لغو» را بفرستید.")
+                return
+            target_group = int(current_state.get("chat_id") or 0)
+            group_title = str(current_state.get("chat_title") or target_group)
+            field = "welcome_text" if state == "member_auto_welcome_text" else "pin_text"
+            try:
+                settings = await get_member_automation_settings(db_pool, user_id, target_group)
+                settings[field] = new_template
+                await save_member_automation_settings(db_pool, user_id, target_group, group_title, settings)
+            except Exception as exc:
+                print(f"Member automation template save failed for {customer_key(str(user_id))}: {type(exc).__name__}: {exc}")
+                await bot_send(chat["id"], "ذخیره متن انجام نشد. متن را بررسی کنید و دوباره تلاش کنید.")
+                return
+            bot_states.pop(user_id, None)
+            await bot_send(chat["id"], await member_automation_group_view(user_id, target_group, "متن با موفقیت ذخیره شد."))
+            return
+
         if state == "clock_timezone_custom":
             try:
                 ZoneInfo(text)
