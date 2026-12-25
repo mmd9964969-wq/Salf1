@@ -7883,6 +7883,13 @@ async def process_bot_message(message: dict):
             elif previous_state.startswith("auto_reply_"):
                 target_group = int(current_state.get("chat_id") or 0) if isinstance(current_state, dict) else 0
                 await bot_send(chat["id"], await auto_reply_group_view(user_id, target_group, "عملیات لغو شد.") if target_group else await auto_reply_groups_view(user_id))
+            elif previous_state.startswith("member_auto_"):
+                target_group = int(current_state.get("chat_id") or 0) if isinstance(current_state, dict) else 0
+                await bot_send(
+                    chat["id"],
+                    await member_automation_group_view(user_id, target_group, "عملیات لغو شد.")
+                    if target_group else await member_automation_groups_view(user_id),
+                )
             else:
                 await bot_send(
                     chat["id"],
