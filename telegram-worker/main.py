@@ -24,6 +24,14 @@ from auto_replies import (
     create_auto_reply_rule, set_auto_reply_enabled, delete_auto_reply_rule,
     update_auto_reply_rule, claim_auto_reply,
 )
+from member_automation import (
+    get_member_automation_settings,
+    init_member_automation_tables,
+    claim_member_automation_delivery,
+    release_member_automation_delivery,
+    render_member_automation_message,
+    save_member_automation_settings,
+)
 from call_presence import CallPresenceController, format_duration
 from runtime_guards import (
     classify_chat_type,
