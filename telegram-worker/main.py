@@ -6500,6 +6500,305 @@ async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
     return "\n".join(lines) + "\n" + "\n".join(buttons)
 
 
+
+
+def member_automation_is_group(entity) -> bool:
+    if entity is None or bool(getattr(entity, "broadcast", False)):
+        return False
+    return bool(
+        getattr(entity, "megagroup", False)
+        or getattr(entity, "gigagroup", False)
+        or getattr(entity, "title", None)
+    )
+
+
+async def member_automation_resolve_group(user_id: int, chat_id: int):
+    client = clients.get(str(user_id))
+    if client is None or not client.is_connected():
+        raise RuntimeError("ابتدا اکانت تلگرام را متصل کنید.")
+    entity = await client.get_entity(int(chat_id))
+    if not member_automation_is_group(entity):
+        raise ValueError("این مقصد یک گروه خصوصی یا عمومی معتبر نیست.")
+    title = str(
+        getattr(entity, "title", None)
+        or getattr(entity, "username", None)
+        or chat_id
+    ).strip()[:100]
+    return client, entity, title
+
+
+async def member_automation_groups_view(user_id: int, page: int = 0):
+    client = clients.get(str(user_id))
+    if client is None or not client.is_connected():
+        return (
+            "<b>Sᴀʟғ1 · خوشامدگویی و تعامل اعضا</b>\n\n"
+            "<blockquote>برای انتخاب گروه، ابتدا اکانت تلگرام را متصل کنید.</blockquote>\n\n"
+            + rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))
+        )
+
+    groups = []
+    try:
+        async for dialog in client.iter_dialogs(limit=200):
+            entity = getattr(dialog, "entity", None)
+            if not (
+                getattr(dialog, "is_group", False)
+                or getattr(entity, "megagroup", False)
+                or getattr(entity, "gigagroup", False)
+            ):
+                continue
+            if not member_automation_is_group(entity):
+                continue
+            group_id = int(dialog.id)
+            title = str(getattr(dialog, "name", "") or group_id).strip()[:52]
+            groups.append((group_id, title))
+    except Exception as exc:
+        print(
+            f"Member automation group listing failed for {customer_key(str(user_id))}: "
+            f"{type(exc).__name__}"
+        )
+        return (
+            "<b>Sᴀʟғ1 · انتخاب گروه</b>\n\n"
+            "<blockquote>فهرست گروه‌ها در دسترس نیست. اتصال اکانت را بررسی و دوباره تلاش کنید.</blockquote>\n\n"
+            + rich_button_row(
+                rich_button("› تلاش دوباره", "ma_groups:0", "success"),
+                rich_button("‹ بازگشت", "self_features", "primary"),
+            )
+        )
+
+    if not groups:
+        return (
+            "<b>Sᴀʟғ1 · انتخاب گروه</b>\n\n"
+            "در ۲۰۰ گفت‌وگوی اخیر اکانت، گروه خصوصی یا عمومی پیدا نشد.\n\n"
+            + rich_button_row(
+                rich_button("› تازه‌سازی", "ma_groups:0", "success"),
+                rich_button("‹ بازگشت", "self_features", "primary"),
+            )
+        )
+
+    page_size = 8
+    max_page = max(0, (len(groups) - 1) // page_size)
+    page = max(0, min(int(page), max_page))
+    start = page * page_size
+    rows = [
+        "<b>Sᴀʟғ1 · انتخاب گروه</b>",
+        "",
+        f"صفحه {page + 1} از {max_page + 1}",
+        "گروه خصوصی یا عمومی موردنظر را انتخاب کنید. تنظیمات هر گروه مستقل ذخیره می‌شود.",
+        "",
+    ]
+    buttons = [
+        rich_button_row(rich_button("› " + title, f"ma_group:{group_id}"))
+        for group_id, title in groups[start:start + page_size]
+    ]
+    navigation = []
+    if page > 0:
+        navigation.append(rich_button("‹ صفحه قبل", f"ma_groups:{page - 1}", "primary"))
+    if page < max_page:
+        navigation.append(rich_button("› صفحه بعد", f"ma_groups:{page + 1}", "primary"))
+    if navigation:
+        buttons.append(rich_button_row(*navigation))
+    buttons.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
+    return "\n".join(rows) + "\n" + "\n".join(buttons)
+
+
+async def member_automation_group_view(user_id: int, chat_id: int, note: str = ""):
+    try:
+        _client, _entity, title = await member_automation_resolve_group(user_id, chat_id)
+        settings = await get_member_automation_settings(db_pool, user_id, chat_id)
+    except Exception as exc:
+        return (
+            "<b>Sᴀʟғ1 · تنظیمات خوشامدگویی</b>\n\n"
+            f"<blockquote>{html.escape(str(exc))}</blockquote>\n\n"
+            + rich_button_row(
+                rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"),
+                rich_button("‹ بازگشت", "self_features", "primary"),
+            )
+        )
+
+    enabled = bool(settings.get("enabled"))
+    welcome_enabled = bool(settings.get("welcome_enabled"))
+    pin_enabled = bool(settings.get("pin_enabled"))
+    lines = [
+        "<b>Sᴀʟғ1 · خوشامدگویی و تعامل اعضا</b>",
+        "",
+        f"گروه : <b>{html.escape(title)}</b>",
+        f"شناسه : <code>{int(chat_id)}</code>",
+        f"وضعیت کلی : <b>{'فعال' if enabled else 'خاموش'}</b>",
+        f"خوشامدگویی : <b>{'فعال' if welcome_enabled else 'خاموش'}</b>",
+        f"یادآوری روی پین : <b>{'فعال' if pin_enabled else 'خاموش'}</b>",
+        "",
+    ]
+    if note:
+        lines.extend([f"<blockquote>{html.escape(note)}</blockquote>", ""])
+    lines.extend([
+        "<b>متن خوشامدگویی</b>",
+        f"<code>{html.escape(str(settings.get('welcome_text') or '')[:260])}</code>",
+        "",
+        "<b>متن یادآوری چالش</b>",
+        f"<code>{html.escape(str(settings.get('pin_text') or '')[:260])}</code>",
+        "",
+        "متغیر اجباری تگ : <code>{mention}</code>",
+        "اگر این متغیر را ننویسید، تگ قابل کلیک به انتهای پیام افزوده می‌شود.",
+        "یادآوری چالش به پیام پین‌شده فعلی گروه پاسخ داده می‌شود؛ پیام پین‌شده ویرایش نمی‌شود.",
+    ])
+    master_label = "› غیرفعال‌سازی کلی" if enabled else "› فعال‌سازی کلی"
+    master_style = "danger" if enabled else "success"
+    welcome_label = "› خوشامدگویی: فعال" if welcome_enabled else "› خوشامدگویی: خاموش"
+    pin_label = "› یادآوری پین: فعال" if pin_enabled else "› یادآوری پین: خاموش"
+    buttons = [
+        rich_button_row(rich_button(master_label, f"ma_toggle:{int(chat_id)}", master_style)),
+        rich_button_row(
+            rich_button(welcome_label, f"ma_welcome_toggle:{int(chat_id)}", "success" if welcome_enabled else "danger"),
+            rich_button(pin_label, f"ma_pin_toggle:{int(chat_id)}", "success" if pin_enabled else "danger"),
+        ),
+        rich_button_row(
+            rich_button("› تنظیم متن خوشامدگویی", f"ma_edit_welcome:{int(chat_id)}"),
+            rich_button("› تنظیم متن یادآوری", f"ma_edit_pin:{int(chat_id)}"),
+        ),
+        rich_button_row(
+            rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"),
+            rich_button("‹ بازگشت", "self_features", "primary"),
+        ),
+    ]
+    return "\n".join(lines) + "\n" + "\n".join(buttons)
+
+
+async def find_member_automation_pinned_message(client, entity):
+    from telethon.tl.types import InputMessagesFilterPinned
+
+    async for pinned_message in client.iter_messages(
+        entity, limit=1, filter=InputMessagesFilterPinned
+    ):
+        return pinned_message
+    return None
+
+
+async def handle_member_automation_chat_action(event, customer_id: str):
+    if db_pool is None or not enabled_cache.get(customer_id, False):
+        return
+    if not (
+        bool(getattr(event, "user_joined", False))
+        or bool(getattr(event, "user_added", False))
+    ):
+        return
+
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    action_message = getattr(event, "message", None) or getattr(event, "action_message", None)
+    action_message_id = int(
+        getattr(action_message, "id", 0)
+        or getattr(event, "id", 0)
+        or 0
+    )
+    if chat_id == 0 or action_message_id <= 0:
+        return
+
+    client = clients.get(customer_id)
+    if client is None or not client.is_connected():
+        return
+
+    try:
+        entity = await event.get_chat()
+    except Exception:
+        entity = await client.get_entity(chat_id)
+    if not member_automation_is_group(entity):
+        return
+
+    settings = await get_member_automation_settings(db_pool, int(customer_id), chat_id)
+    if not bool(settings.get("enabled")):
+        return
+
+    welcome_enabled = bool(settings.get("welcome_enabled"))
+    pin_enabled = bool(settings.get("pin_enabled"))
+    if not welcome_enabled and not pin_enabled:
+        return
+
+    users = list(getattr(event, "users", None) or [])
+    if not users:
+        try:
+            users = list(await event.get_users() or [])
+        except Exception:
+            users = []
+    if not users:
+        try:
+            user = await event.get_user()
+            users = [user] if user is not None else []
+        except Exception:
+            users = []
+    if not users:
+        return
+
+    pinned_message = None
+    if pin_enabled:
+        try:
+            pinned_message = await find_member_automation_pinned_message(client, entity)
+        except Exception as exc:
+            print(
+                f"Member automation pinned-message lookup failed for "
+                f"{customer_key(customer_id)}: {type(exc).__name__}"
+            )
+
+    own_user_id = int(me_cache.get(customer_id) or 0)
+    for user in users:
+        user_id = int(getattr(user, "id", 0) or 0)
+        if user_id <= 0 or user_id == own_user_id:
+            continue
+
+        async def deliver(delivery_type: str, template: str, reply_to=None):
+            claimed = await claim_member_automation_delivery(
+                db_pool, int(customer_id), chat_id, action_message_id,
+                user_id, delivery_type,
+            )
+            if not claimed:
+                return
+            try:
+                rendered = render_member_automation_message(
+                    template, user, str(getattr(entity, "title", "") or chat_id)
+                )
+                options = {"parse_mode": "html", "link_preview": False}
+                if reply_to is not None:
+                    options["reply_to"] = int(reply_to)
+                await client.send_message(entity, rendered, **options)
+            except Exception:
+                try:
+                    await release_member_automation_delivery(
+                        db_pool, int(customer_id), chat_id, action_message_id,
+                        user_id, delivery_type,
+                    )
+                except Exception:
+                    pass
+                raise
+
+        if welcome_enabled:
+            try:
+                await deliver("welcome", str(settings.get("welcome_text") or ""))
+            except Exception as exc:
+                print(
+                    f"Member welcome delivery failed for {customer_key(customer_id)} "
+                    f"chat={chat_id} user={user_id}: {type(exc).__name__}: {exc}"
+                )
+
+        if pin_enabled and pinned_message is not None:
+            try:
+                await deliver("pin", str(settings.get("pin_text") or ""), pinned_message.id)
+            except Exception as exc:
+                print(
+                    f"Member pinned reminder failed for {customer_key(customer_id)} "
+                    f"chat={chat_id} user={user_id}: {type(exc).__name__}: {exc}"
+                )
+
+
+async def handle_member_automation_event_safe(event, customer_id: str):
+    try:
+        await handle_member_automation_chat_action(event, customer_id)
+    except Exception as exc:
+        if definitive_session_failure(exc):
+            await invalidate_customer_session(customer_id, exc)
+        print(
+            f"Member automation event failed for {customer_key(customer_id)}: "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+
 async def self_features_text(user_id: int):
     clock_config = await clock_get_settings(user_id)
     presence_config = await presence_get_settings(user_id)
