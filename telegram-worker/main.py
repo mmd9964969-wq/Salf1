@@ -6846,43 +6846,18 @@ async def handle_member_automation_raw_update(update, customer_id: str):
         return
 
     entity = await client.get_entity(peer)
-    users = []
-    unresolved_user_ids = set(user_ids)
-    try:
-        # Raw Telegram service actions contain user IDs but usually omit access hashes.
-        # Resolve against recent group participants instead of get_entity(PeerUser(id)),
-        # which raises ValueError when the session has no cached access hash.
-        async for participant in client.iter_participants(entity, limit=1000):
-            participant_id = int(getattr(participant, "id", 0) or 0)
-            if participant_id in unresolved_user_ids:
-                users.append(participant)
-                unresolved_user_ids.discard(participant_id)
-                if not unresolved_user_ids:
-                    break
-    except Exception as exc:
-        print(
-            f"Member automation participant lookup failed for "
-            f"{customer_key(customer_id)} chat={chat_id}: {type(exc).__name__}: {exc}"
-        )
-    if unresolved_user_ids:
-        # The service action always carries the numeric user ID, even when Telegram
-        # does not expose an access_hash/participant record to this session.
-        # A minimal user object is sufficient for a clickable tg://user?id= mention;
-        # never drop a valid join event just because username/profile lookup failed.
-        users.extend(
-            {
-                "id": int(user_id),
-                "username": "",
-                "first_name": "کاربر",
-                "last_name": "",
-            }
-            for user_id in sorted(unresolved_user_ids)
-        )
-        print(
-            f"Member automation using ID-based mention fallback for "
-            f"{len(unresolved_user_ids)} joining user(s) "
-            f"for {customer_key(customer_id)} chat={chat_id}"
-        )
+    # Fast path: Telegram's service action already contains the joining user ID.
+    # Do not scan up to 1000 participants for every join; that makes bursts slow.
+    users = [
+        {
+            "id": int(user_id),
+            "username": "",
+            "first_name": "کاربر",
+            "last_name": "",
+        }
+        for user_id in user_ids
+    ]
+
     if not users:
         return
 
