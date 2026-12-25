@@ -6854,6 +6854,12 @@ async def self_features_text(user_id: int):
 
 {rich_button_row(rich_button("› ساعت", "clock"), rich_button("› وضعیت حضور", "presence"))}
 {rich_button_row(rich_button("› پاسخ‌گوی خودکار", "auto_reply", "success"))}
+
+◈ خوشامدگویی و تعامل اعضا
+
+خوشامدگویی خودکار اعضای جدید و ارسال یادآوری با تگ عضو روی پیام پین‌شده هر گروه.
+
+{rich_button_row(rich_button("› خوشامدگویی و تعامل اعضا", "member_automation", "success"))}
 {rich_button_row(rich_button("› حضور پایدار در کال", "call_presence"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
