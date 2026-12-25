@@ -6800,7 +6800,7 @@ async def handle_member_automation_chat_action(event, customer_id: str):
 
 
 async def handle_member_automation_raw_update(update, customer_id: str):
-    """Catch approvals of join requests, which are not emitted as ChatAction in all cases."""
+    """Fallback handler for Telegram service messages that add or join members."""
     if db_pool is None or not enabled_cache.get(customer_id, False):
         return
 
@@ -6808,12 +6808,10 @@ async def handle_member_automation_raw_update(update, customer_id: str):
     action = getattr(message, "action", None)
     if message is None or action is None:
         return
-    if type(action).__name__ != "MessageActionChatJoinedByRequest":
-        return
 
+    action_name = type(action).__name__
     peer = getattr(message, "peer_id", None)
-    sender = getattr(message, "from_id", None) or getattr(message, "sender_id", None)
-    if peer is None or sender is None:
+    if peer is None:
         return
 
     client = clients.get(customer_id)
@@ -6821,30 +6819,63 @@ async def handle_member_automation_raw_update(update, customer_id: str):
         return
 
     from telethon import utils as telethon_utils
+    from telethon.tl.types import PeerUser
 
     chat_id = int(telethon_utils.get_peer_id(peer))
     action_message_id = int(getattr(message, "id", 0) or 0)
     if chat_id == 0 or action_message_id <= 0:
         return
 
-    entity = await client.get_entity(peer)
-    user = await client.get_entity(sender)
+    user_ids = []
+    if action_name == "MessageActionChatAddUser":
+        user_ids = [
+            int(value) for value in (getattr(action, "users", None) or [])
+            if int(value or 0) > 0
+        ]
+    elif action_name in {
+        "MessageActionChatJoinedByRequest",
+        "MessageActionChatJoinedByLink",
+    }:
+        sender = getattr(message, "from_id", None)
+        sender_id = int(getattr(sender, "user_id", 0) or 0)
+        if sender_id > 0:
+            user_ids = [sender_id]
+    else:
+        return
 
-    class AcceptedJoinRequestEvent:
+    if not user_ids:
+        return
+
+    entity = await client.get_entity(peer)
+    users = []
+    for user_id in user_ids:
+        try:
+            users.append(await client.get_entity(PeerUser(user_id)))
+        except Exception as exc:
+            print(
+                f"Member automation could not resolve joining user "
+                f"{user_id} for {customer_key(customer_id)}: {type(exc).__name__}"
+            )
+    if not users:
+        return
+
+    class RawMemberJoinEvent:
         user_joined = True
-        user_added = False
+        user_added = True
 
         def __init__(self):
             self.chat_id = chat_id
             self.message = message
-            self.users = [user]
+            self.users = users
 
         async def get_chat(self):
             return entity
 
-    await handle_member_automation_chat_action(
-        AcceptedJoinRequestEvent(), customer_id
+    print(
+        f"Member automation raw join detected for {customer_key(customer_id)} "
+        f"chat={chat_id} action={action_name} users={len(users)}"
     )
+    await handle_member_automation_chat_action(RawMemberJoinEvent(), customer_id)
 
 
 async def handle_member_automation_raw_update_safe(update, customer_id: str):
