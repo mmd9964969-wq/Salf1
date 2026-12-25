@@ -6544,7 +6544,7 @@ async def member_automation_groups_view(user_id: int, page: int = 0):
 
     groups = []
     try:
-        async for dialog in client.iter_dialogs(limit=200):
+        async for dialog in client.iter_dialogs():
             entity = getattr(dialog, "entity", None)
             if not (
                 getattr(dialog, "is_group", False)
@@ -6574,7 +6574,7 @@ async def member_automation_groups_view(user_id: int, page: int = 0):
     if not groups:
         return (
             "<b>Sᴀʟғ1 · انتخاب گروه</b>\n\n"
-            "در ۲۰۰ گفت‌وگوی اخیر اکانت، گروه خصوصی یا عمومی پیدا نشد.\n\n"
+            "در فهرست گفت‌وگوهای اکانت، گروه خصوصی یا عمومی پیدا نشد.\n\n"
             + rich_button_row(
                 rich_button("› تازه‌سازی", "ma_groups:0", "success"),
                 rich_button("‹ بازگشت", "self_features", "primary"),
