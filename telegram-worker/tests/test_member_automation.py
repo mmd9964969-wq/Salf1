@@ -79,3 +79,52 @@ class MemberAutomationTemplateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakePool:
+    def __init__(self): self.rows={}
+    async def fetchval(self, q, *a):
+        key=a[:5]
+        if key in self.rows: return None
+        self.rows[key]={"customer_id":a[0],"chat_id":a[1],"action_message_id":a[2],"user_id":a[3],"delivery_type":a[4],"rendered_text":a[5],"status":"pending","attempts":0}
+        return True
+    async def fetch(self, q, limit):
+        due=[r for r in self.rows.values() if r["status"]=="pending"][:limit]
+        for r in due: r["status"]="processing"; r["attempts"]+=1
+        return due
+    async def execute(self, q, *a):
+        key=a[:5]; r=self.rows[key]
+        if "status='sent'" in q: r["status"]="sent"; r["sent_message_id"]=a[5]
+        else: r["status"]=a[5]
+        return "UPDATE 1"
+
+class OutboxBurstTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bursts_1_5_10_and_dedup(self):
+        from member_automation import (enqueue_member_automation_delivery,
+            claim_due_member_automation_deliveries, mark_member_automation_sent,
+            mark_member_automation_retry)
+        for count in (1,5,10):
+            pool=FakePool()
+            # distinct action ids = consecutive joins; no cooldown
+            results=[]
+            import asyncio
+            results=await asyncio.gather(*(
+                enqueue_member_automation_delivery(pool,1,-100,1000+i,2000+i,"welcome",f"hi {i}")
+                for i in range(count)))
+            self.assertEqual(results,[True]*count)
+            # duplicate same event rejected, different event same user accepted
+            self.assertFalse(await enqueue_member_automation_delivery(pool,1,-100,1000,2000,"welcome","dup"))
+            self.assertTrue(await enqueue_member_automation_delivery(pool,1,-100,9999,2000,"welcome","again"))
+            rows=await claim_due_member_automation_deliveries(pool,50)
+            self.assertEqual(len(rows),count+1)
+            for r in rows: await mark_member_automation_sent(pool,r,42)
+            self.assertTrue(all(r["status"]=="sent" for r in pool.rows.values()))
+    async def test_retry_keeps_event(self):
+        from member_automation import (enqueue_member_automation_delivery,
+            claim_due_member_automation_deliveries, mark_member_automation_retry)
+        pool=FakePool()
+        await enqueue_member_automation_delivery(pool,1,-100,7,8,"welcome","hi")
+        row=(await claim_due_member_automation_deliveries(pool,1))[0]
+        status=await mark_member_automation_retry(pool,row,"FloodWait 30s",30)
+        self.assertEqual(status,"pending")
+        self.assertEqual(list(pool.rows.values())[0]["status"],"pending")

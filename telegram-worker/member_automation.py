@@ -106,13 +106,24 @@ async def init_member_automation_tables(pool: Any) -> None:
             )
         );
 
+        alter table salf1_member_automation_deliveries
+            add column if not exists status text not null default 'sent',
+            add column if not exists attempts integer not null default 0,
+            add column if not exists next_attempt_at timestamptz not null default now(),
+            add column if not exists rendered_text text,
+            add column if not exists last_error text,
+            add column if not exists sent_message_id bigint,
+            add column if not exists updated_at timestamptz not null default now();
+
         create index if not exists idx_salf1_member_automation_deliveries_created
             on salf1_member_automation_deliveries (created_at);
+        create index if not exists idx_salf1_member_automation_outbox_due
+            on salf1_member_automation_deliveries (status, next_attempt_at);
     """)
 
     await pool.execute(
         "delete from salf1_member_automation_deliveries "
-        "where created_at < now() - interval '14 days'"
+        "where status='sent' and created_at < now() - interval '14 days'"
     )
 
 
@@ -232,3 +243,63 @@ async def release_member_automation_delivery(
         int(user_id),
         delivery_type,
     )
+
+
+async def enqueue_member_automation_delivery(pool, customer_id, chat_id, action_message_id, user_id, delivery_type, rendered_text):
+    """Persist one delivery exactly once for this join event; return True if new."""
+    if delivery_type not in DELIVERY_TYPES:
+        raise ValueError("نوع ارسال معتبر نیست.")
+    if pool is None or int(action_message_id) <= 0 or int(user_id) <= 0:
+        return False
+    row = await pool.fetchval("""
+        insert into salf1_member_automation_deliveries (
+            customer_id, chat_id, action_message_id, user_id, delivery_type,
+            status, rendered_text, next_attempt_at, updated_at
+        ) values ($1,$2,$3,$4,$5,'pending',$6,now(),now())
+        on conflict do nothing returning true
+    """, int(customer_id), int(chat_id), int(action_message_id), int(user_id), delivery_type, str(rendered_text))
+    return bool(row)
+
+
+async def claim_due_member_automation_deliveries(pool, limit=20):
+    """Atomically claim due outbox rows (also recovers stale processing rows)."""
+    if pool is None:
+        return []
+    rows = await pool.fetch("""
+        update salf1_member_automation_deliveries d
+        set status='processing', attempts=d.attempts+1, updated_at=now()
+        where (d.customer_id,d.chat_id,d.action_message_id,d.user_id,d.delivery_type) in (
+            select customer_id,chat_id,action_message_id,user_id,delivery_type
+            from salf1_member_automation_deliveries
+            where rendered_text is not null and (
+                (status='pending' and next_attempt_at <= now())
+                or (status='processing' and updated_at < now() - interval '2 minutes')
+            )
+            order by next_attempt_at, created_at
+            limit $1
+            for update skip locked
+        )
+        returning d.*
+    """, int(limit))
+    return [dict(r) for r in rows]
+
+
+async def mark_member_automation_sent(pool, row, sent_message_id):
+    await pool.execute("""
+        update salf1_member_automation_deliveries
+        set status='sent', sent_message_id=$6, last_error=null, updated_at=now()
+        where customer_id=$1 and chat_id=$2 and action_message_id=$3
+          and user_id=$4 and delivery_type=$5
+    """, row["customer_id"], row["chat_id"], row["action_message_id"], row["user_id"], row["delivery_type"], int(sent_message_id or 0) or None)
+
+
+async def mark_member_automation_retry(pool, row, error, delay_seconds, max_attempts=30):
+    status = "failed" if int(row.get("attempts") or 0) >= max_attempts else "pending"
+    await pool.execute("""
+        update salf1_member_automation_deliveries
+        set status=$6, last_error=$7,
+            next_attempt_at=now() + ($8 * interval '1 second'), updated_at=now()
+        where customer_id=$1 and chat_id=$2 and action_message_id=$3
+          and user_id=$4 and delivery_type=$5
+    """, row["customer_id"], row["chat_id"], row["action_message_id"], row["user_id"], row["delivery_type"], status, str(error)[:1000], max(1, int(delay_seconds)))
+    return status

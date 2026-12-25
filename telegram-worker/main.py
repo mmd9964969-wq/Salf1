@@ -27,8 +27,10 @@ from auto_replies import (
 from member_automation import (
     get_member_automation_settings,
     init_member_automation_tables,
-    claim_member_automation_delivery,
-    release_member_automation_delivery,
+    enqueue_member_automation_delivery,
+    claim_due_member_automation_deliveries,
+    mark_member_automation_sent,
+    mark_member_automation_retry,
     render_member_automation_message,
     save_member_automation_settings,
 )
@@ -6685,240 +6687,180 @@ async def find_member_automation_pinned_message(client, entity):
     return None
 
 
+
+_member_outbox_wakeup = asyncio.Event()
+
+def _ma_log(kind, customer_id, chat_id=0, user_id=0, **extra):
+    print({"type": f"member_automation.{kind}", "customer": customer_key(str(customer_id)),
+           "chat_id": int(chat_id or 0), "user_id": int(user_id or 0), **extra}, flush=True)
+
 async def handle_member_automation_chat_action(event, customer_id: str):
     if db_pool is None or not enabled_cache.get(customer_id, False):
+        _ma_log("skip", customer_id, getattr(event, "chat_id", 0), reason="db_or_account_disabled")
         return
-    if not (
-        bool(getattr(event, "user_joined", False))
-        or bool(getattr(event, "user_added", False))
-    ):
+    if not (bool(getattr(event, "user_joined", False)) or bool(getattr(event, "user_added", False))):
         return
-
     chat_id = int(getattr(event, "chat_id", 0) or 0)
     action_message = getattr(event, "message", None) or getattr(event, "action_message", None)
-    action_message_id = int(
-        getattr(action_message, "id", 0)
-        or getattr(event, "id", 0)
-        or 0
-    )
+    action_message_id = int(getattr(action_message, "id", 0) or getattr(event, "id", 0) or 0)
     if chat_id == 0 or action_message_id <= 0:
+        _ma_log("skip", customer_id, chat_id, reason="missing_ids")
         return
-
     client = clients.get(customer_id)
     if client is None or not client.is_connected():
+        _ma_log("skip", customer_id, chat_id, reason="client_disconnected")
         return
-
     try:
         entity = await event.get_chat()
     except Exception:
         entity = await client.get_entity(chat_id)
     if not member_automation_is_group(entity):
+        _ma_log("skip", customer_id, chat_id, reason="not_group")
         return
-
     settings = await get_member_automation_settings(db_pool, int(customer_id), chat_id)
     if not bool(settings.get("enabled")):
+        _ma_log("skip", customer_id, chat_id, reason="settings_disabled")
         return
-
     welcome_enabled = bool(settings.get("welcome_enabled"))
     pin_enabled = bool(settings.get("pin_enabled"))
     if not welcome_enabled and not pin_enabled:
+        _ma_log("skip", customer_id, chat_id, reason="all_deliveries_disabled")
         return
-
     users = list(getattr(event, "users", None) or [])
     if not users:
-        try:
-            users = list(await event.get_users() or [])
-        except Exception:
-            users = []
+        try: users = list(await event.get_users() or [])
+        except Exception: users = []
     if not users:
         try:
             user = await event.get_user()
             users = [user] if user is not None else []
-        except Exception:
-            users = []
+        except Exception: users = []
     if not users:
+        _ma_log("skip", customer_id, chat_id, reason="no_users")
         return
-
     own_user_id = int(me_cache.get(customer_id) or 0)
-
-    async def process_joining_user(user):
-        user_id = int(getattr(user, "id", 0) or 0)
+    title = str(getattr(entity, "title", "") or chat_id)
+    async def enqueue_user(user):
+        user_id = int((user.get("id") if isinstance(user, dict) else getattr(user, "id", 0)) or 0)
         if user_id <= 0 or user_id == own_user_id:
+            _ma_log("skip", customer_id, chat_id, user_id, reason="self_or_invalid")
             return
-
-        async def deliver(delivery_type: str, template: str, reply_to=None):
-            claimed = await claim_member_automation_delivery(
-                db_pool, int(customer_id), chat_id, action_message_id,
-                user_id, delivery_type,
-            )
-            if not claimed:
-                return
-            try:
-                rendered = render_member_automation_message(
-                    template, user, str(getattr(entity, "title", "") or chat_id)
-                )
-                options = {"parse_mode": "html", "link_preview": False}
-                if reply_to is not None:
-                    options["reply_to"] = int(reply_to)
-                sent = await client.send_message(entity, rendered, **options)
-                print(
-                    f"Member {delivery_type} delivered for {customer_key(customer_id)} "
-                    f"chat={chat_id} user={user_id} message={getattr(sent, 'id', 0)}"
-                )
-            except Exception as exc:
+        for delivery_type, enabled, template in (
+            ("welcome", welcome_enabled, settings.get("welcome_text")),
+            ("pin", pin_enabled, settings.get("pin_text")),
+        ):
+            if not enabled: continue
+            rendered = render_member_automation_message(str(template or ""), user, title)
+            # Retry only the DB enqueue briefly; the outbox then owns delivery.
+            for attempt in range(3):
                 try:
-                    await release_member_automation_delivery(
+                    inserted = await enqueue_member_automation_delivery(
                         db_pool, int(customer_id), chat_id, action_message_id,
-                        user_id, delivery_type,
-                    )
-                except Exception:
-                    pass
-                raise
+                        user_id, delivery_type, rendered)
+                    _ma_log("queued" if inserted else "duplicate", customer_id, chat_id, user_id,
+                            delivery_type=delivery_type, action_message_id=action_message_id)
+                    break
+                except Exception as exc:
+                    if attempt == 2: raise
+                    await asyncio.sleep(0.5 * (attempt + 1))
+    # No cooldown, no merging: every joining user is enqueued independently.
+    await asyncio.gather(*(enqueue_user(u) for u in users))
+    _member_outbox_wakeup.set()
 
-        # The welcome is the latency-critical path. Never wait for pinned-message
-        # history lookup before greeting a newly joined member.
-        if welcome_enabled:
-            try:
-                await deliver("welcome", str(settings.get("welcome_text") or ""))
-            except Exception as exc:
-                print(
-                    f"Member welcome delivery failed for {customer_key(customer_id)} "
-                    f"chat={chat_id} user={user_id}: {type(exc).__name__}: {exc}"
-                )
+async def _deliver_member_outbox_row(row):
+    customer_id = str(row["customer_id"]); chat_id = int(row["chat_id"]); user_id = int(row["user_id"])
+    try:
+        client = clients.get(customer_id)
+        if client is None or not client.is_connected():
+            raise ConnectionError("client_disconnected")
+        entity = await client.get_entity(chat_id)
+        options = {"parse_mode": "html", "link_preview": False}
+        if row["delivery_type"] == "pin":
+            pinned = await find_member_automation_pinned_message(client, entity)
+            if pinned is None:
+                await mark_member_automation_sent(db_pool, row, 0)
+                _ma_log("skip", customer_id, chat_id, user_id, reason="no_pinned_message")
+                return
+            options["reply_to"] = int(pinned.id)
+        sent = await client.send_message(entity, row["rendered_text"], **options)
+        await mark_member_automation_sent(db_pool, row, getattr(sent, "id", 0))
+        _ma_log("sent", customer_id, chat_id, user_id, delivery_type=row["delivery_type"],
+                message_id=int(getattr(sent, "id", 0) or 0), attempts=int(row.get("attempts") or 0))
+    except FloodWaitError as exc:
+        delay = max(1, int(getattr(exc, "seconds", 30) or 30))
+        status = await mark_member_automation_retry(db_pool, row, f"FloodWait {delay}s", delay)
+        _ma_log("retry", customer_id, chat_id, user_id, reason="flood_wait", delay=delay, status=status)
+    except Exception as exc:
+        attempts = int(row.get("attempts") or 1)
+        delay = min(300, 2 ** min(attempts, 8))
+        try:
+            status = await mark_member_automation_retry(db_pool, row, f"{type(exc).__name__}: {exc}", delay)
+        except Exception:
+            status = "pending"
+        _ma_log("retry", customer_id, chat_id, user_id, reason=type(exc).__name__, delay=delay, status=status)
 
-        if pin_enabled:
-            try:
-                pinned_message = await find_member_automation_pinned_message(client, entity)
-                if pinned_message is not None:
-                    await deliver("pin", str(settings.get("pin_text") or ""), pinned_message.id)
-            except Exception as exc:
-                print(
-                    f"Member pinned reminder failed for {customer_key(customer_id)} "
-                    f"chat={chat_id} user={user_id}: {type(exc).__name__}: {exc}"
-                )
-
-    # A single service action can contain several added users. Process them
-    # concurrently so one slow delivery never blocks the next member.
-    await asyncio.gather(*(process_joining_user(user) for user in users))
-
+async def member_automation_outbox_loop():
+    while True:
+        try:
+            if db_pool is not None:
+                rows = await claim_due_member_automation_deliveries(db_pool, 20)
+                if rows:
+                    await asyncio.gather(*(_deliver_member_outbox_row(r) for r in rows))
+                    continue
+        except Exception as exc:
+            print(f"Member automation outbox loop error: {type(exc).__name__}: {exc}", flush=True)
+        try:
+            await asyncio.wait_for(_member_outbox_wakeup.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+        _member_outbox_wakeup.clear()
 
 async def handle_member_automation_raw_update(update, customer_id: str):
-    """Fallback handler for Telegram service messages that add or join members."""
+    """All join service actions; ID-based mention, never scan participants."""
     if db_pool is None or not enabled_cache.get(customer_id, False):
         return
-
     message = getattr(update, "message", None)
     action = getattr(message, "action", None)
     if message is None or action is None:
         return
-
     action_name = type(action).__name__
     peer = getattr(message, "peer_id", None)
     if peer is None:
         return
-
     client = clients.get(customer_id)
     if client is None or not client.is_connected():
+        _ma_log("skip", customer_id, reason="client_disconnected", action=action_name)
         return
-
     from telethon import utils as telethon_utils
-
     chat_id = int(telethon_utils.get_peer_id(peer))
     action_message_id = int(getattr(message, "id", 0) or 0)
     if chat_id == 0 or action_message_id <= 0:
         return
-
-    user_ids = []
     if action_name == "MessageActionChatAddUser":
-        user_ids = [
-            int(value) for value in (getattr(action, "users", None) or [])
-            if int(value or 0) > 0
-        ]
-    elif action_name in {
-        "MessageActionChatJoinedByRequest",
-        "MessageActionChatJoinedByLink",
-    }:
-        sender = getattr(message, "from_id", None)
-        sender_id = int(getattr(sender, "user_id", 0) or 0)
-        if sender_id > 0:
-            user_ids = [sender_id]
+        user_ids = [int(v) for v in (getattr(action, "users", None) or []) if int(v or 0) > 0]
+    elif action_name in {"MessageActionChatJoinedByRequest", "MessageActionChatJoinedByLink"}:
+        sender_id = int(getattr(getattr(message, "from_id", None), "user_id", 0) or 0)
+        user_ids = [sender_id] if sender_id > 0 else []
     else:
         return
-
     if not user_ids:
+        _ma_log("skip", customer_id, chat_id, reason="no_user_ids", action=action_name)
         return
-
-    # Resolve the group once. User profile lookups are deliberately omitted:
-    # Telegram's action already supplies stable numeric IDs, and ID-based
-    # mentions work without usernames or access hashes.
     entity = await client.get_entity(peer)
-    users = [
-        {
-            "id": int(user_id),
-            "username": "",
-            "first_name": "کاربر",
-            "last_name": "",
-        }
-        for user_id in user_ids
-    ]
-
-    # If Telegram did not resolve a profile from the session cache, look up
-    # only the missing IDs in this group's participant list. This supplies the
-    # real first/last name for users without a public @username; the renderer
-    # turns that name into a clickable tg://user?id= mention.
-    unresolved_ids = {
-        int(user["id"])
-        for user in users
-        if str(user.get("first_name") or "").strip() in {"", "کاربر"}
-    }
-    if unresolved_ids:
-        try:
-            async for participant in client.iter_participants(entity, limit=1000):
-                participant_id = int(getattr(participant, "id", 0) or 0)
-                if participant_id not in unresolved_ids:
-                    continue
-                for user in users:
-                    if int(user["id"]) == participant_id:
-                        user["first_name"] = str(
-                            getattr(participant, "first_name", None) or "کاربر"
-                        )
-                        user["last_name"] = str(
-                            getattr(participant, "last_name", None) or ""
-                        )
-                        user["username"] = str(
-                            getattr(participant, "username", None) or ""
-                        )
-                        break
-                unresolved_ids.discard(participant_id)
-                if not unresolved_ids:
-                    break
-        except Exception as exc:
-            print(
-                f"Member automation name lookup failed for "
-                f"{customer_key(customer_id)} chat={chat_id}: {type(exc).__name__}"
-            )
-
-    if not users:
-        return
-
+    # Profiles already carried by the update are free; otherwise ID mention.
+    profiles = {}
+    for u in (getattr(update, "users", None) or []):
+        uid = int(getattr(u, "id", 0) or 0)
+        if uid: profiles[uid] = u
+    users = [profiles.get(uid) or {"id": uid, "username": "", "first_name": "کاربر", "last_name": ""}
+             for uid in user_ids]
     class RawMemberJoinEvent:
-        user_joined = True
-        user_added = True
-
+        user_joined = True; user_added = True
         def __init__(self):
-            self.chat_id = chat_id
-            self.message = message
-            self.users = users
-
-        async def get_chat(self):
-            return entity
-
-    print(
-        f"Member automation raw join detected for {customer_key(customer_id)} "
-        f"chat={chat_id} action={action_name} users={len(users)}"
-    )
+            self.chat_id = chat_id; self.message = message; self.users = users
+        async def get_chat(self): return entity
+    _ma_log("received", customer_id, chat_id, action=action_name, users=len(users))
     await handle_member_automation_chat_action(RawMemberJoinEvent(), customer_id)
-
 
 async def handle_member_automation_raw_update_safe(update, customer_id: str):
     try:
@@ -6926,11 +6868,7 @@ async def handle_member_automation_raw_update_safe(update, customer_id: str):
     except Exception as exc:
         if definitive_session_failure(exc):
             await invalidate_customer_session(customer_id, exc)
-        print(
-            f"Member automation join-request handler failed for "
-            f"{customer_key(customer_id)}: {type(exc).__name__}: {exc}"
-        )
-
+        print(f"Member automation raw handler failed for {customer_key(customer_id)}: {type(exc).__name__}: {exc}", flush=True)
 
 async def handle_member_automation_event_safe(event, customer_id: str):
     try:
@@ -6938,10 +6876,7 @@ async def handle_member_automation_event_safe(event, customer_id: str):
     except Exception as exc:
         if definitive_session_failure(exc):
             await invalidate_customer_session(customer_id, exc)
-        print(
-            f"Member automation event failed for {customer_key(customer_id)}: "
-            f"{type(exc).__name__}: {exc}"
-        )
+        print(f"Member automation event failed for {customer_key(customer_id)}: {type(exc).__name__}: {exc}", flush=True)
 
 
 async def self_features_text(user_id: int):
@@ -10576,6 +10511,7 @@ async def main():
             tasks.append(asyncio.create_task(clock_loop()))
             tasks.append(asyncio.create_task(presence_loop()))
             tasks.append(asyncio.create_task(session_supervisor_loop()))
+            tasks.append(asyncio.create_task(member_automation_outbox_loop()))
             tasks.append(asyncio.create_task(bot_presence_loop()))
             if call_presence_controller is not None:
                 tasks.append(asyncio.create_task(call_presence_controller.run_forever()))
