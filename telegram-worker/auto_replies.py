@@ -14,6 +14,16 @@ MAX_TRIGGER_LENGTH = 100
 MAX_REPLY_LENGTH = 4000
 DEFAULT_COOLDOWN_SECONDS = 24 * 60 * 60
 
+# Excluded only from automatic replies; other SALF1 handlers remain unaffected.
+AUTO_REPLY_EXCLUDED_SENDER_IDS = frozenset({8820154161})
+
+
+def is_auto_reply_excluded_sender(sender_id: int) -> bool:
+    try:
+        return int(sender_id) in AUTO_REPLY_EXCLUDED_SENDER_IDS
+    except (TypeError, ValueError):
+        return False
+
 
 def normalize_auto_reply_text(value: str) -> str:
     """Normalize Persian/Arabic variants and whitespace without losing words."""
@@ -233,7 +243,8 @@ async def claim_auto_reply(pool: Any, customer_id: int, chat_id: int,
                            sender_id: int, message_id: int, message_text: str) -> dict | None:
     """Claim a reply once per sender/rule/daily 06:00 Asia/Tehran window, atomically."""
     normalized = normalize_auto_reply_text(message_text)
-    if not normalized or normalized.startswith("/") or not message_id or not sender_id:
+    if (not normalized or normalized.startswith("/") or not message_id or not sender_id
+            or is_auto_reply_excluded_sender(sender_id)):
         return None
 
     async with pool.acquire() as conn:

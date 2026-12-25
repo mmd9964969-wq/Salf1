@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from auto_replies import (
     DEFAULT_COOLDOWN_SECONDS,
+    is_auto_reply_excluded_sender,
     claim_auto_reply,
     matches_auto_reply,
     normalize_auto_reply_text,
@@ -91,6 +92,15 @@ class _FakePool:
 
     def acquire(self):
         return _AsyncContext(self.connection)
+
+
+class AutoReplyExclusionTests(unittest.TestCase):
+    def test_requested_sender_is_excluded(self):
+        self.assertTrue(is_auto_reply_excluded_sender(8820154161))
+        self.assertTrue(is_auto_reply_excluded_sender("8820154161"))
+
+    def test_other_senders_are_not_excluded(self):
+        self.assertFalse(is_auto_reply_excluded_sender(123456789))
 
 
 class AutoReplyNormalizationTests(unittest.TestCase):
