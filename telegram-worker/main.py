@@ -8218,7 +8218,7 @@ async def process_callback(callback_query: dict):
     message_id = int(message.get("message_id", 0))
     _spawn_callback_task(bot_answer_callback(callback_id))
     # Panel session persistence is intentionally kept off the button-response path.
-    if data in PANEL_CALLBACKS or data.startswith(("call_groups:", "call_select:")):
+    if data in PANEL_CALLBACKS or data == "member_automation" or data.startswith(("call_groups:", "call_select:", "ma_groups:", "ma_group:", "ma_toggle:", "ma_welcome_toggle:", "ma_pin_toggle:", "ma_edit_welcome:", "ma_edit_pin:")):
         _spawn_callback_task(
             panel_session_touch_callback(user_id, chat_id, message_id, data)
         )
