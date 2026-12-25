@@ -3938,7 +3938,8 @@ def attach_events(client: TelegramClient, customer_id: str):
             )
             traceback.print_exc()
 
-    client.add_event_handler(handler, events.NewMessage(incoming=True, outgoing=True))    client.add_event_handler(
+    client.add_event_handler(handler, events.NewMessage(incoming=True, outgoing=True))
+    client.add_event_handler(
         lambda event: _spawn_callback_task(
             handle_member_automation_event_safe(event, customer_id)
         ),
