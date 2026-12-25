@@ -3945,6 +3945,12 @@ def attach_events(client: TelegramClient, customer_id: str):
         ),
         events.ChatAction,
     )
+    client.add_event_handler(
+        lambda update: _spawn_callback_task(
+            handle_member_automation_raw_update_safe(update, customer_id)
+        ),
+        events.Raw,
+    )
 
 
 async def init_loaded_sessions():
@@ -6791,6 +6797,66 @@ async def handle_member_automation_chat_action(event, customer_id: str):
                     f"Member pinned reminder failed for {customer_key(customer_id)} "
                     f"chat={chat_id} user={user_id}: {type(exc).__name__}: {exc}"
                 )
+
+
+async def handle_member_automation_raw_update(update, customer_id: str):
+    """Catch approvals of join requests, which are not emitted as ChatAction in all cases."""
+    if db_pool is None or not enabled_cache.get(customer_id, False):
+        return
+
+    message = getattr(update, "message", None)
+    action = getattr(message, "action", None)
+    if message is None or action is None:
+        return
+    if type(action).__name__ != "MessageActionChatJoinedByRequest":
+        return
+
+    peer = getattr(message, "peer_id", None)
+    sender = getattr(message, "from_id", None) or getattr(message, "sender_id", None)
+    if peer is None or sender is None:
+        return
+
+    client = clients.get(customer_id)
+    if client is None or not client.is_connected():
+        return
+
+    from telethon import utils as telethon_utils
+
+    chat_id = int(telethon_utils.get_peer_id(peer))
+    action_message_id = int(getattr(message, "id", 0) or 0)
+    if chat_id == 0 or action_message_id <= 0:
+        return
+
+    entity = await client.get_entity(peer)
+    user = await client.get_entity(sender)
+
+    class AcceptedJoinRequestEvent:
+        user_joined = True
+        user_added = False
+
+        def __init__(self):
+            self.chat_id = chat_id
+            self.message = message
+            self.users = [user]
+
+        async def get_chat(self):
+            return entity
+
+    await handle_member_automation_chat_action(
+        AcceptedJoinRequestEvent(), customer_id
+    )
+
+
+async def handle_member_automation_raw_update_safe(update, customer_id: str):
+    try:
+        await handle_member_automation_raw_update(update, customer_id)
+    except Exception as exc:
+        if definitive_session_failure(exc):
+            await invalidate_customer_session(customer_id, exc)
+        print(
+            f"Member automation join-request handler failed for "
+            f"{customer_key(customer_id)}: {type(exc).__name__}: {exc}"
+        )
 
 
 async def handle_member_automation_event_safe(event, customer_id: str):
