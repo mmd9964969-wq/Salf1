@@ -6996,11 +6996,13 @@ async def handle_member_automation_raw_update(update, customer_id: str):
 
 _member_reconcile_locks: dict = {}
 MEMBER_RECONCILE_WINDOW_SECONDS = 3 * 60 * 60
-MEMBER_RECONCILE_SCAN_LIMIT = 150
+MEMBER_RECONCILE_SCAN_LIMIT = 200
+MEMBER_RECONCILE_DEEP_SCAN_LIMIT = 1000
 
 
 async def member_automation_reconcile_chat(customer_id: str, chat_id: int,
-                                           reason: str = "periodic"):
+                                           reason: str = "periodic",
+                                           scan_limit: int = MEMBER_RECONCILE_SCAN_LIMIT):
     """Recover welcomes whose live join update was missed.
 
     Scans recent history of one enabled group for join service messages
@@ -7034,7 +7036,7 @@ async def member_automation_reconcile_chat(customer_id: str, chat_id: int,
         now = datetime.now(timezone.utc)
         joins = []  # (action_message_id, message, [user_ids])
         async for msg in client.iter_messages(
-                entity, limit=MEMBER_RECONCILE_SCAN_LIMIT):
+                entity, limit=int(scan_limit)):
             msg_date = getattr(msg, "date", None)
             if msg_date is not None and not join_message_is_recent(
                     msg_date, now, MEMBER_RECONCILE_WINDOW_SECONDS):
@@ -7096,6 +7098,7 @@ async def member_automation_reconcile_chat_later(customer_id, chat_id, reason):
 async def member_automation_reconcile_loop():
     """Permanent safety net: no accepted join is ever lost again."""
     await asyncio.sleep(25)  # let sessions finish loading
+    deep_scan = True  # first pass recovers joins missed before this deploy
     while True:
         try:
             if db_pool is not None:
@@ -7106,7 +7109,10 @@ async def member_automation_reconcile_loop():
                         continue
                     try:
                         await member_automation_reconcile_chat(
-                            customer_id, int(row["chat_id"]), "periodic")
+                            customer_id, int(row["chat_id"]),
+                            "startup_deep" if deep_scan else "periodic",
+                            MEMBER_RECONCILE_DEEP_SCAN_LIMIT if deep_scan
+                            else MEMBER_RECONCILE_SCAN_LIMIT)
                     except FloodWaitError as exc:
                         delay = max(30, int(getattr(exc, "seconds", 60) or 60))
                         print(f"Member automation reconcile FloodWait {delay}s",
@@ -7118,6 +7124,7 @@ async def member_automation_reconcile_loop():
         except Exception as exc:
             print(f"Member automation reconcile loop error: "
                   f"{type(exc).__name__}: {exc}", flush=True)
+        deep_scan = False
         await asyncio.sleep(60)
 
 
