@@ -46,6 +46,24 @@ from member_automation import (
     MEMBER_RECONCILE_WINDOW_SECONDS,
 )
 from call_presence import CallPresenceController, format_duration
+from timed_media import (
+    build_caption as timed_media_caption,
+    claim_due_timed_media_jobs,
+    claim_timed_media_job,
+    delete_timed_media_data,
+    detect_timed_media,
+    enqueue_timed_media_job,
+    get_timed_media_settings,
+    init_timed_media_tables,
+    mark_timed_media_retry,
+    mark_timed_media_sent,
+    parse_command as parse_timed_media_command,
+    save_timed_media_settings,
+    scope_allows as timed_media_scope_allows,
+    settings_text as timed_media_settings_text,
+    status_text as timed_media_status_text,
+    timed_media_stats,
+)
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
@@ -470,6 +488,9 @@ account_health_cache_at: dict[str, float] = {}
 callback_background_tasks: set[asyncio.Task] = set()
 ACCOUNT_HEALTH_CACHE_TTL_SECONDS = 8.0
 session_runtime_lock_connections: dict[str, object] = {}
+timed_media_semaphore = asyncio.Semaphore(3)
+_timed_media_wakeup = asyncio.Event()
+_timed_media_delete_pending: set[str] = set()
 
 
 def _spawn_callback_task(coro):
@@ -3443,6 +3464,278 @@ async def handle_sticker_command(event, customer_id: str):
     except Exception as exc:
         print(f"Sticker send failed for {customer_key(customer_id)}: {type(exc).__name__}")
         await report("استیکر ساخته شد، اما ارسال آن ناموفق بود. کمی بعد دوباره تلاش کن.",source_id)
+# ---------------------------------------------------------------------------
+# Timed / view-once media saving.
+# Commands answer only in the account's own Saved Messages. Timed media is
+# downloaded immediately on arrival (before the owner opens it) and a normal
+# copy goes to that same account's Saved Messages -- nowhere else.
+# ---------------------------------------------------------------------------
+
+def _tm_log(kind, customer_id, chat_id=0, message_id=0, **extra):
+    print({"type": f"timed_media.{kind}", "customer": customer_key(str(customer_id)),
+           "chat_id": int(chat_id or 0), "message_id": int(message_id or 0), **extra},
+          flush=True)
+
+
+def _tm_chat_type(event, customer_id: str) -> str:
+    chat_id = getattr(event, "chat_id", None)
+    if chat_id is not None and int(chat_id) == int(customer_id):
+        return "saved"
+    if getattr(event, "is_private", False):
+        return "private"
+    if getattr(event, "is_group", False):
+        return "group"
+    if getattr(event, "is_channel", False):
+        return "channel"
+    return "other"
+
+
+async def _tm_send_saved(client, text: str):
+    return await client.send_message("me", text, parse_mode="html", link_preview=False)
+
+
+async def handle_timed_media_command(event, customer_id: str, text: str) -> bool:
+    """Official timed-media commands; Saved Messages of the owner only."""
+    action = parse_timed_media_command(text)
+    if action is None:
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    if not getattr(event, "out", False) and not (
+            sender_id is not None and int(sender_id) == int(customer_id)):
+        return False
+    # Silent everywhere else: other chats must not learn the feature exists.
+    if _tm_chat_type(event, customer_id) != "saved":
+        return True
+    client = clients.get(str(customer_id))
+    if client is None or db_pool is None:
+        return True
+    settings = await get_timed_media_settings(db_pool, int(customer_id))
+    if action == "status":
+        stats = await timed_media_stats(db_pool, int(customer_id))
+        await _tm_send_saved(client, timed_media_status_text(settings, stats))
+    elif action == "settings":
+        await _tm_send_saved(client, timed_media_settings_text(settings))
+    elif action == "enable":
+        settings["enabled"] = True
+        await save_timed_media_settings(db_pool, int(customer_id), settings)
+        await _tm_send_saved(client,
+            "<b>ذخیره رسانه تایم‌دار فعال شد.</b>\n\n"
+            "از این پس عکس و فیلم و پیام صوتی و پیام ویدیویی تایم‌دار "
+            "در پیام‌های ذخیره‌شده نگه داشته می‌شود.")
+    elif action == "disable":
+        settings["enabled"] = False
+        await save_timed_media_settings(db_pool, int(customer_id), settings)
+        await _tm_send_saved(client,
+            "<b>ذخیره رسانه تایم‌دار غیرفعال شد.</b>\n\n"
+            "رسانه تایم‌دار تازه‌ای ذخیره نمی‌شود. "
+            "نسخه‌های قبلی پیام‌های ذخیره‌شده حذف نمی‌شوند.")
+    elif action in {"scope_all", "scope_private"}:
+        settings["scope"] = "all" if action == "scope_all" else "private"
+        await save_timed_media_settings(db_pool, int(customer_id), settings)
+        await _tm_send_saved(client, timed_media_settings_text(settings))
+    elif action == "delete_ask":
+        _timed_media_delete_pending.add(str(customer_id))
+        await _tm_send_saved(client,
+            "<b>حذف داده ذخیره رسانه تایم‌دار</b>\n\n"
+            "فقط تنظیم و آمار و صف این قابلیت پاک می‌شود. "
+            "نسخه‌های موجود در پیام‌های ذخیره‌شده حذف نمی‌شوند.\n\n"
+            "برای تأیید بنویسید.\n"
+            "تأیید حذف داده ذخیره رسانه تایم‌دار")
+    elif action == "delete_confirm":
+        if str(customer_id) in _timed_media_delete_pending:
+            _timed_media_delete_pending.discard(str(customer_id))
+            await delete_timed_media_data(db_pool, int(customer_id))
+            await _tm_send_saved(client,
+                "<b>داده ذخیره رسانه تایم‌دار حذف شد.</b>\n\n"
+                "قابلیت خاموش شد. نسخه‌های پیام‌های ذخیره‌شده دست نخورده ماندند.")
+        else:
+            await _tm_send_saved(client,
+                "<b>حذف داده ذخیره رسانه تایم‌دار</b>\n\n"
+                "نخست بنویسید.\nحذف داده ذخیره رسانه تایم‌دار")
+    _tm_log("command", customer_id, action=action)
+    return True
+
+
+async def _tm_process_job(job, message=None):
+    customer_id = str(job["customer_id"])
+    chat_id = int(job["chat_id"]); message_id = int(job["message_id"])
+    local_path = job.get("local_path")
+    try:
+        async with timed_media_semaphore:
+            client = clients.get(customer_id)
+            if client is None or not client.is_connected():
+                raise ConnectionError("client_disconnected")
+            if not local_path or not os.path.isfile(local_path):
+                local_path = None
+                if message is None:
+                    message = await client.get_messages(chat_id, ids=message_id)
+                if message is None or detect_timed_media(message) is None:
+                    raise LookupError("timed_media_unavailable")
+                import tempfile
+                tmp_dir = tempfile.mkdtemp(prefix="salf1-timed-media-")
+                downloaded = await client.download_media(
+                    message, file=os.path.join(tmp_dir, "media"))
+                if not downloaded or not os.path.isfile(str(downloaded)):
+                    raise LookupError("timed_media_download_failed")
+                local_path = str(downloaded)
+            received = job.get("received_at")
+            received_time = ""
+            if received is not None:
+                try:
+                    received_time = received.astimezone(
+                        ZoneInfo("Asia/Tehran")).strftime("%H:%M")
+                except Exception:
+                    received_time = ""
+            caption = timed_media_caption(job, received_time)
+            kind = str(job.get("media_kind") or "document")
+            options = {"caption": caption, "parse_mode": "html"}
+            if kind == "voice":
+                options["voice_note"] = True
+            elif kind == "video_note":
+                options["video_note"] = True
+            elif kind == "video":
+                options["supports_streaming"] = True
+            try:
+                sent = await client.send_file("me", local_path, **options)
+            except FloodWaitError:
+                raise
+            except Exception:
+                # Keep the content even if the original type is rejected.
+                sent = await client.send_file(
+                    "me", local_path, caption=caption, parse_mode="html",
+                    force_document=True)
+            original = str(job.get("original_caption") or "").strip()
+            if original and len(caption) + len(original) + 2 > 950:
+                await client.send_message("me", original, link_preview=False)
+            await mark_timed_media_sent(db_pool, job, getattr(sent, "id", 0))
+            _tm_log("sent", customer_id, chat_id, message_id, kind=kind,
+                    sent_message_id=int(getattr(sent, "id", 0) or 0))
+    except FloodWaitError as exc:
+        delay = max(1, int(getattr(exc, "seconds", 30) or 30))
+        status = await mark_timed_media_retry(
+            db_pool, job, f"FloodWait {delay}s", delay, local_path)
+        _tm_log("retry", customer_id, chat_id, message_id,
+                reason="flood_wait", delay=delay, status=status)
+        _timed_media_wakeup.set()
+        return
+    except Exception as exc:
+        attempts = int(job.get("attempts") or 1)
+        # An expired/unavailable original can never come back; fail it
+        # honestly instead of retrying a dead message. A downloaded file
+        # is kept for send retries.
+        permanent = isinstance(exc, LookupError) and not local_path
+        delay = min(300, 2 ** min(attempts, 8))
+        try:
+            status = await mark_timed_media_retry(
+                db_pool, job, f"{type(exc).__name__}: {exc}", delay, local_path,
+                max_attempts=1 if permanent else 5)
+        except Exception:
+            status = "pending"
+        _tm_log("failed" if status == "failed" else "retry", customer_id,
+                chat_id, message_id, reason=type(exc).__name__, status=status)
+        if status == "failed":
+            settings = await get_timed_media_settings(db_pool, int(customer_id))
+            client = clients.get(customer_id)
+            if settings.get("error_notify") and client is not None \
+                    and client.is_connected():
+                try:
+                    await _tm_send_saved(client,
+                        "<b>ذخیره رسانه تایم‌دار انجام نشد.</b>\n\n"
+                        "رسانه پیش از پایان دریافت در دسترس نبود. "
+                        "نسخه‌ای ساخته نشد.")
+                except Exception:
+                    pass
+        else:
+            _timed_media_wakeup.set()
+        return
+    # Success: the temporary server copy never stays behind.
+    if local_path:
+        try:
+            os.remove(local_path)
+            os.rmdir(os.path.dirname(local_path))
+        except OSError:
+            pass
+
+
+async def handle_timed_media_event(event, customer_id: str) -> bool:
+    """Queue + immediately save one timed media message. True if handled."""
+    message = getattr(event, "message", None)
+    detected = detect_timed_media(message)
+    if detected is None or db_pool is None:
+        return False
+    if not enabled_cache.get(customer_id, False):
+        return False
+    chat_type = _tm_chat_type(event, customer_id)
+    settings = await get_timed_media_settings(db_pool, int(customer_id))
+    if not settings.get("enabled"):
+        return False
+    if getattr(event, "out", False) and not settings.get("include_own"):
+        return False
+    if not timed_media_scope_allows(str(settings.get("scope") or "all"), chat_type):
+        return False
+    sender = None
+    try:
+        sender = await event.get_sender()
+    except Exception:
+        sender = None
+    chat = getattr(event, "chat", None)
+    chat_title = (
+        getattr(chat, "title", None) or getattr(chat, "first_name", None)
+        or (("@" + chat.username) if getattr(chat, "username", None) else "")
+        or "")
+    sender_name = " ".join(
+        part for part in (getattr(sender, "first_name", None),
+                          getattr(sender, "last_name", None)) if part).strip()
+    if not sender_name:
+        sender_name = str(getattr(sender, "title", "") or "")
+    job = {
+        "customer_id": int(customer_id),
+        "chat_id": int(getattr(event, "chat_id", 0) or 0),
+        "message_id": int(getattr(message, "id", 0) or 0),
+        "sender_id": int(getattr(event, "sender_id", 0) or 0) or None,
+        "sender_username": getattr(sender, "username", None),
+        "sender_name": sender_name or None,
+        "sender_ref": getattr(sender, "ref", None),
+        "chat_title": chat_title,
+        "chat_type": chat_type,
+        "media_kind": detected["kind"],
+        "ttl_seconds": detected["ttl_seconds"],
+        "grouped_id": getattr(message, "grouped_id", None),
+        "original_caption": (getattr(message, "message", None) or None),
+    }
+    if not job["chat_id"] or not job["message_id"]:
+        return False
+    queued = await enqueue_timed_media_job(db_pool, job)
+    _tm_log("received" if queued else "duplicate", customer_id,
+            job["chat_id"], job["message_id"], kind=detected["kind"],
+            ttl=detected["ttl_seconds"])
+    if queued:
+        claimed = await claim_timed_media_job(
+            db_pool, job["customer_id"], job["chat_id"], job["message_id"])
+        if claimed is not None:
+            _spawn_callback_task(_tm_process_job(claimed, message))
+        else:
+            _timed_media_wakeup.set()
+    return True
+
+
+async def timed_media_loop():
+    while True:
+        try:
+            if db_pool is not None:
+                rows = await claim_due_timed_media_jobs(db_pool, 10)
+                if rows:
+                    await asyncio.gather(*(_tm_process_job(r) for r in rows))
+                    continue
+        except Exception as exc:
+            print(f"Timed media loop error: {type(exc).__name__}: {exc}", flush=True)
+        try:
+            await asyncio.wait_for(_timed_media_wakeup.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+        _timed_media_wakeup.clear()
+
+
 async def handle_self_command(event, customer_id: str, text: str):
     # Self-account commands are intentionally slashless.
     if text.lstrip().startswith("/"):
@@ -3866,8 +4159,20 @@ async def handle_self_command(event, customer_id: str, text: str):
 
 
 async def message_event(event, customer_id: str):
+    # Timed/view-once media first: it usually has no text and expires fast,
+    # so it must never wait behind text-command handling.
+    try:
+        if await handle_timed_media_event(event, customer_id):
+            return
+    except Exception as exc:
+        print(f"Timed media event failed for {customer_key(customer_id)}: "
+              f"{type(exc).__name__}: {exc}", flush=True)
+
     text = (event.raw_text or "").strip()
     if not text:
+        return
+
+    if await handle_timed_media_command(event, customer_id, text):
         return
 
     if await handle_self_command(event, customer_id, text):
@@ -10861,6 +11166,14 @@ async def main():
                     f"WARNING: member automation feature unavailable: "
                     f"{type(exc).__name__}: {exc}"
                 )
+            try:
+                await init_timed_media_tables(db_pool)
+                print("Salf1 timed media schema ready.")
+            except Exception as exc:
+                print(
+                    f"WARNING: timed media feature unavailable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
             await init_presence_runtime_state_table()
             await presence_restore_runtime_state()
             await ensure_admin_ledger_table()
@@ -10912,6 +11225,7 @@ async def main():
             tasks.append(asyncio.create_task(session_supervisor_loop()))
             tasks.append(asyncio.create_task(member_automation_outbox_loop()))
             tasks.append(asyncio.create_task(member_automation_reconcile_loop()))
+            tasks.append(asyncio.create_task(timed_media_loop()))
             tasks.append(asyncio.create_task(bot_presence_loop()))
             if call_presence_controller is not None:
                 tasks.append(asyncio.create_task(call_presence_controller.run_forever()))
