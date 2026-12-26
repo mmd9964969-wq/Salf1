@@ -14,7 +14,7 @@ import time
 
 import asyncpg
 from aiohttp import ClientSession, ClientTimeout, web
-from telethon import TelegramClient, events, functions
+from telethon import Button, TelegramClient, events, functions
 from telethon.sessions import MemorySession, StringSession
 from telethon.tl.types import MessageEntityCustomEmoji, SendMessageTypingAction, SendMessageCancelAction
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -46,6 +46,13 @@ from member_automation import (
     MEMBER_RECONCILE_WINDOW_SECONDS,
 )
 from call_presence import CallPresenceController, format_duration
+from panel_entry import (
+    panel_bot_username,
+    panel_deep_link,
+    panel_redirect_markup,
+    panel_redirect_text,
+    unified_panel_markup,
+)
 from timed_media import (
     build_caption as timed_media_caption,
     claim_due_timed_media_jobs,
@@ -1081,7 +1088,7 @@ async def check_bot_presence(customer_id: str, force: bool = False) -> dict:
             me_cache[customer_id] = int(me.id)
             await update_account_state(customer_id, True)
 
-            target_username = bot_username or "Pers3anSelfBot"
+            target_username = panel_bot_username(bot_username)
             entity = await client.get_entity("@" + target_username.lstrip("@"))
             entity_id = int(getattr(entity, "id", 0) or 0)
             is_bot = bool(getattr(entity, "bot", False))
@@ -1101,7 +1108,7 @@ async def check_bot_presence(customer_id: str, force: bool = False) -> dict:
 
             # Probe 2: the Bot API can address this exact account. Together
             # these probes separate a valid Telegram Session from an actually
-            # usable @Pers3anSelfBot relationship.
+            # usable @FarvahrSelfBot relationship.
             if BOT_TOKEN and http_session is not None:
                 bot_chat = await bot_api(
                     "getChat",
@@ -2824,7 +2831,7 @@ def normalize_text(value: str) -> str:
 # پنل has two legitimate entry paths:
 # 1) The connected self-account can issue it in ANY Telegram location. The
 #    panel must open at that exact destination.
-# 2) A user can issue it inside @Pers3anSelfBot. The bot opens the panel in
+# 2) A user can issue it inside @FarvahrSelfBot. The bot opens the panel in
 #    that same bot chat.
 #
 # The bot must never reinterpret a self-account پنل as its own command when
@@ -3139,12 +3146,11 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
     Delivery order:
       1) Bot API -> destination directly. This is the preferred path because
          the bot owns the message and its callbacks remain editable.
-      2) If the bot cannot write to that location, Bot API creates the
-         canonical panel in the owner's bot PV and the self account forwards
-         it to the exact original destination.
-
-    The fallback source is intentionally retained. There is no automatic
-    deletion anymore.
+      2) If the bot cannot write to that location (private chat with
+         someone else, a group the bot is not in, Saved Messages, a
+         channel), the self account rewrites its own «پنل» message into a
+         notice that the panel opens through @FarvahrSelfBot, with a
+         button deep-linking to the panel. Never stay silent.
     """
     if not is_owner:
         return False
@@ -3213,7 +3219,7 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
             return False
 
     chat_type = _panel_chat_type(event, owner_id)
-    # In the private chat with @Pers3anSelfBot, Telegram represents the
+    # In the private chat with @FarvahrSelfBot, Telegram represents the
     # destination from the self account's perspective as the bot's user ID.
     # Bot API cannot send to another bot, so route the panel to the owner ID;
     # that is the actual user recipient of this bot conversation.
@@ -3271,36 +3277,60 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
                     f"{type(exc).__name__}: {exc}"
                 )
 
-        if not BOT_TOKEN or http_session is None:
-            await command_audit(
-                customer_id,
-                PANEL_COMMAND_NAME,
-                "error",
-                reason="bot_api_unavailable",
-                source="self",
-                scope="ANYWHERE",
-                chat_id=destination_id,
-                chat_type=chat_type,
-                message_id=message_id,
-            )
-            return False
-
-        # No cross-chat fallback: if the bot cannot send the panel to the
-        # original destination, that destination is unsupported for this
-        # command. Never open or stage the panel in the main bot chat.
+        # The bot cannot post the panel here. Rewrite the owner's own
+        # «پنل» message into the @FarvahrSelfBot notice instead of
+        # staying silent, so the command always answers wherever it
+        # was written.
+        redirect_text = panel_redirect_text(bot_username)
+        redirect_button = Button.url(
+            "› باز کردن پنل", panel_deep_link(bot_username)
+        )
+        entity = getattr(event, "chat", None) or destination_id
+        delivered = False
+        if message_id:
+            try:
+                await client.edit_message(
+                    entity,
+                    message_id,
+                    rich_message_html(redirect_text),
+                    buttons=redirect_button,
+                    parse_mode="html",
+                )
+                delivered = True
+            except Exception as exc:
+                print(
+                    f"Panel redirect edit failed for "
+                    f"{customer_key(customer_id)} destination={destination_id}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        if not delivered:
+            try:
+                await client.send_message(
+                    entity,
+                    rich_message_html(redirect_text),
+                    buttons=redirect_button,
+                    parse_mode="html",
+                )
+                delivered = True
+            except Exception as exc:
+                print(
+                    f"Panel redirect send failed for "
+                    f"{customer_key(customer_id)} destination={destination_id}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
         await command_audit(
             customer_id,
             PANEL_COMMAND_NAME,
-            "ignored",
-            reason="destination_not_supported_or_bot_no_access",
+            "executed" if delivered else "error",
+            reason="" if delivered else "redirect_delivery_failed",
             source="self",
-            scope="SUPPORTED_DESTINATIONS",
+            scope="ANYWHERE",
             chat_id=destination_id,
             chat_type=chat_type,
             message_id=message_id,
-            delivery="not_delivered",
+            delivery="self_redirect_bot" if delivered else "not_delivered",
         )
-        return False
+        return delivered
 
 async def self_respond(event, text: str, **kwargs):
     return await event.respond(rich_message_html(text), **kwargs)
@@ -4309,21 +4339,8 @@ async def init_loaded_sessions():
 
 
 def main_menu_markup():
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "‹ مدیریت سلف", "callback_data": "manage"},
-                {"text": "‹ الماس رایگان", "callback_data": "referral"},
-            ],
-            [
-                {"text": "‹ کانال رسمی", "callback_data": "channel"},
-                {"text": "‹ پشتیبانی", "callback_data": "support"},
-            ],
-            [
-                {"text": "‹ شاپ جم", "callback_data": "shop"},
-            ],
-        ]
-    }
+    # The main menu and the panel are one and the same screen.
+    return salf_panel_markup()
 
 def support_markup():
     rows = []
@@ -4601,37 +4618,10 @@ def trial_remaining_text(row) -> str:
     return f"{minutes} دقیقه"
 
 
-async def mini_main_text(user_id: int, user_first_name: str | None):
-    row, health = await asyncio.gather(
-        db_user(str(user_id)),
-        account_health_snapshot(str(user_id), force=False),
-    )
-    name = html.escape(user_first_name or (str(row["first_name"]) if row else "کاربر"))
-    connected = bool(health.get("account_connected"))
-    enabled = bool(row["salf_enabled"]) if row else False
-    unlimited = bool(row["unlimited"]) if row and "unlimited" in row.keys() else await is_owner_account(str(user_id), health.get("username"))
-    balance = int(row["tron_balance"]) if row else 0
-    return f"""
-<b>Sᴀʟғ1 · Cᴏᴍᴍᴀɴᴅ Cᴇɴᴛᴇʀ</b>
-
-خـوش اومـدی <b>[ {name} ]</b> مـحتـرم.
-
-اکانت : {"متصل" if connected else "متصل نیست"}
-بات : {"حاضر" if health.get("bot_presence") == "present" else "در حال بررسی" if health.get("bot_presence") == "unknown" else "حاضر نیست"}
-سلف : {"فعال" if enabled else "خاموش"}
-پلن : {"∞ نامحدود" if unlimited else "رایگان"}
-تست رایگان : {"∞" if unlimited else trial_remaining_text(row)}
-موجودی : {"∞" if unlimited else f"{balance:,} جم ترون"}
-مصرف فعال : {"∞ / بدون کسر" if unlimited else "1 جم ترون در دقیقه"}
-
-[[RICH_DIVIDER]]
-
-◈ وضـعیـت سـرویـس
-
-پنل مستقل از اعتبار مصرفی سلف است و حتی در حالت «سلف خاموش» در دسترس می‌ماند.
-"""
-
-
+async def mini_main_text(user_id: int, user_first_name: str | None = None):
+    # The main menu is the panel: /start and the home callback show the
+    # exact same screen as the «پنل» command.
+    return await salf_panel_text(user_id)
 async def mini_manage_text(user_id: int):
     row, health = await asyncio.gather(
         db_user(str(user_id)),
@@ -8343,15 +8333,10 @@ def custom_emoji_button(text: str, callback_data: str, emoji_key: str | None = N
 
 
 def salf_panel_markup():
-    return {"inline_keyboard": [
-        [custom_emoji_button("› حساب کاربری", "panel_account", "account"),
-         custom_emoji_button("› تنظیمات سلف", "panel_self", "self")],
-        [custom_emoji_button("› اتوماسیون", "panel_automation", "automation"),
-         custom_emoji_button("› محافظت", "panel_protection", "protection")],
-        [custom_emoji_button("› ابزارها", "panel_tools", "tools"),
-         custom_emoji_button("› سیستم", "panel_system", "system")],
-        [{"text":"‹ بازگشت","callback_data":"home"}],
-    ]}
+    # Single unified screen: panel sections plus the main-menu entries
+    # (manage, referral, shop, support, channel). No back button: this
+    # is the main menu itself.
+    return unified_panel_markup(custom_emoji_button)
 
 
 async def referral_text(user_id: int):
@@ -8531,6 +8516,8 @@ async def process_bot_message(message: dict):
 
         await ensure_bot_user(user_id, username, first_name, referrer)
         bot_states.pop(user_id, None)
+        # /start, /start panel (deep link from the redirect notice) and
+        # the main menu all open the same panel screen.
         await bot_send(chat["id"], await mini_main_text(user_id, first_name), main_menu_markup())
         return
 
@@ -8562,16 +8549,27 @@ async def process_bot_message(message: dict):
 
         chat_type = str(chat.get("type") or "").lower()
         if chat_type != "private":
+            # «پنل» outside the bot chat still answers: the panel opens
+            # through @FarvahrSelfBot, with a deep-link button.
+            if not claim_command(PANEL_COMMAND_NAME, str(user_id), int(chat["id"]), message_id):
+                return
+            result = await bot_send(
+                int(chat["id"]),
+                panel_redirect_text(bot_username),
+                panel_redirect_markup(bot_username),
+            )
+            delivered = bool(isinstance(result, dict) and result.get("ok"))
             await command_audit(
                 str(user_id),
                 PANEL_COMMAND_NAME,
-                "ignored",
-                reason="scope_denied",
+                "executed" if delivered else "error",
+                reason="" if delivered else "redirect_delivery_failed",
                 source="bot",
                 scope="BOT_PRIVATE_ONLY",
                 chat_id=int(chat["id"]),
                 chat_type=chat_type,
                 message_id=message_id,
+                delivery="bot_redirect" if delivered else "not_delivered",
             )
             return
 
@@ -10579,7 +10577,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 error_text = "اکانت متصل نیست"
             text = f"""<b>Sᴀʟғ1 · وضعیت حضور بات</b>
 
-بات : @Pers3anSelfBot
+بات : @FarvahrSelfBot
 حضور در حساب : {state_text}
 دسترسی بات : {access_text}
 آخرین بررسی : {html.escape(str(checked_at))}
@@ -10709,7 +10707,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             message_id,
             """<b>Sᴀʟғ1 · اخراج بات</b>
 
-<blockquote>با انجام این عملیات، دسترسی سلف به @Pers3anSelfBot از این اکانت قطع می‌شود. این عملیات اتصال اکانت را قطع نمی‌کند.</blockquote>""",
+<blockquote>با انجام این عملیات، دسترسی سلف به @FarvahrSelfBot از این اکانت قطع می‌شود. این عملیات اتصال اکانت را قطع نمی‌کند.</blockquote>""",
             {"inline_keyboard": [
                 [{"text": "تأیید اخراج ›", "callback_data": "account_kick_confirm"}],
                 [{"text": "‹ انصراف", "callback_data": "account_presence"}],
@@ -10737,7 +10735,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 raise RuntimeError("client_unavailable")
             if not client.is_connected():
                 await client.connect()
-            bot_entity = await client.get_entity("@Pers3anSelfBot")
+            bot_entity = await client.get_entity("@FarvahrSelfBot")
             await client(functions.contacts.BlockRequest(id=bot_entity))
             await save_bot_presence(user_id, "absent", error="bot_blocked_by_user")
             await set_salf_enabled(str(user_id), False)
