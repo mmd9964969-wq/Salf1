@@ -316,3 +316,86 @@ async def mark_member_automation_retry(pool, row, error, delay_seconds, max_atte
           and user_id=$4 and delivery_type=$5
     """, row["customer_id"], row["chat_id"], row["action_message_id"], row["user_id"], row["delivery_type"], status, str(error)[:1000], max(1, int(delay_seconds)))
     return status
+
+
+JOIN_ACTION_NAMES = frozenset({
+    "MessageActionChatAddUser",
+    "MessageActionChatJoinedByLink",
+    "MessageActionChatJoinedByRequest",
+})
+
+_PARTICIPANT_MEMBER_TYPES = frozenset({
+    "ChannelParticipant",
+    "ChannelParticipantSelf",
+    "ChannelParticipantAdmin",
+    "ChannelParticipantCreator",
+})
+_PARTICIPANT_ABSENT_TYPES = frozenset({
+    "",
+    "ChannelParticipantLeft",
+    "ChannelParticipantBanned",
+})
+
+
+def extract_join_user_ids(action_name, action_users, sender_id):
+    """User ids that joined in one service action; empty for non-joins."""
+    if action_name == "MessageActionChatAddUser":
+        return [int(v) for v in (action_users or []) if int(v or 0) > 0]
+    if action_name in {"MessageActionChatJoinedByLink",
+                       "MessageActionChatJoinedByRequest"}:
+        sender = int(sender_id or 0)
+        return [sender] if sender > 0 else []
+    return []
+
+
+def participant_update_is_join(prev_participant_name, new_participant_name):
+    """True when an UpdateChannelParticipant means the user just joined.
+
+    Covers approved join requests and invite joins even when the join
+    service message update itself is missed. Promotions of an existing
+    member (prev is already a member type) are not joins.
+    """
+    return (
+        str(new_participant_name or "") in _PARTICIPANT_MEMBER_TYPES
+        and str(prev_participant_name or "") in _PARTICIPANT_ABSENT_TYPES
+    )
+
+
+def join_message_is_recent(message_date, now, max_age_seconds):
+    if message_date is None or now is None:
+        return False
+    try:
+        age = (now - message_date).total_seconds()
+    except Exception:
+        return False
+    return -300 <= age <= max_age_seconds
+
+
+async def list_enabled_member_automation_settings(pool):
+    if pool is None:
+        return []
+    rows = await pool.fetch("""
+        select customer_id, chat_id, welcome_enabled, pin_enabled
+        from salf1_member_automation_settings
+        where enabled=true and (welcome_enabled=true or pin_enabled=true)
+        order by customer_id, chat_id
+    """)
+    return [dict(r) for r in rows]
+
+
+async def existing_member_automation_deliveries(
+        pool, customer_id, chat_id, action_message_ids):
+    """Set of (action_message_id, user_id, delivery_type) already recorded."""
+    ids = [int(v) for v in (action_message_ids or []) if int(v or 0) > 0]
+    if pool is None or not ids:
+        return set()
+    rows = await pool.fetch("""
+        select action_message_id, user_id, delivery_type
+        from salf1_member_automation_deliveries
+        where customer_id=$1 and chat_id=$2
+          and action_message_id = any($3::bigint[])
+    """, int(customer_id), int(chat_id), ids)
+    return {
+        (int(r["action_message_id"]), int(r["user_id"]), str(r["delivery_type"]))
+        for r in rows
+    }

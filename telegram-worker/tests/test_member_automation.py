@@ -146,3 +146,76 @@ class MentionRefTests(unittest.TestCase):
         rendered = render_member_automation_message(
             "سلام خوش اومدی رفیق - {username}", user, "گروه")
         self.assertIn('<a href="tg://user?id=556">کاربر</a>', rendered)
+
+
+class AcceptedJoinRecoveryTests(unittest.TestCase):
+    def test_extract_join_user_ids_all_paths(self):
+        from member_automation import extract_join_user_ids
+        self.assertEqual(
+            extract_join_user_ids("MessageActionChatAddUser", [11, 12], 99),
+            [11, 12])
+        self.assertEqual(
+            extract_join_user_ids("MessageActionChatJoinedByLink", None, 21),
+            [21])
+        # Approved join request: the joining member is the sender.
+        self.assertEqual(
+            extract_join_user_ids("MessageActionChatJoinedByRequest", None, 31),
+            [31])
+        self.assertEqual(
+            extract_join_user_ids("MessageActionChatJoinedByRequest", None, 0),
+            [])
+        self.assertEqual(
+            extract_join_user_ids("MessageActionChatDeleteUser", [41], 41), [])
+
+    def test_participant_update_join_detection(self):
+        from member_automation import participant_update_is_join
+        # Approved request / invite: absent -> member.
+        self.assertTrue(participant_update_is_join("", "ChannelParticipant"))
+        self.assertTrue(participant_update_is_join(
+            "ChannelParticipantLeft", "ChannelParticipant"))
+        self.assertTrue(participant_update_is_join(
+            "ChannelParticipantBanned", "ChannelParticipantAdmin"))
+        # Promotion of an existing member is not a join.
+        self.assertFalse(participant_update_is_join(
+            "ChannelParticipant", "ChannelParticipantAdmin"))
+        # Leaving / being banned is not a join.
+        self.assertFalse(participant_update_is_join(
+            "ChannelParticipant", "ChannelParticipantLeft"))
+        self.assertFalse(participant_update_is_join("", ""))
+
+    def test_join_message_recency_window(self):
+        from datetime import datetime, timedelta, timezone
+        from member_automation import join_message_is_recent
+        now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        self.assertTrue(join_message_is_recent(
+            now - timedelta(minutes=5), now, 3 * 3600))
+        self.assertTrue(join_message_is_recent(
+            now - timedelta(hours=2, minutes=59), now, 3 * 3600))
+        self.assertFalse(join_message_is_recent(
+            now - timedelta(hours=4), now, 3 * 3600))
+        self.assertFalse(join_message_is_recent(None, now, 3 * 3600))
+
+
+class ReconcileQueryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_existing_deliveries_and_enabled_settings(self):
+        from member_automation import (
+            existing_member_automation_deliveries,
+            list_enabled_member_automation_settings)
+
+        class Pool:
+            async def fetch(self, q, *a):
+                if "salf1_member_automation_settings" in q:
+                    return [{"customer_id": 1, "chat_id": -100,
+                             "welcome_enabled": True, "pin_enabled": False}]
+                return [{"action_message_id": 10, "user_id": 20,
+                         "delivery_type": "welcome"}]
+
+        pool = Pool()
+        rows = await list_enabled_member_automation_settings(pool)
+        self.assertEqual(rows[0]["chat_id"], -100)
+        existing = await existing_member_automation_deliveries(
+            pool, 1, -100, [10, 11])
+        self.assertEqual(existing, {(10, 20, "welcome")})
+        self.assertEqual(
+            await existing_member_automation_deliveries(pool, 1, -100, []),
+            set())

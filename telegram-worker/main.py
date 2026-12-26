@@ -33,6 +33,12 @@ from member_automation import (
     mark_member_automation_retry,
     render_member_automation_message,
     save_member_automation_settings,
+    JOIN_ACTION_NAMES,
+    extract_join_user_ids,
+    participant_update_is_join,
+    join_message_is_recent,
+    list_enabled_member_automation_settings,
+    existing_member_automation_deliveries,
 )
 from call_presence import CallPresenceController, format_duration
 from runtime_guards import (
@@ -6908,35 +6914,61 @@ async def member_automation_outbox_loop():
         _member_outbox_wakeup.clear()
 
 async def handle_member_automation_raw_update(update, customer_id: str):
-    """All join service actions; ID-based mention, never scan participants."""
-    if db_pool is None or not enabled_cache.get(customer_id, False):
+    """All join paths; ID-based mention, never scan participants.
+
+    A join must never be dropped silently: every join-shaped update is
+    logged, and anything this live path misses (sleep, disconnect, a
+    participant-only update) is recovered by the reconciliation scan.
+    """
+    update_name = type(update).__name__
+    if update_name == "UpdateChannelParticipant":
+        prev = getattr(update, "prev_participant", None)
+        new = getattr(update, "new_participant", None)
+        if participant_update_is_join(
+                type(prev).__name__ if prev is not None else "",
+                type(new).__name__ if new is not None else ""):
+            channel_id = int(getattr(update, "channel_id", 0) or 0)
+            user_id = int(getattr(update, "user_id", 0) or 0)
+            chat_id = int(f"-100{channel_id}") if channel_id > 0 else 0
+            _ma_log("received", customer_id, chat_id, user_id,
+                    action="UpdateChannelParticipant", users=1)
+            if chat_id:
+                _spawn_callback_task(
+                    member_automation_reconcile_chat_later(
+                        customer_id, chat_id, "participant_update"))
         return
     message = getattr(update, "message", None)
     action = getattr(message, "action", None)
     if message is None or action is None:
         return
     action_name = type(action).__name__
+    if action_name not in JOIN_ACTION_NAMES:
+        return
     peer = getattr(message, "peer_id", None)
-    if peer is None:
+    from telethon import utils as telethon_utils
+    chat_id = int(telethon_utils.get_peer_id(peer)) if peer is not None else 0
+    action_message_id = int(getattr(message, "id", 0) or 0)
+    sender_id = int(getattr(getattr(message, "from_id", None), "user_id", 0) or 0)
+    user_ids = extract_join_user_ids(
+        action_name, getattr(action, "users", None), sender_id)
+    _ma_log("received", customer_id, chat_id, action=action_name,
+            users=len(user_ids), action_message_id=action_message_id)
+    if db_pool is None or not enabled_cache.get(customer_id, False):
+        _ma_log("skip", customer_id, chat_id,
+                reason="db_or_account_disabled", action=action_name)
+        return
+    if chat_id == 0 or action_message_id <= 0:
+        _ma_log("skip", customer_id, chat_id, reason="missing_ids",
+                action=action_name)
+        return
+    if not user_ids:
+        _ma_log("skip", customer_id, chat_id, reason="no_user_ids",
+                action=action_name)
         return
     client = clients.get(customer_id)
     if client is None or not client.is_connected():
-        _ma_log("skip", customer_id, reason="client_disconnected", action=action_name)
-        return
-    from telethon import utils as telethon_utils
-    chat_id = int(telethon_utils.get_peer_id(peer))
-    action_message_id = int(getattr(message, "id", 0) or 0)
-    if chat_id == 0 or action_message_id <= 0:
-        return
-    if action_name == "MessageActionChatAddUser":
-        user_ids = [int(v) for v in (getattr(action, "users", None) or []) if int(v or 0) > 0]
-    elif action_name in {"MessageActionChatJoinedByRequest", "MessageActionChatJoinedByLink"}:
-        sender_id = int(getattr(getattr(message, "from_id", None), "user_id", 0) or 0)
-        user_ids = [sender_id] if sender_id > 0 else []
-    else:
-        return
-    if not user_ids:
-        _ma_log("skip", customer_id, chat_id, reason="no_user_ids", action=action_name)
+        _ma_log("skip", customer_id, chat_id, reason="client_disconnected",
+                action=action_name)
         return
     entity = await client.get_entity(peer)
     # Profiles already carried by the update are free; otherwise ID mention.
@@ -6959,8 +6991,135 @@ async def handle_member_automation_raw_update(update, customer_id: str):
         def __init__(self):
             self.chat_id = chat_id; self.message = message; self.users = users
         async def get_chat(self): return entity
-    _ma_log("received", customer_id, chat_id, action=action_name, users=len(users))
     await handle_member_automation_chat_action(RawMemberJoinEvent(), customer_id)
+
+
+_member_reconcile_locks: dict = {}
+MEMBER_RECONCILE_WINDOW_SECONDS = 3 * 60 * 60
+MEMBER_RECONCILE_SCAN_LIMIT = 150
+
+
+async def member_automation_reconcile_chat(customer_id: str, chat_id: int,
+                                           reason: str = "periodic"):
+    """Recover welcomes whose live join update was missed.
+
+    Scans recent history of one enabled group for join service messages
+    (direct add, invite link, approved join request) and enqueues only
+    deliveries not already recorded. The outbox primary key makes this
+    idempotent, so running it forever can never double-welcome.
+    """
+    if db_pool is None or not enabled_cache.get(customer_id, False):
+        return
+    lock = _member_reconcile_locks.setdefault(
+        (str(customer_id), int(chat_id)), asyncio.Lock())
+    if lock.locked():
+        return
+    async with lock:
+        client = clients.get(customer_id)
+        if client is None or not client.is_connected():
+            return
+        settings = await get_member_automation_settings(
+            db_pool, int(customer_id), int(chat_id))
+        if not bool(settings.get("enabled")):
+            return
+        wanted_types = [
+            kind for kind, flag in (
+                ("welcome", settings.get("welcome_enabled")),
+                ("pin", settings.get("pin_enabled"))) if flag]
+        if not wanted_types:
+            return
+        entity = await client.get_entity(int(chat_id))
+        if not member_automation_is_group(entity):
+            return
+        now = datetime.now(timezone.utc)
+        joins = []  # (action_message_id, message, [user_ids])
+        async for msg in client.iter_messages(
+                entity, limit=MEMBER_RECONCILE_SCAN_LIMIT):
+            msg_date = getattr(msg, "date", None)
+            if msg_date is not None and not join_message_is_recent(
+                    msg_date, now, MEMBER_RECONCILE_WINDOW_SECONDS):
+                if (now - msg_date).total_seconds() > MEMBER_RECONCILE_WINDOW_SECONDS:
+                    break
+                continue
+            action = getattr(msg, "action", None)
+            action_name = type(action).__name__ if action is not None else ""
+            if action_name not in JOIN_ACTION_NAMES:
+                continue
+            sender_id = int(getattr(
+                getattr(msg, "from_id", None), "user_id", 0) or 0)
+            user_ids = extract_join_user_ids(
+                action_name, getattr(action, "users", None), sender_id)
+            if user_ids and int(getattr(msg, "id", 0) or 0) > 0:
+                joins.append((int(msg.id), msg, user_ids))
+        if not joins:
+            return
+        existing = await existing_member_automation_deliveries(
+            db_pool, int(customer_id), int(chat_id),
+            [action_id for action_id, _msg, _uids in joins])
+        recovered = 0
+        for action_id, msg, user_ids in reversed(joins):  # oldest first
+            missing_users = [
+                uid for uid in user_ids
+                if any((action_id, uid, kind) not in existing
+                       for kind in wanted_types)]
+            if not missing_users:
+                continue
+            recovered += len(missing_users)
+            _ma_log("reconcile", customer_id, chat_id,
+                    action_message_id=action_id, users=len(missing_users),
+                    reason=reason)
+            class ReconcileJoinEvent:
+                user_joined = True; user_added = True
+                def __init__(self, _msg=msg, _uids=missing_users):
+                    self.chat_id = int(chat_id); self.message = _msg
+                    self.users = [{"id": uid} for uid in _uids]
+                async def get_chat(self): return entity
+            await handle_member_automation_chat_action(
+                ReconcileJoinEvent(), customer_id)
+        if recovered:
+            _ma_log("reconciled", customer_id, chat_id,
+                    users=recovered, reason=reason)
+
+
+async def member_automation_reconcile_chat_later(customer_id, chat_id, reason):
+    # Give the live service-message path a head start; the scan then only
+    # fills a real gap and dedup prevents a second welcome.
+    await asyncio.sleep(8)
+    try:
+        await member_automation_reconcile_chat(customer_id, chat_id, reason)
+    except Exception as exc:
+        print(f"Member automation reconcile failed for "
+              f"{customer_key(str(customer_id))}: {type(exc).__name__}: {exc}",
+              flush=True)
+
+
+async def member_automation_reconcile_loop():
+    """Permanent safety net: no accepted join is ever lost again."""
+    await asyncio.sleep(25)  # let sessions finish loading
+    while True:
+        try:
+            if db_pool is not None:
+                rows = await list_enabled_member_automation_settings(db_pool)
+                for row in rows:
+                    customer_id = str(row["customer_id"])
+                    if not enabled_cache.get(customer_id, False):
+                        continue
+                    try:
+                        await member_automation_reconcile_chat(
+                            customer_id, int(row["chat_id"]), "periodic")
+                    except FloodWaitError as exc:
+                        delay = max(30, int(getattr(exc, "seconds", 60) or 60))
+                        print(f"Member automation reconcile FloodWait {delay}s",
+                              flush=True)
+                        await asyncio.sleep(delay)
+                    except Exception as exc:
+                        print(f"Member automation reconcile error: "
+                              f"{type(exc).__name__}: {exc}", flush=True)
+        except Exception as exc:
+            print(f"Member automation reconcile loop error: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+        await asyncio.sleep(60)
+
 
 async def handle_member_automation_raw_update_safe(update, customer_id: str):
     try:
@@ -10612,6 +10771,7 @@ async def main():
             tasks.append(asyncio.create_task(presence_loop()))
             tasks.append(asyncio.create_task(session_supervisor_loop()))
             tasks.append(asyncio.create_task(member_automation_outbox_loop()))
+            tasks.append(asyncio.create_task(member_automation_reconcile_loop()))
             tasks.append(asyncio.create_task(bot_presence_loop()))
             if call_presence_controller is not None:
                 tasks.append(asyncio.create_task(call_presence_controller.run_forever()))
