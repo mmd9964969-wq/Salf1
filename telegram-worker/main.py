@@ -109,6 +109,27 @@ from private_auto_reply import (
     status_text as par_status_text,
     validate_reply_text as par_validate_reply_text,
 )
+from animations import (
+    BY_ID as ANIM_BY_ID,
+    CATEGORIES as ANIM_CATEGORIES,
+    ITEMS as ANIM_ITEMS,
+    MAX_CUSTOM_FRAMES as ANIM_MAX_CUSTOM_FRAMES,
+    build_frames as anim_build_frames,
+    delete_custom as anim_delete_custom,
+    delete_data as anim_delete_data,
+    get_custom as anim_get_custom,
+    get_settings as anim_get_settings,
+    init_animation_tables,
+    list_custom as anim_list_custom,
+    list_favorites as anim_list_favorites,
+    list_recent as anim_list_recent,
+    normalize_command as anim_normalize,
+    parse_command as anim_parse_command,
+    record_recent as anim_record_recent,
+    save_custom as anim_save_custom,
+    save_settings as anim_save_settings,
+    toggle_favorite as anim_toggle_favorite,
+)
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
@@ -2908,6 +2929,8 @@ PANEL_CALLBACKS = {
     "par_main", "par_toggle", "par_set_text", "par_cooldown",
     "par_exceptions", "par_exception_add", "par_exception_remove",
     "par_delete", "par_delete_confirm", "par_refresh",
+    "anim", "anim_settings", "anim_mine", "anim_favs", "anim_recent",
+    "anim_create", "anim_delete", "anim_delete_confirm", "anim_final_toggle",
     "panel_account",
     "panel_self",
     "panel_automation",
@@ -4529,6 +4552,594 @@ async def private_auto_reply_exceptions_view(user_id: int,
 
 
 
+
+# ---------------------------------------------------------------------------
+# Animations: frame-by-frame edit of the owner's own message, slightly
+# slow by default (800 ms) so each frame is felt. Catalog/builders/DB in
+# animations.py; this section owns running, commands and panel pages.
+# ---------------------------------------------------------------------------
+_animation_running: dict[tuple[str, int], dict] = {}
+_animation_delete_pending: set[str] = set()
+
+
+def _anim_speed_label(ms: int) -> str:
+    return {1000: "آرام", 800: "معمولی", 550: "سریع"}.get(int(ms), "معمولی")
+
+
+async def _anim_settings(customer_id: str) -> dict:
+    return await anim_get_settings(db_pool, int(customer_id))
+
+
+def _anim_cancel(customer_id: str, chat_id: int) -> bool:
+    entry = _animation_running.pop((str(customer_id), int(chat_id)), None)
+    if not entry:
+        return False
+    task = entry.get("task")
+    if task and not task.done():
+        task.cancel()
+    return True
+
+
+async def _anim_run(customer_id: str, chat_id: int, message,
+                    name: str, frames: list[str], kind: str = ""):
+    """Animate `message` in place; one per chat, max 3 per account."""
+    customer_id = str(customer_id)
+    chat_id = int(chat_id)
+    _anim_cancel(customer_id, chat_id)
+    mine = [k for k in _animation_running if k[0] == customer_id]
+    while len(mine) >= 3:
+        _anim_cancel(*mine.pop(0))
+    settings = await _anim_settings(customer_id)
+    interval = max(0.45, int(settings["speed_ms"]) / 1000)
+    if kind == "timer":
+        interval = max(1.0, interval)
+    entry = {"task": None, "message_id": int(getattr(message, "id", 0) or 0),
+             "last_frame": "", "name": name}
+    _animation_running[(customer_id, chat_id)] = entry
+
+    async def _run():
+        try:
+            sequence = list(frames) * int(settings["repeat_count"])
+            for index, frame in enumerate(sequence):
+                entry["last_frame"] = frame
+                try:
+                    await message.edit(frame)
+                except FloodWaitError:
+                    # Telegram limit: stop, never retry in a loop.
+                    return
+                except Exception as exc:
+                    if is_message_not_modified(exc):
+                        pass
+                    else:
+                        return
+                if index < len(sequence) - 1:
+                    await asyncio.sleep(interval)
+            if settings.get("delete_after"):
+                await asyncio.sleep(3)
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if _animation_running.get((customer_id, chat_id)) is entry:
+                _animation_running.pop((customer_id, chat_id), None)
+
+    entry["task"] = asyncio.create_task(_run())
+    _spawn_callback_task(anim_record_recent(db_pool, int(customer_id), name))
+    return entry["task"]
+
+
+async def _anim_run_saved(customer_id: str, name: str,
+                          frames: list[str], kind: str = "") -> bool:
+    client = clients.get(str(customer_id))
+    if client is None or not client.is_connected():
+        return False
+    sent = await client.send_message("me", frames[0] if frames else "…")
+    await _anim_run(customer_id, int(customer_id), sent, name, frames, kind)
+    return True
+
+
+def _anim_rows(buttons: list[str]) -> list[str]:
+    return [rich_button_row(*buttons[i:i + 2])
+            for i in range(0, len(buttons), 2)]
+
+
+async def animation_home_view(user_id: int, note: str = "") -> str:
+    settings = await _anim_settings(str(user_id))
+    custom = await anim_list_custom(db_pool, user_id)
+    lines = ["<b>Sᴀʟғ1 · انیمیشن</b>", "",
+             "دسته را انتخاب کنید. برای اجرای مستقیم بنویسید.",
+             "انیمیشن عشق", "",
+             f"دسته‌ها | {len(ANIM_CATEGORIES)}",
+             f"انیمیشن | {len(ANIM_ITEMS)}",
+             f"انیمیشن من | {len(custom)}",
+             f"سرعت | {_anim_speed_label(settings['speed_ms'])}"]
+    if note:
+        lines.extend(["", html.escape(note)])
+    buttons = [rich_button(f"› {name}", f"anim_cat:{index}:0")
+               for index, name in enumerate(ANIM_CATEGORIES)]
+    rows = _anim_rows(buttons)
+    rows.append(rich_button_row(rich_button("› انیمیشن‌های من", "anim_mine"),
+                                rich_button("› ساخت انیمیشن", "anim_create")))
+    rows.append(rich_button_row(rich_button("› انیمیشن محبوب", "anim_favs"),
+                                rich_button("› انیمیشن اخیر", "anim_recent")))
+    rows.append(rich_button_row(rich_button("› تنظیمات انیمیشن", "anim_settings")))
+    rows.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
+    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+
+
+async def animation_category_view(user_id: int, category_index: int,
+                                  page: int = 0) -> str:
+    category_index = min(max(0, category_index), len(ANIM_CATEGORIES) - 1)
+    items = [i for i in ANIM_ITEMS if i["category_index"] == category_index]
+    pages = max(1, (len(items) + 9) // 10)
+    page = min(max(0, page), pages - 1)
+    shown = items[page * 10:(page + 1) * 10]
+    lines = [f"<b>Sᴀʟғ1 · انیمیشن {html.escape(ANIM_CATEGORIES[category_index])}</b>",
+             "", "انیمیشن مورد نظر را انتخاب کنید."]
+    rows = _anim_rows([rich_button(f"› {i['name']}", f"anim_item:{i['id']}")
+                       for i in shown])
+    nav = []
+    if page > 0:
+        nav.append(rich_button("› صفحه قبل", f"anim_cat:{category_index}:{page - 1}"))
+    if page < pages - 1:
+        nav.append(rich_button("› صفحه بعد", f"anim_cat:{category_index}:{page + 1}"))
+    if nav:
+        rows.append(rich_button_row(*nav))
+    rows.append(rich_button_row(rich_button("‹ بازگشت", "anim", "primary")))
+    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+
+
+async def animation_item_view(user_id: int, item_id: str, note: str = "") -> str:
+    item = ANIM_BY_ID.get(item_id)
+    if not item:
+        return await animation_home_view(user_id, "این انیمیشن پیدا نشد.")
+    favorites = await anim_list_favorites(db_pool, user_id)
+    is_fav = any(f["id"] == item_id for f in favorites)
+    settings = await _anim_settings(str(user_id))
+    lines = [f"<b>Sᴀʟғ1 · انیمیشن {html.escape(item['name'])}</b>", "",
+             f"دسته | {html.escape(item['category'])}",
+             f"دستور | {html.escape(item['command'])}",
+             f"سرعت | {_anim_speed_label(settings['speed_ms'])}"]
+    if note:
+        lines.extend(["", html.escape(note)])
+    rows = [rich_button_row(rich_button("› اجرای انیمیشن", f"anim_run:{item_id}", "success"))]
+    rows.append(rich_button_row(
+        rich_button("› حذف از محبوب" if is_fav else "› افزودن به محبوب",
+                    f"anim_fav:{item_id}", "danger" if is_fav else None)))
+    rows.append(rich_button_row(
+        rich_button("› سرعت آرام", f"anim_speed:1000:{item_id}"),
+        rich_button("› سرعت معمولی", f"anim_speed:800:{item_id}")))
+    rows.append(rich_button_row(rich_button("› سرعت سریع", f"anim_speed:550:{item_id}")))
+    rows.append(rich_button_row(
+        rich_button("‹ بازگشت", f"anim_cat:{item['category_index']}:0", "primary")))
+    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+
+
+async def animation_settings_view(user_id: int, note: str = "") -> str:
+    settings = await _anim_settings(str(user_id))
+    lines = ["<b>Sᴀʟғ1 · تنظیمات انیمیشن</b>", "",
+             f"سرعت | {_anim_speed_label(settings['speed_ms'])}",
+             f"تکرار | {settings['repeat_count']} بار",
+             f"قاب پایانی | {'می‌ماند' if settings['keep_final'] else 'حذف می‌شود'}"]
+    if note:
+        lines.extend(["", html.escape(note)])
+    rows = [
+        rich_button_row(rich_button("› سرعت آرام", "anim_set_speed:1000"),
+                        rich_button("› سرعت معمولی", "anim_set_speed:800")),
+        rich_button_row(rich_button("› سرعت سریع", "anim_set_speed:550")),
+        rich_button_row(rich_button("› تکرار 1 بار", "anim_repeat:1"),
+                        rich_button("› تکرار 2 بار", "anim_repeat:2")),
+        rich_button_row(rich_button("› تکرار 3 بار", "anim_repeat:3")),
+        rich_button_row(rich_button(
+            "› حذف پیام پس از پایان" if not settings["delete_after"]
+            else "› ماندن قاب پایانی", "anim_final_toggle",
+            "danger" if not settings["delete_after"] else "success")),
+        rich_button_row(rich_button("› حذف داده انیمیشن", "anim_delete", "danger")),
+        rich_button_row(rich_button("‹ بازگشت", "anim", "primary")),
+    ]
+    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+
+
+async def animation_list_view(user_id: int, kind: str, note: str = "") -> str:
+    rows: list[str] = []
+    if kind == "mine":
+        title = "انیمیشن‌های من"
+        custom = await anim_list_custom(db_pool, user_id)
+        buttons = [rich_button(f"› {c['name']}", f"anim_custom:{c['id']}")
+                   for c in custom]
+        empty = "هنوز انیمیشن دلخواهی نساخته‌اید."
+        rows = _anim_rows(buttons)
+        rows.append(rich_button_row(rich_button("› ساخت انیمیشن", "anim_create", "success")))
+    elif kind == "favs":
+        title = "انیمیشن محبوب"
+        favorites = await anim_list_favorites(db_pool, user_id)
+        rows = _anim_rows([rich_button(f"› {f['name']}", f"anim_item:{f['id']}")
+                           for f in favorites])
+        empty = "فهرست محبوب خالی است."
+    else:
+        title = "انیمیشن اخیر"
+        recent = await anim_list_recent(db_pool, user_id)
+        rows = _anim_rows([rich_button(f"› {name}", f"anim_recent_run:{index}")
+                           for index, name in enumerate(recent)])
+        empty = "هنوز انیمیشنی اجرا نشده است."
+    lines = [f"<b>Sᴀʟғ1 · {title}</b>", ""]
+    if not rows or (kind != "mine" and len(rows) == 0):
+        lines.append(empty)
+    if note:
+        lines.extend(["", html.escape(note)])
+    rows.append(rich_button_row(rich_button("‹ بازگشت", "anim", "primary")))
+    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+
+
+async def animation_custom_view(user_id: int, custom_id: int,
+                                note: str = "") -> str:
+    item = await anim_get_custom(db_pool, user_id, custom_id)
+    if not item:
+        return await animation_list_view(user_id, "mine", "این انیمیشن پیدا نشد.")
+    lines = [f"<b>Sᴀʟғ1 · انیمیشن {html.escape(item['name'])}</b>", "",
+             f"دستور | انیمیشن {html.escape(item['name'])}",
+             f"قاب‌ها | {len(item['frames'])}"]
+    if note:
+        lines.extend(["", html.escape(note)])
+    rows = [
+        rich_button_row(rich_button("› اجرای انیمیشن", f"anim_custom_run:{custom_id}", "success")),
+        rich_button_row(rich_button("› حذف انیمیشن", f"anim_custom_del:{custom_id}", "danger")),
+        rich_button_row(rich_button("‹ بازگشت", "anim_mine", "primary")),
+    ]
+    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+
+
+async def _anim_state_input(user_id: int, text: str):
+    """Shared create/input flow. Returns (reply, run_payload|None)."""
+    state = bot_states.get(user_id)
+    if not isinstance(state, dict):
+        return None, None
+    kind = str(state.get("state") or "")
+    if kind == "anim_create_name":
+        name = text.strip()
+        if not name or len(name) > 40:
+            return "نام انیمیشن از 1 تا 40 نویسه باشد. دوباره بنویسید یا بنویسید لغو.", None
+        bot_states[user_id] = {"state": "anim_create_frames", "name": name, "frames": []}
+        return ("قاب‌های انیمیشن را بفرستید.\nهر پیام یک قاب است.\n"
+                "برای پایان بنویسید.\nپایان ساخت انیمیشن"), None
+    if kind == "anim_create_frames":
+        frames = list(state.get("frames") or [])
+        for line in text.splitlines():
+            if line.strip():
+                frames.append(line.strip())
+        if len(frames) > ANIM_MAX_CUSTOM_FRAMES:
+            return f"قاب‌ها بیشتر از {ANIM_MAX_CUSTOM_FRAMES} شد. بنویسید پایان ساخت انیمیشن یا لغو ساخت انیمیشن.", None
+        if any(len(f) > 500 for f in frames):
+            return "هر قاب حداکثر 500 نویسه باشد. قاب کوتاه‌تر بفرستید یا بنویسید لغو.", None
+        state["frames"] = frames
+        bot_states[user_id] = state
+        return f"قاب {len(frames)} ثبت شد. قاب بعدی را بفرستید یا بنویسید پایان ساخت انیمیشن.", None
+    if kind == "anim_input":
+        builder = str(state.get("kind") or "")
+        try:
+            frames = anim_build_frames(builder, text)
+        except ValueError as exc:
+            return str(exc) + " دوباره بفرستید یا بنویسید لغو.", None
+        bot_states.pop(user_id, None)
+        return None, {"name": str(state.get("name") or "انیمیشن"),
+                      "frames": frames, "kind": builder}
+    return None, None
+
+
+async def handle_animation_command(event, customer_id: str, text: str) -> bool:
+    """Owner-only animation commands on the owner's own message."""
+    if not getattr(event, "out", False):
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    if sender_id is not None and int(sender_id) != int(customer_id):
+        return False
+    user_id = int(customer_id)
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    message = getattr(event, "message", None)
+    in_saved = chat_id == user_id
+    in_bot = bool(bot_user_id and chat_id == int(bot_user_id))
+    state = bot_states.get(user_id)
+    state_kind = str(state.get("state") or "") if isinstance(state, dict) else ""
+
+    # Creation/input frames are consumed only in Saved Messages or the
+    # bot chat, never in a group the owner happens to write in. The bot
+    # chat route is handled by process_bot_message to avoid double work.
+    if state_kind.startswith("anim_") and in_saved:
+        if anim_normalize(text) in {"لغو", "لغو ساخت انیمیشن", "cancel"}:
+            bot_states.pop(user_id, None)
+            await message.edit("ساخت انیمیشن لغو شد.")
+            return True
+        if state_kind == "anim_create_frames" and \
+                anim_normalize(text) == "پایان ساخت انیمیشن":
+            frames = list(state.get("frames") or [])
+            try:
+                saved = await anim_save_custom(
+                    db_pool, user_id, str(state.get("name") or ""), frames)
+            except ValueError as exc:
+                await message.edit(str(exc))
+                return True
+            bot_states.pop(user_id, None)
+            await message.edit(
+                f"انیمیشن {saved['name']} ذخیره شد.\n"
+                f"برای اجرا بنویسید.\nانیمیشن {saved['name']}")
+            await _anim_run_saved(customer_id, saved["name"], saved["frames"])
+            return True
+        reply, payload = await _anim_state_input(user_id, text)
+        if payload:
+            await message.edit("انیمیشن در پیام‌های ذخیره‌شده اجرا شد.")
+            await _anim_run_saved(customer_id, payload["name"],
+                                  payload["frames"], payload["kind"])
+            return True
+        if reply:
+            await message.edit(reply)
+            return True
+        return False
+    if state_kind.startswith("anim_") and in_bot:
+        return False
+
+    try:
+        parsed = anim_parse_command(text)
+    except ValueError as exc:
+        await message.edit(str(exc))
+        return True
+    if parsed is None:
+        return False
+    action, payload = parsed
+
+    if action == "run":
+        await _anim_run(customer_id, chat_id, message, payload["name"],
+                        payload["frames"], payload.get("kind", ""))
+        return True
+    if action == "stop":
+        stopped = _anim_cancel(customer_id, chat_id)
+        await message.edit("انیمیشن متوقف شد." if stopped
+                           else "انیمیشنی در این گفتگو در حال اجرا نیست.")
+        return True
+    if action == "unknown":
+        custom = await anim_get_custom(db_pool, user_id, payload)
+        if custom:
+            await _anim_run(customer_id, chat_id, message,
+                            custom["name"], custom["frames"])
+        else:
+            await message.edit("این انیمیشن پیدا نشد.\n\n"
+                               "برای دیدن فهرست بنویسید.\nفهرست انیمیشن")
+        return True
+    if action == "preview":
+        custom = await anim_get_custom(db_pool, user_id, payload)
+        if not custom:
+            await message.edit("این انیمیشن پیدا نشد.")
+        else:
+            await message.edit("پیش‌نمایش در پیام‌های ذخیره‌شده اجرا شد.")
+            await _anim_run_saved(customer_id, custom["name"], custom["frames"])
+        return True
+    if action == "create":
+        bot_states[user_id] = {"state": "anim_create_name"}
+        await message.edit("نام انیمیشن را بفرستید.\nبرای لغو بنویسید لغو.")
+        return True
+    if action in {"create_finish", "create_cancel"}:
+        await message.edit("ساخت انیمیشنی در حال انجام نیست.\n"
+                           "برای شروع بنویسید.\nساخت انیمیشن")
+        return True
+    if action == "speed":
+        settings = await _anim_settings(customer_id)
+        settings["speed_ms"] = int(payload)
+        await anim_save_settings(db_pool, user_id, settings)
+        await message.edit(f"سرعت انیمیشن {_anim_speed_label(payload)} شد.")
+        return True
+    if action == "repeat":
+        settings = await _anim_settings(customer_id)
+        settings["repeat_count"] = int(payload)
+        await anim_save_settings(db_pool, user_id, settings)
+        await message.edit(f"تکرار انیمیشن {payload} بار شد.")
+        return True
+    if action == "delete_ask":
+        _animation_delete_pending.add(customer_id)
+        await message.edit("تنظیمات و محبوب‌ها و انیمیشن‌های دلخواه پاک می‌شود.\n"
+                           "برای تأیید بنویسید.\nتأیید حذف داده انیمیشن")
+        return True
+    if action == "delete_confirm":
+        if customer_id in _animation_delete_pending:
+            _animation_delete_pending.discard(customer_id)
+            await anim_delete_data(db_pool, user_id)
+            await message.edit("داده انیمیشن پاک شد.")
+        else:
+            await message.edit("نخست بنویسید.\nحذف داده انیمیشن")
+        return True
+    if action == "list":
+        cats = "\n".join(ANIM_CATEGORIES)
+        await message.edit(
+            "<b>انیمیشن</b>\n\n"
+            "برای اجرا بنویسید.\nانیمیشن عشق\nانیمیشن حیوانات\n"
+            "انیمیشن Love\nانیمیشن متن دوستت دارم\n\n"
+            f"دسته‌ها | {len(ANIM_CATEGORIES)}\n{cats}\n\n"
+            "فهرست کامل و اجرا از پنل سلف و بخش قابلیت‌های سلف است.")
+        return True
+    if action == "settings":
+        settings = await _anim_settings(customer_id)
+        await message.edit(
+            "<b>تنظیمات انیمیشن</b>\n\n"
+            f"سرعت | {_anim_speed_label(settings['speed_ms'])}\n"
+            f"تکرار | {settings['repeat_count']} بار\n\n"
+            "سرعت انیمیشن آرام\nسرعت انیمیشن معمولی\nسرعت انیمیشن سریع\n"
+            "تکرار انیمیشن 1\nتکرار انیمیشن 2\nتکرار انیمیشن 3")
+        return True
+    if action in {"mine", "favorites", "recent"}:
+        if action == "mine":
+            names = [c["name"] for c in await anim_list_custom(db_pool, user_id)]
+            title, empty = "انیمیشن‌های من", "هنوز انیمیشن دلخواهی نساخته‌اید."
+        elif action == "favorites":
+            names = [f["name"] for f in await anim_list_favorites(db_pool, user_id)]
+            title, empty = "انیمیشن محبوب", "فهرست محبوب خالی است."
+        else:
+            names = await anim_list_recent(db_pool, user_id)
+            title, empty = "انیمیشن اخیر", "هنوز انیمیشنی اجرا نشده است."
+        await message.edit(f"<b>{title}</b>\n\n" + ("\n".join(names) or empty))
+        return True
+    return False
+
+
+async def handle_animation_callback(data: str, user_id: int,
+                                    chat_id: int, message_id: int) -> bool:
+    if data == "anim":
+        await bot_edit(chat_id, message_id, await animation_home_view(user_id))
+        return True
+    if data.startswith("anim_cat:"):
+        parts = data.split(":")
+        await bot_edit(chat_id, message_id, await animation_category_view(
+            user_id, int(parts[1]), int(parts[2]) if len(parts) > 2 else 0))
+        return True
+    if data.startswith("anim_item:"):
+        await bot_edit(chat_id, message_id,
+                       await animation_item_view(user_id, data.split(":", 1)[1]))
+        return True
+    if data.startswith("anim_run:"):
+        item = ANIM_BY_ID.get(data.split(":", 1)[1])
+        if not item:
+            await bot_edit(chat_id, message_id,
+                           await animation_home_view(user_id, "این انیمیشن پیدا نشد."))
+            return True
+        if item["kind"] in {"custom_create"}:
+            bot_states[user_id] = {"state": "anim_create_name"}
+            await bot_edit(chat_id, message_id, await animation_home_view(
+                user_id, "نام انیمیشن را همین جا بفرستید. برای لغو بنویسید لغو."))
+            return True
+        if item["kind"] in {"custom_saved", "custom_preview"}:
+            await bot_edit(chat_id, message_id,
+                           await animation_list_view(user_id, "mine"))
+            return True
+        if item["kind"]:
+            bot_states[user_id] = {"state": "anim_input", "kind": item["kind"],
+                                   "name": item["name"]}
+            await bot_edit(chat_id, message_id, await animation_item_view(
+                user_id, item["id"],
+                "ورودی انیمیشن را همین جا بفرستید. برای لغو بنویسید لغو."))
+            return True
+        ok = await _anim_run_saved(str(user_id), item["name"], item["frames"])
+        await bot_edit(chat_id, message_id, await animation_item_view(
+            user_id, item["id"],
+            "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok
+            else "اکانت متصل نیست."))
+        return True
+    if data.startswith("anim_fav:"):
+        item_id = data.split(":", 1)[1]
+        added = await anim_toggle_favorite(db_pool, user_id, item_id)
+        await bot_edit(chat_id, message_id, await animation_item_view(
+            user_id, item_id,
+            "به محبوب افزوده شد." if added else "از محبوب حذف شد."))
+        return True
+    if data.startswith("anim_speed:"):
+        _, ms, item_id = data.split(":", 2)
+        settings = await _anim_settings(str(user_id))
+        settings["speed_ms"] = int(ms)
+        await anim_save_settings(db_pool, user_id, settings)
+        await bot_edit(chat_id, message_id, await animation_item_view(
+            user_id, item_id, f"سرعت {_anim_speed_label(int(ms))} شد."))
+        return True
+    if data == "anim_settings":
+        await bot_edit(chat_id, message_id, await animation_settings_view(user_id))
+        return True
+    if data.startswith("anim_set_speed:"):
+        settings = await _anim_settings(str(user_id))
+        settings["speed_ms"] = int(data.split(":", 1)[1])
+        await anim_save_settings(db_pool, user_id, settings)
+        await bot_edit(chat_id, message_id, await animation_settings_view(
+            user_id, f"سرعت {_anim_speed_label(settings['speed_ms'])} شد."))
+        return True
+    if data.startswith("anim_repeat:"):
+        settings = await _anim_settings(str(user_id))
+        settings["repeat_count"] = int(data.split(":", 1)[1])
+        await anim_save_settings(db_pool, user_id, settings)
+        await bot_edit(chat_id, message_id, await animation_settings_view(user_id))
+        return True
+    if data == "anim_final_toggle":
+        settings = await _anim_settings(str(user_id))
+        settings["delete_after"] = not bool(settings["delete_after"])
+        settings["keep_final"] = not settings["delete_after"]
+        await anim_save_settings(db_pool, user_id, settings)
+        await bot_edit(chat_id, message_id, await animation_settings_view(user_id))
+        return True
+    if data == "anim_delete":
+        _animation_delete_pending.add(str(user_id))
+        await bot_edit(chat_id, message_id, await animation_settings_view(
+            user_id, "برای حذف همه داده انیمیشن دوباره تأیید کنید."))
+        # Second confirmation button replaces the page note flow.
+        await bot_edit(chat_id, message_id,
+                       "<b>Sᴀʟғ1 · حذف داده انیمیشن</b>\n\n"
+                       "تنظیمات و محبوب‌ها و انیمیشن‌های دلخواه پاک می‌شود.\n\n"
+                       + rich_button_row(rich_button(
+                           "› تأیید حذف داده انیمیشن", "anim_delete_confirm", "danger"))
+                       + "\n" + rich_button_row(rich_button(
+                           "‹ بازگشت", "anim_settings", "primary")))
+        return True
+    if data == "anim_delete_confirm":
+        if str(user_id) in _animation_delete_pending:
+            _animation_delete_pending.discard(str(user_id))
+            await anim_delete_data(db_pool, user_id)
+            note = "داده انیمیشن پاک شد."
+        else:
+            note = "حذف داده تأیید نشده است."
+        await bot_edit(chat_id, message_id, await animation_home_view(user_id, note))
+        return True
+    if data in {"anim_mine", "anim_favs", "anim_recent"}:
+        kind = {"anim_mine": "mine", "anim_favs": "favs",
+                "anim_recent": "recent"}[data]
+        await bot_edit(chat_id, message_id, await animation_list_view(user_id, kind))
+        return True
+    if data == "anim_create":
+        bot_states[user_id] = {"state": "anim_create_name"}
+        await bot_edit(chat_id, message_id, await animation_home_view(
+            user_id, "نام انیمیشن را همین جا بفرستید. برای لغو بنویسید لغو."))
+        return True
+    if data.startswith("anim_custom_run:"):
+        item = await anim_get_custom(db_pool, user_id, int(data.split(":", 1)[1]))
+        if not item:
+            await bot_edit(chat_id, message_id,
+                           await animation_list_view(user_id, "mine", "این انیمیشن پیدا نشد."))
+            return True
+        ok = await _anim_run_saved(str(user_id), item["name"], item["frames"])
+        await bot_edit(chat_id, message_id, await animation_custom_view(
+            user_id, item["id"],
+            "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok else "اکانت متصل نیست."))
+        return True
+    if data.startswith("anim_custom_del:"):
+        await anim_delete_custom(db_pool, user_id, int(data.split(":", 1)[1]))
+        await bot_edit(chat_id, message_id,
+                       await animation_list_view(user_id, "mine", "انیمیشن حذف شد."))
+        return True
+    if data.startswith("anim_custom:"):
+        await bot_edit(chat_id, message_id, await animation_custom_view(
+            user_id, int(data.split(":", 1)[1])))
+        return True
+    if data.startswith("anim_recent_run:"):
+        recent = await anim_list_recent(db_pool, user_id)
+        index = int(data.split(":", 1)[1])
+        if index >= len(recent):
+            await bot_edit(chat_id, message_id,
+                           await animation_list_view(user_id, "recent"))
+            return True
+        name = recent[index]
+        parsed = anim_parse_command(f"انیمیشن {name}")
+        if parsed and parsed[0] == "run":
+            payload = parsed[1]
+            ok = await _anim_run_saved(str(user_id), payload["name"],
+                                       payload["frames"], payload.get("kind", ""))
+            note = "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok else "اکانت متصل نیست."
+        else:
+            custom = await anim_get_custom(db_pool, user_id, name)
+            if custom:
+                ok = await _anim_run_saved(str(user_id), custom["name"], custom["frames"])
+                note = "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok else "اکانت متصل نیست."
+            else:
+                note = "این انیمیشن پیدا نشد."
+        await bot_edit(chat_id, message_id,
+                       await animation_list_view(user_id, "recent", note))
+        return True
+    return False
+
+
 async def handle_self_command(event, customer_id: str, text: str):
     # Self-account commands are intentionally slashless.
     if text.lstrip().startswith("/"):
@@ -4740,6 +5351,44 @@ async def handle_self_command(event, customer_id: str, text: str):
             bot_states.pop(user_id, None)
             clock_last_outputs.pop(str(user_id), None)
             await bot_send(chat["id"], await clock_page_text(user_id, "schedule"), clock_page_markup("schedule", config))
+            return
+
+    current_state = bot_states.get(user_id)
+    if isinstance(current_state, dict) and str(
+            current_state.get("state") or "").startswith("anim_"):
+        state = str(current_state.get("state") or "")
+        if anim_normalize(text) in {"لغو", "لغو ساخت انیمیشن", "cancel"}:
+            bot_states.pop(user_id, None)
+            await bot_send(chat["id"], await animation_home_view(
+                user_id, "عملیات لغو شد."))
+            return
+        if state == "anim_create_frames" and \
+                anim_normalize(text) == "پایان ساخت انیمیشن":
+            frames = list(current_state.get("frames") or [])
+            try:
+                saved = await anim_save_custom(
+                    db_pool, user_id,
+                    str(current_state.get("name") or ""), frames)
+            except ValueError as exc:
+                await bot_send(chat["id"], await animation_home_view(
+                    user_id, str(exc)))
+                return
+            bot_states.pop(user_id, None)
+            await bot_send(chat["id"], await animation_custom_view(
+                user_id, saved["id"], "انیمیشن ذخیره شد."))
+            await _anim_run_saved(str(user_id), saved["name"], saved["frames"])
+            return
+        reply, payload = await _anim_state_input(user_id, text)
+        if payload:
+            ok = await _anim_run_saved(str(user_id), payload["name"],
+                                       payload["frames"], payload["kind"])
+            await bot_send(chat["id"], await animation_home_view(
+                user_id,
+                "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok
+                else "اکانت متصل نیست."))
+            return
+        if reply:
+            await bot_send(chat["id"], await animation_home_view(user_id, reply))
             return
 
     current_state = bot_states.get(user_id)
@@ -4991,6 +5640,9 @@ async def message_event(event, customer_id: str):
     if await handle_private_auto_reply_command(event, customer_id, text):
         return
 
+    if await handle_animation_command(event, customer_id, text):
+        return
+
     if await handle_self_command(event, customer_id, text):
         return
 
@@ -5073,6 +5725,24 @@ def attach_events(client: TelegramClient, customer_id: str):
             traceback.print_exc()
 
     client.add_event_handler(handler, events.NewMessage(incoming=True, outgoing=True))
+
+    async def edited_handler(event):
+        # Owner manually editing the animation message stops it, so the
+        # owner's fresh text is never overwritten by the next frame.
+        try:
+            chat_id = int(getattr(event, "chat_id", 0) or 0)
+            entry = _animation_running.get((str(customer_id), chat_id))
+            if not entry:
+                return
+            message = getattr(event, "message", None)
+            if int(getattr(message, "id", 0) or 0) != entry.get("message_id"):
+                return
+            if (getattr(event, "raw_text", "") or "") != entry.get("last_frame"):
+                _anim_cancel(customer_id, chat_id)
+        except Exception:
+            pass
+
+    client.add_event_handler(edited_handler, events.MessageEdited(outgoing=True))
     client.add_event_handler(
         lambda event: _spawn_callback_task(
             handle_member_automation_event_safe(event, customer_id)
@@ -8430,6 +9100,7 @@ async def self_features_text(user_id: int):
 ساعت : {"【 فعال 】" if clock_enabled else "【 خاموش 】"}
 وضعیت حضور : {"【 فعال 】" if presence_enabled else "【 خاموش 】"}
 پاسخ خودکار پیوی : {"【 فعال 】" if par_enabled else "【 خاموش 】"}
+انیمیشن : 【 آماده 】
 قابلیت‌های فعال : 【 {active_count} 】
 
 {RICH_DIVIDER}
@@ -8470,6 +9141,7 @@ async def self_features_text(user_id: int):
 خوشامدگویی خودکار اعضای جدید و ارسال یادآوری با تگ عضو روی پیام پین‌شده هر گروه.
 
 {rich_button_row(rich_button("› خوشامدگویی و تعامل اعضا", "member_automation", "success"))}
+{rich_button_row(rich_button("› انیمیشن", "anim", "success"))}
 {rich_button_row(rich_button("› حضور پایدار در کال", "call_presence"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
@@ -10365,6 +11037,10 @@ async def process_callback(callback_query: dict):
                 "برای لغو بنویسید لغو."))
         return
 
+    if data == "anim" or data.startswith("anim_"):
+        await handle_animation_callback(data, user_id, chat_id, message_id)
+        return
+
     if data in {"auto_reply", "ar_groups"}:
         await bot_edit(chat_id, message_id, await auto_reply_groups_view(user_id))
         return
@@ -12231,6 +12907,14 @@ async def main():
             except Exception as exc:
                 print(
                     f"WARNING: private auto reply feature unavailable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            try:
+                await init_animation_tables(db_pool)
+                print("Salf1 animation schema ready.")
+            except Exception as exc:
+                print(
+                    f"WARNING: animation feature unavailable: "
                     f"{type(exc).__name__}: {exc}"
                 )
             await init_presence_runtime_state_table()
