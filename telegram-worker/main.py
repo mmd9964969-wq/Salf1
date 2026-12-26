@@ -141,6 +141,7 @@ from translation import (
     language_name as tr_language_name,
     parse_command as parse_tr_command,
     record_translation as tr_record,
+    result_lines as tr_result_lines,
     save_settings as tr_save_settings,
     translate_text as tr_translate_text,
     validate_text as tr_validate_text,
@@ -5181,11 +5182,11 @@ async def translation_home_view(user_id: int, note: str = "") -> str:
     lines = ["<b>Sᴀʟғ1 · ترجمه</b>", "",
              "متن را به 7 زبان ترجمه کنید.",
              "ترجمه به انگلیسی سلام", "",
-             f"زبان پیش فرض | {tr_language_name(settings['default_target'])}",
-             "نمایش متن اصلی | "
+             f"زبان پیش فرض : {tr_language_name(settings['default_target'])}",
+             "نمایش متن اصلی : "
              + ("روشن" if settings.get("show_original") else "خاموش"),
-             f"ترجمه امروز | {settings.get('today_count', 0)}",
-             f"ترجمه کل | {settings.get('total_count', 0)}"]
+             f"ترجمه امروز : {settings.get('today_count', 0)}",
+             f"ترجمه کل : {settings.get('total_count', 0)}"]
     if note:
         lines.extend(["", html.escape(note)])
     rows = [rich_button_row(rich_button("› ترجمه متن", "tr_input", "success"),
@@ -5202,7 +5203,7 @@ async def translation_default_view(user_id: int, note: str = "") -> str:
     settings = await _tr_settings(str(user_id))
     lines = ["<b>Sᴀʟғ1 · زبان پیش فرض ترجمه</b>", "",
              "زبان مقصد پیش فرض را انتخاب کنید.", "",
-             f"زبان فعلی | {tr_language_name(settings['default_target'])}"]
+             f"زبان فعلی : {tr_language_name(settings['default_target'])}"]
     if note:
         lines.extend(["", html.escape(note)])
     rows = _tr_language_buttons("tr_set_default")
@@ -5214,17 +5215,9 @@ async def translation_default_view(user_id: int, note: str = "") -> str:
 async def translation_result_view(user_id: int, original: str,
                                   result: dict, note: str = "") -> str:
     settings = await _tr_settings(str(user_id))
-    source = result.get("source")
-    lines = [f"<b>Sᴀʟғ1 · ترجمه به {tr_language_name(result['target'])}</b>",
-             ""]
-    if source in TR_LANGUAGES:
-        lines.append(f"زبان مبدا | {tr_language_name(source)}")
-        lines.append("")
-    lines.append(html.escape(result["text"]))
-    if settings.get("show_original"):
-        lines.extend(["", "متن اصلی", html.escape(original)])
-    if note:
-        lines.extend(["", html.escape(note)])
+    lines = tr_result_lines(original, result,
+                            bool(settings.get("show_original")), note,
+                            RICH_DIVIDER)
     rows = _tr_language_buttons("tr_to")
     rows.append(rich_button_row(rich_button(
         "› ارسال به پیام های ذخیره شده", "tr_send_saved", "success")))
@@ -5251,11 +5244,15 @@ async def _tr_do(user_id: int, text: str, target: str | None):
 
 
 def _tr_result_text(original: str, result: dict, show_original: bool) -> str:
-    lines = [f"<b>ترجمه به {tr_language_name(result['target'])}</b>", "",
-             html.escape(result["text"])]
-    if show_original:
-        lines.extend(["", "متن اصلی", html.escape(original)])
-    return "\n".join(lines)
+    return "\n".join(tr_result_lines(original, result, show_original,
+                                      divider=RICH_DIVIDER))
+
+
+def _tr_plain_html(source: str) -> str:
+    """Same rich layout as Bot API HTML for editing the owner's own
+    message where the bot cannot post a native Rich Message."""
+    return (source.replace(RICH_DIVIDER, "─" * 18)
+            .replace(" : ", " | "))
 
 
 async def handle_translation_command(event, customer_id: str,
@@ -5289,7 +5286,7 @@ async def handle_translation_command(event, customer_id: str,
             + f"\nترجمه کل | {settings.get('total_count', 0)}\n\n"
             "زبان پیش فرض ترجمه انگلیسی\n"
             "نمایش متن اصلی در ترجمه\n"
-            "ترجمه به انگلیسی سلام")
+            "ترجمه به انگلیسی سلام", parse_mode="html")
         return True
     if action == "help":
         await message.edit(
@@ -5299,7 +5296,7 @@ async def handle_translation_command(event, customer_id: str,
             "ترجمه سلام\n"
             "روی یک پیام ریپلای کنید و بنویسید ترجمه.\n"
             "زبان ها فارسی و انگلیسی و عربی و روسی و چینی "
-            "و اسپانیایی و فرانسوی است.")
+            "و اسپانیایی و فرانسوی است.", parse_mode="html")
         return True
     if action == "set_default":
         settings = await _tr_settings(customer_id)
@@ -5357,8 +5354,38 @@ async def handle_translation_command(event, customer_id: str,
             await message.edit(str(exc))
             return True
         settings = await _tr_settings(customer_id)
-        await message.edit(_tr_result_text(
-            original, result, bool(settings.get("show_original"))))
+        show_original = bool(settings.get("show_original"))
+        rich_text = _tr_result_text(original, result, show_original)
+        # Native Rich Message wherever the bot can post it: the bot
+        # chat itself, or a group/channel the bot belongs to. The
+        # owner's command message is removed once the rich result
+        # lands, so only the result remains. In a private chat or
+        # Saved Messages the bot cannot post here, so the owner's own
+        # message is edited with the same layout as parsed HTML
+        # instead of showing raw tags.
+        chat_type = _panel_chat_type(event, user_id)
+        chat_id = getattr(event, "chat_id", None)
+        delivered = False
+        if chat_type in {"bot_private", "group", "channel"} and chat_id:
+            try:
+                if chat_type == "bot_private":
+                    sent = await bot_send(
+                        user_id,
+                        await translation_result_view(
+                            user_id, original, result))
+                else:
+                    sent = await bot_send(int(chat_id), rich_text)
+                delivered = isinstance(sent, dict) and bool(sent.get("ok"))
+            except Exception:
+                delivered = False
+        if delivered:
+            try:
+                await message.delete()
+            except Exception:
+                pass
+        else:
+            await message.edit(_tr_plain_html(rich_text),
+                               parse_mode="html", link_preview=False)
         return True
     return False
 

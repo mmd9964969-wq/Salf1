@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html as _html
 import re
 import time
 
@@ -390,3 +391,29 @@ async def delete_data(pool, customer_id):
     await pool.execute(
         "delete from salf1_translation_settings where customer_id=$1",
         int(customer_id))
+
+
+def result_lines(original: str, result: dict, show_original: bool,
+                 note: str = "", divider: str = "[[RICH_DIVIDER]]") -> list[str]:
+    """Rich Message layout, same template family as «مرکز تاریخ».
+
+    Heading, subtitle, مشخصات/مقدار table rows, native divider, then
+    the translated text and the original in their own quoted
+    sections. Quoting keeps user text verbatim: a line containing
+    « : » or « - » inside the translation must never become a table
+    row, and raw tags must never reach the user.
+    """
+    lines = ["<b>« مرکز ترجمه »</b>", "",
+             "ترجمه متن به زبان مقصد", ""]
+    source = result.get("source")
+    if source in LANGUAGES:
+        lines.append(f"زبان مبدا : {language_name(source)}")
+    lines.append(f"زبان مقصد : {language_name(result['target'])}")
+    lines.extend(["", divider, "", "<b>ترجمه</b>", "",
+                  f"<blockquote>{_html.escape(result['text'])}</blockquote>"])
+    if show_original:
+        lines.extend(["", divider, "", "<b>متن اصلی</b>", "",
+                      f"<blockquote>{_html.escape(original)}</blockquote>"])
+    if note:
+        lines.extend(["", _html.escape(note)])
+    return lines
