@@ -150,6 +150,16 @@ from delete_reply import (
     execute as delete_reply_execute,
     parse_command as parse_delete_reply_command,
 )
+from tag_members import (
+    ADMINS as TAG_ADMINS,
+    ALL as TAG_ALL,
+    STOP as TAG_STOP,
+    execute as tag_execute,
+    fetch_members as tag_fetch_members,
+    is_group_entity as tag_is_group,
+    parse_command as parse_tag_command,
+    select_members as tag_select_members,
+)
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
@@ -2954,6 +2964,7 @@ PANEL_CALLBACKS = {
     "tr_main", "tr_input", "tr_default", "tr_original", "tr_delete",
     "tr_delete_confirm", "tr_send_saved", "tr_refresh",
     "delete_reply",
+    "tag_members",
     "panel_account",
     "panel_self",
     "panel_automation",
@@ -5990,6 +6001,144 @@ async def handle_delete_reply_command(event, customer_id: str,
     return True
 
 
+# ---------------------------------------------------------------------------
+# Tag members: «تگ همه» mentions every member, «تگ مدیران» only the
+# admins, each with an optional text after the command. «توقف تگ»
+# stops a run that is still sending. Logic in tag_members.py.
+# ---------------------------------------------------------------------------
+tag_runs: dict[tuple[str, int], asyncio.Event] = {}
+
+
+def tag_members_view() -> str:
+    return f"""<b>Sᴀʟғ1 · تگ اعضا</b>
+
+{RICH_DIVIDER}
+
+داخل گروه یکی از این دستورها را بنویسید.
+
+تگ همه | همه اعضا تگ می‌شوند.
+تگ مدیران | فقط مدیران گروه تگ می‌شوند.
+توقف تگ | تگ در حال انجام متوقف می‌شود.
+
+بعد از دستور می‌توانید متن هم بنویسید. مثال : تگ همه سلام بچه‌ها.
+اگر روی پیامی ریپلای کنید و دستور را بنویسید، تگ‌ها روی همان پیام می‌آیند.
+اعضا در چند پیام و با فاصله تگ می‌شوند تا حساب محدود نشود.
+ربات‌ها و حساب‌های حذف‌شده تگ نمی‌شوند.
+
+{RICH_DIVIDER}
+
+{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
+"""
+
+
+async def _tag_edit_note(client, entity, message_id: int, text: str):
+    try:
+        await client.edit_message(entity, int(message_id), text)
+    except Exception:
+        pass
+
+
+async def handle_tag_command(event, customer_id: str, text: str) -> bool:
+    """Owner-only tag-all / tag-admins in groups."""
+    if not getattr(event, "out", False):
+        return False
+    parsed = parse_tag_command(text)
+    if parsed is None:
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    if sender_id is not None and int(sender_id) != int(customer_id):
+        return False
+    mode, custom_text = parsed
+    client = getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None:
+        return True
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    entity = getattr(event, "chat", None)
+    message = getattr(event, "message", None)
+    command_id = int(getattr(message, "id", 0) or 0)
+    key = (str(customer_id), chat_id)
+
+    if mode == TAG_STOP:
+        stop_event = tag_runs.get(key)
+        if stop_event is None:
+            # No run here: leave the words untouched in conversation.
+            return False
+        stop_event.set()
+        try:
+            await client.delete_messages(entity or chat_id, [command_id],
+                                         revoke=True)
+        except Exception:
+            pass
+        return True
+
+    if entity is None:
+        try:
+            entity = await client.get_entity(chat_id)
+        except Exception:
+            entity = None
+    if entity is None or not tag_is_group(entity):
+        await _tag_edit_note(
+            client, entity or chat_id, command_id,
+            "تگ اعضا فقط داخل گروه انجام می‌شود.")
+        return True
+    if key in tag_runs:
+        await _tag_edit_note(
+            client, entity, command_id,
+            "تگ در همین گروه در حال انجام است. "
+            "برای توقف بنویسید توقف تگ.")
+        return True
+
+    # Fetch first so a hidden member list or missing access is
+    # reported on the command message instead of failing silently.
+    try:
+        users = tag_select_members(
+            await tag_fetch_members(client, entity, mode),
+            mode=mode, owner_id=int(customer_id))
+    except Exception as exc:
+        print(f"Tag fetch failed for {customer_key(customer_id)}: "
+              f"{type(exc).__name__}", flush=True)
+        users = []
+    if not users:
+        await _tag_edit_note(
+            client, entity, command_id,
+            "عضوی برای تگ پیدا نشد. فهرست اعضا در دسترس نیست "
+            "یا گروه عضوی ندارد.")
+        return True
+
+    reply_to = getattr(message, "reply_to", None)
+    reply_to_id = int(getattr(reply_to, "reply_to_msg_id", 0) or
+                      getattr(message, "reply_to_msg_id", 0) or 0)
+    try:
+        await client.delete_messages(entity, [command_id], revoke=True)
+    except Exception:
+        pass
+
+    stop_event = asyncio.Event()
+    tag_runs[key] = stop_event
+
+    async def _run():
+        try:
+            result = await tag_execute(
+                client, entity=entity, mode=mode,
+                owner_id=int(customer_id), custom_text=custom_text,
+                reply_to_id=reply_to_id, stop_event=stop_event,
+                users=users)
+            print(f"Tag run done for {customer_key(customer_id)}: "
+                  f"tagged={result['tagged']} "
+                  f"messages={result['messages']} "
+                  f"stopped={result['stopped']} "
+                  f"failed={result['failed']}", flush=True)
+        except Exception as exc:
+            print(f"Tag run failed for {customer_key(customer_id)}: "
+                  f"{type(exc).__name__}", flush=True)
+        finally:
+            if tag_runs.get(key) is stop_event:
+                tag_runs.pop(key, None)
+
+    asyncio.create_task(_run())
+    return True
+
+
 async def message_event(event, customer_id: str):
     # Private auto reply starts the instant the message lands and runs
     # concurrently: it must never wait behind timed-media handling.
@@ -6025,6 +6174,9 @@ async def message_event(event, customer_id: str):
         return
 
     if await handle_delete_reply_command(event, customer_id, text):
+        return
+
+    if await handle_tag_command(event, customer_id, text):
         return
 
     if await handle_timed_media_command(event, customer_id, text):
@@ -9499,6 +9651,7 @@ async def self_features_text(user_id: int):
 انیمیشن : 【 آماده 】
 ترجمه : 【 آماده 】
 حذف پیام : 【 آماده 】
+تگ اعضا : 【 آماده 】
 قابلیت‌های فعال : 【 {active_count} 】
 
 {RICH_DIVIDER}
@@ -9540,7 +9693,8 @@ async def self_features_text(user_id: int):
 
 {rich_button_row(rich_button("› خوشامدگویی و تعامل اعضا", "member_automation", "success"))}
 {rich_button_row(rich_button("› انیمیشن", "anim", "success"), rich_button("› ترجمه", "tr_main", "success"))}
-{rich_button_row(rich_button("› حذف پیام", "delete_reply", "success"), rich_button("› حضور پایدار در کال", "call_presence"))}
+{rich_button_row(rich_button("› حذف پیام", "delete_reply", "success"), rich_button("› تگ اعضا", "tag_members", "success"))}
+{rich_button_row(rich_button("› حضور پایدار در کال", "call_presence"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
 
@@ -11532,6 +11686,10 @@ async def process_callback(callback_query: dict):
 
     if data == "delete_reply":
         await bot_edit(chat_id, message_id, delete_reply_view())
+        return
+
+    if data == "tag_members":
+        await bot_edit(chat_id, message_id, tag_members_view())
         return
 
     if data in {"auto_reply", "ar_groups"}:
