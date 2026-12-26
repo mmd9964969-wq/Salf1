@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 from urllib.parse import urlparse
 import base64
 import hashlib
@@ -47,10 +48,17 @@ from member_automation import (
 )
 from call_presence import CallPresenceController, format_duration
 from panel_entry import (
+    INLINE_PANEL_QUERY,
+    bind_markup,
+    bind_rich_button_data,
+    extract_rich_buttons,
+    inline_panel_result,
+    is_inline_panel_query,
     panel_bot_username,
     panel_deep_link,
-    panel_redirect_markup,
     panel_redirect_text,
+    parse_bound_callback,
+    plain_html_text,
     unified_panel_markup,
 )
 from timed_media import (
@@ -474,6 +482,7 @@ http_session: ClientSession | None = None
 db_pool: asyncpg.Pool | None = None
 call_presence_controller: CallPresenceController | None = None
 bot_username = ""
+bot_supports_inline = None
 web_login_tokens: dict[str, dict] = {}
 clock_last_outputs: dict[str, dict] = {}
 clock_next_allowed: dict[str, float] = {}
@@ -2888,6 +2897,11 @@ command_seen: dict[str, float] = {}
 command_locks: dict[str, asyncio.Lock] = {}
 panel_sessions: dict[str, dict] = {}
 bot_user_id = 0
+# (inline_message_id, owner_id) while an inline panel callback runs,
+# so bot_edit edits that same inline message instead of a chat message.
+_inline_panel_context = contextvars.ContextVar(
+    "inline_panel_context", default=None
+)
 
 
 def command_registry_entry(name: str) -> dict:
@@ -3139,19 +3153,43 @@ def _forwarded_message_id(forwarded) -> int | None:
     return None
 
 
+async def send_inline_panel(client, entity, username: str | None) -> bool:
+    """Open the panel menu in this chat as an inline result of the bot.
+
+    The self account asks @FarvahrSelfBot for its panel inline result
+    and sends that result here, so the menu itself appears in place
+    with the bot buttons and the via @FarvahrSelfBot tag.
+    """
+    try:
+        bot_entity = await client.get_entity(
+            "@" + panel_bot_username(username)
+        )
+        results = await client.inline_query(bot_entity, INLINE_PANEL_QUERY)
+        if not results:
+            print("Inline panel: bot returned no panel result")
+            return False
+        await results[0].click(entity)
+        return True
+    except Exception as exc:
+        print(
+            f"Inline panel via bot failed: {type(exc).__name__}: {exc}"
+        )
+        return False
+
+
 async def send_owner_panel(event, customer_id: str, is_owner: bool):
     """
     Execute پنل in the exact Telegram location where the connected
     self-account issued it.
 
     Delivery order:
-      1) Bot API -> destination directly. This is the preferred path because
-         the bot owns the message and its callbacks remain editable.
-      2) If the bot cannot write to that location (private chat with
-         someone else, a group the bot is not in, Saved Messages, a
-         channel), the self account rewrites its own «پنل» message into a
-         notice that the panel opens through @FarvahrSelfBot, with a
-         button deep-linking to the panel. Never stay silent.
+      1) Outside the bot chat, the same main menu opens right there as
+         an inline result of @FarvahrSelfBot (via @FarvahrSelfBot),
+         with owner-bound buttons the bot keeps editing in place.
+      2) Bot API -> destination directly, when inline mode is
+         unavailable but the bot can post there.
+      3) Only when neither works, a notice naming @FarvahrSelfBot, so
+         the command never stays silent.
     """
     if not is_owner:
         return False
@@ -3233,6 +3271,39 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
     async with lock:
         panel_text = await salf_panel_text(owner_id)
         panel_markup = salf_panel_markup()
+        entity = getattr(event, "chat", None) or destination_id
+
+        # The menu itself, right here, through @FarvahrSelfBot. The
+        # owner's own «پنل» message is removed once the panel lands so
+        # only the menu remains in the chat.
+        if chat_type != "bot_private" and await send_inline_panel(
+            client, entity, bot_username
+        ):
+            if message_id:
+                try:
+                    await client.delete_messages(entity, [message_id])
+                except Exception:
+                    pass
+            await panel_session_upsert(
+                customer_id,
+                destination_id,
+                None,
+                source_message_id=message_id,
+                section="main",
+                delivery="inline_via_bot",
+            )
+            await command_audit(
+                customer_id,
+                PANEL_COMMAND_NAME,
+                "executed",
+                source="self",
+                scope="ANYWHERE",
+                chat_id=destination_id,
+                chat_type=chat_type,
+                message_id=message_id,
+                delivery="inline_via_bot",
+            )
+            return True
 
         # Direct route. Saved Messages is deliberately excluded because a bot
         # cannot post to the user's Saved Messages.
@@ -3241,7 +3312,9 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
                 direct_result = await bot_send(
                     delivery_chat_id,
                     panel_text,
-                    panel_markup,
+                    panel_markup
+                    if chat_type == "bot_private"
+                    else bind_markup(panel_markup, owner_id),
                 )
                 if isinstance(direct_result, dict) and direct_result.get("ok"):
                     sent = direct_result.get("result") or {}
@@ -3278,15 +3351,13 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
                     f"{type(exc).__name__}: {exc}"
                 )
 
-        # The bot cannot post the panel here. Rewrite the owner's own
-        # «پنل» message into the @FarvahrSelfBot notice instead of
-        # staying silent, so the command always answers wherever it
-        # was written.
+        # Last resort only: inline mode unavailable and the bot cannot
+        # post here either. Name @FarvahrSelfBot instead of staying
+        # silent, so the command always answers wherever it was written.
         redirect_text = panel_redirect_text(bot_username)
         redirect_button = Button.url(
             "› باز کردن پنل", panel_deep_link(bot_username)
         )
-        entity = getattr(event, "chat", None) or destination_id
         delivered = False
         if message_id:
             try:
@@ -4598,7 +4669,44 @@ async def schedule_message_delete(chat_id: int, message_id: int, delay_seconds: 
         )
 
 
+def plain_panel_html(text: str) -> str:
+    return plain_html_text(render_custom_emoji(text))
+
+
+async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
+                          reply_markup: dict | None = None):
+    """Edit the inline panel message in place, buttons owner-bound."""
+    markup = reply_markup or extract_rich_buttons(text)
+    bound_markup = bind_markup(markup, owner_id) if markup else None
+    rich_html = bind_rich_button_data(
+        render_custom_emoji(rich_message_html(text)), owner_id
+    )
+    payload = {
+        "inline_message_id": inline_message_id,
+        "rich_message": {"html": rich_html, "is_rtl": True},
+        **({"reply_markup": bound_markup} if bound_markup else {}),
+    }
+    result = await bot_api("editMessageText", payload)
+    if isinstance(result, dict) and result.get("ok"):
+        return result
+    # Rich inline edit rejected: same page as Bot API HTML.
+    payload = {
+        "inline_message_id": inline_message_id,
+        "text": plain_panel_html(text),
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": True},
+        **({"reply_markup": bound_markup} if bound_markup else {}),
+    }
+    return await bot_api("editMessageText", payload)
+
+
 async def bot_edit(chat_id: int, message_id: int, text: str, reply_markup: dict | None = None):
+    inline_context = _inline_panel_context.get()
+    if inline_context and not message_id:
+        inline_message_id, owner_id = inline_context
+        return await bot_edit_inline(
+            inline_message_id, owner_id, text, reply_markup
+        )
     # Bot API Rich Messages are edited with editMessageText and its
     # rich_message parameter. There is no editRichMessage endpoint.
     payload = {
@@ -4620,12 +4728,13 @@ async def bot_edit(chat_id: int, message_id: int, text: str, reply_markup: dict 
     )
     return result
 
-async def bot_answer_callback(callback_id: str):
-    return await bot_api(
-        "answerCallbackQuery",
-        {"callback_query_id": callback_id},
-        timeout=10,
-    )
+async def bot_answer_callback(callback_id: str, text: str | None = None,
+                              show_alert: bool = False):
+    payload = {"callback_query_id": callback_id}
+    if text:
+        payload["text"] = text
+        payload["show_alert"] = bool(show_alert)
+    return await bot_api("answerCallbackQuery", payload, timeout=10)
 
 
 def trial_remaining_text(row) -> str:
@@ -8575,27 +8684,27 @@ async def process_bot_message(message: dict):
 
         chat_type = str(chat.get("type") or "").lower()
         if chat_type != "private":
-            # «پنل» outside the bot chat still answers: the panel opens
-            # through @FarvahrSelfBot, with a deep-link button.
+            # The bot is in this chat, so the same menu opens right
+            # here from @FarvahrSelfBot, buttons bound to its owner.
             if not claim_command(PANEL_COMMAND_NAME, str(user_id), int(chat["id"]), message_id):
                 return
             result = await bot_send(
                 int(chat["id"]),
-                panel_redirect_text(bot_username),
-                panel_redirect_markup(bot_username),
+                await salf_panel_text(user_id),
+                bind_markup(salf_panel_markup(), user_id),
             )
             delivered = bool(isinstance(result, dict) and result.get("ok"))
             await command_audit(
                 str(user_id),
                 PANEL_COMMAND_NAME,
                 "executed" if delivered else "error",
-                reason="" if delivered else "redirect_delivery_failed",
+                reason="" if delivered else "bot_send_rejected",
                 source="bot",
                 scope="BOT_PRIVATE_ONLY",
                 chat_id=int(chat["id"]),
                 chat_type=chat_type,
                 message_id=message_id,
-                delivery="bot_redirect" if delivered else "not_delivered",
+                delivery="bot_api_direct" if delivered else "not_delivered",
             )
             return
 
@@ -9007,17 +9116,91 @@ async def process_bot_message(message: dict):
         return
 
 
+async def process_inline_query(inline_query: dict):
+    """Answer @FarvahrSelfBot inline queries with the panel menu itself."""
+    query_id = inline_query.get("id")
+    from_user = inline_query.get("from") or {}
+    if not query_id or not from_user.get("id"):
+        return
+    if not is_inline_panel_query(inline_query.get("query")):
+        await bot_api(
+            "answerInlineQuery",
+            {"inline_query_id": query_id, "results": [],
+             "cache_time": 0, "is_personal": True},
+            timeout=10,
+        )
+        return
+    user_id = int(from_user["id"])
+    await ensure_bot_user(
+        user_id, from_user.get("username"),
+        from_user.get("first_name") or "کاربر",
+    )
+    panel_text = await salf_panel_text(user_id)
+    panel_markup = salf_panel_markup()
+    rich_html = render_custom_emoji(rich_message_html(panel_text))
+    result = await bot_api(
+        "answerInlineQuery",
+        {
+            "inline_query_id": query_id,
+            "results": [inline_panel_result(user_id, rich_html, panel_markup)],
+            "cache_time": 0,
+            "is_personal": True,
+        },
+        timeout=10,
+    )
+    if isinstance(result, dict) and result.get("ok"):
+        return
+    # Rich inline content rejected: same menu as Bot API HTML.
+    await bot_api(
+        "answerInlineQuery",
+        {
+            "inline_query_id": query_id,
+            "results": [inline_panel_result(
+                user_id, rich_html, panel_markup,
+                plain_html=plain_panel_html(panel_text),
+            )],
+            "cache_time": 0,
+            "is_personal": True,
+        },
+        timeout=10,
+    )
+
+
 async def process_callback(callback_query: dict):
     callback_id = callback_query.get("id")
     message = callback_query.get("message") or {}
     from_user = callback_query.get("from") or {}
     data = str(callback_query.get("data") or "")
     chat = message.get("chat") or {}
-    if not callback_id or not from_user.get("id") or not chat.get("id"):
+    inline_message_id = callback_query.get("inline_message_id")
+    if not callback_id or not from_user.get("id"):
+        return
+    if not chat.get("id") and not inline_message_id:
         return
 
     user_id = int(from_user["id"])
-    chat_id = int(chat["id"])
+    bound = parse_bound_callback(data)
+    if bound is not None:
+        owner_id, data = bound
+        if owner_id != user_id:
+            await bot_answer_callback(
+                callback_id,
+                "این پنل برای صاحب سلف است.",
+                show_alert=True,
+            )
+            return
+    elif inline_message_id:
+        # Inline panel buttons are always owner-bound; an unbound one
+        # is stale and must not let another person drive this panel.
+        await bot_answer_callback(
+            callback_id,
+            "پنل را دوباره با نوشتن پنل باز کنید.",
+            show_alert=True,
+        )
+        return
+    if inline_message_id:
+        _inline_panel_context.set((str(inline_message_id), user_id))
+    chat_id = int(chat["id"]) if chat.get("id") else user_id
     message_id = int(message.get("message_id", 0))
     _spawn_callback_task(bot_answer_callback(callback_id))
     # Panel session persistence is intentionally kept off the button-response path.
@@ -11073,7 +11256,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
 
 async def mini_bot_loop():
-    global bot_username, bot_user_id
+    global bot_username, bot_user_id, bot_supports_inline
     if not bot_configured():
         print("Mini bot is disabled: SALF1_BOT_TOKEN and DATABASE_URL are required.")
         return
@@ -11093,6 +11276,16 @@ async def mini_bot_loop():
 
     bot_username = str(identity["result"].get("username") or "").strip()
     bot_user_id = int(identity["result"].get("id") or 0)
+    bot_supports_inline = bool(
+        identity["result"].get("supports_inline_queries")
+    )
+    print(f"Bot inline mode supported: {bot_supports_inline}")
+    if not bot_supports_inline:
+        print(
+            "Inline panel needs inline mode enabled for the bot in "
+            "BotFather (/setinline); until then پنل elsewhere falls "
+            "back to direct bot delivery or the notice."
+        )
     await validate_custom_emoji_config()
     webhook_url = f"{LOGIN_BASE_URL}/bot/webhook"
     webhook_result = await bot_api(
@@ -11100,7 +11293,10 @@ async def mini_bot_loop():
         {
             "url": webhook_url,
             "secret_token": WEBHOOK_SECRET,
-            "allowed_updates": ["message", "callback_query"],
+            "allowed_updates": [
+                "message", "callback_query",
+                "inline_query", "chosen_inline_result",
+            ],
             "drop_pending_updates": False,
         },
         timeout=15,
@@ -11673,7 +11869,9 @@ async def bot_webhook(request: web.Request):
 
     try:
         update = await request.json()
-        if update.get("callback_query"):
+        if update.get("inline_query"):
+            await process_inline_query(update["inline_query"])
+        elif update.get("callback_query"):
             await process_callback(update["callback_query"])
         elif update.get("message"):
             await process_bot_message(update["message"])

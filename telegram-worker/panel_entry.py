@@ -1,15 +1,21 @@
 """Panel entry routing helpers for FarvahrSelf.
 
-The panel itself lives in the bot chat (@FarvahrSelfBot). When the owner
-writes «پنل» somewhere the bot cannot post (a private chat with someone
-else, a group the bot is not in, Saved Messages, a channel), the self
-account must not stay silent: it rewrites its own command message into a
-short notice that the panel opens through @FarvahrSelfBot, with a button
-that deep-links straight to the panel.
+The panel is the bot main menu. When the owner writes «پنل» anywhere
+(a private chat with someone else, a group, Saved Messages, a channel),
+the same menu opens right there through @FarvahrSelfBot as an inline
+result of the bot, so the message carries the bot buttons and shows
+«via @FarvahrSelfBot». It is never replaced by a notice telling the
+owner to go open the panel somewhere else; the redirect notice below
+remains only as a last resort when inline mode is unavailable and the
+bot cannot post to the destination either.
 
-The bot main menu and the panel are one and the same screen, so the
-unified markup below is shared by /start, the home callback and «پنل».
+Inline panel buttons are bound to the panel owner: another person who
+sees the panel in a shared chat cannot drive the owner self account
+by pressing its buttons.
 """
+
+import copy
+import re
 
 DEFAULT_PANEL_BOT_USERNAME = "FarvahrSelfBot"
 PANEL_START_PAYLOAD = "panel"
@@ -73,4 +79,129 @@ def unified_panel_markup(button_factory=None) -> dict:
              btn("› پشتیبانی", "support")],
             [btn("› کانال رسمی", "channel")],
         ]
+    }
+
+
+INLINE_PANEL_QUERY = "panel"
+INLINE_CALLBACK_PREFIX = "ip"
+_RICH_BUTTON_RE = re.compile(
+    r'<tg-button\b[^>]*\bdata="([^"]+)"[^>]*>(.*?)</tg-button>',
+    re.DOTALL,
+)
+_RICH_BUTTON_ROW_RE = re.compile(
+    r"<tg-button-row\b[^>]*>(.*?)</tg-button-row>", re.DOTALL
+)
+
+
+def is_inline_panel_query(query: str | None) -> bool:
+    """«@FarvahrSelfBot», «@FarvahrSelfBot panel» and «@FarvahrSelfBot پنل»."""
+    normalized = str(query or "").strip().lstrip("/").casefold()
+    return normalized in {"", "panel", "پنل"}
+
+
+def bind_callback_data(data: str, owner_id: int) -> str:
+    data = str(data or "")
+    if parse_bound_callback(data) is not None:
+        return data
+    return f"{INLINE_CALLBACK_PREFIX}:{int(owner_id)}:{data}"
+
+
+def parse_bound_callback(data: str | None):
+    match = re.match(r"^ip:(\d+):(.+)$", str(data or ""), re.DOTALL)
+    if not match:
+        return None
+    return int(match.group(1)), match.group(2)
+
+
+def bind_markup(markup: dict | None, owner_id: int) -> dict | None:
+    """Copy of the markup with every callback bound to the panel owner."""
+    if not markup:
+        return markup
+    bound = copy.deepcopy(markup)
+    for row in bound.get("inline_keyboard", []):
+        for button in row:
+            if button.get("callback_data"):
+                button["callback_data"] = bind_callback_data(
+                    button["callback_data"], owner_id
+                )
+    return bound
+
+
+def bind_rich_button_data(text: str, owner_id: int) -> str:
+    """Bind callback data embedded in Rich Message <tg-button> rows."""
+
+    def replace(match):
+        return (
+            match.group(1)
+            + bind_callback_data(match.group(2), owner_id)
+            + match.group(3)
+        )
+
+    return re.sub(
+        r'(<tg-button\b[^>]*\bdata=")([^"]+)(")', replace, str(text or "")
+    )
+
+
+def extract_rich_buttons(text: str) -> dict | None:
+    """Inline keyboard equivalent of Rich Message button rows, if any."""
+    source = str(text or "")
+    rows = []
+    row_spans = []
+    for row_match in _RICH_BUTTON_ROW_RE.finditer(source):
+        row_spans.append(row_match.span())
+        row = [
+            {"text": re.sub(r"<[^>]+>", "", label).strip(),
+             "callback_data": data}
+            for data, label in _RICH_BUTTON_RE.findall(row_match.group(1))
+        ]
+        if row:
+            rows.append(row)
+    loose = [
+        {"text": re.sub(r"<[^>]+>", "", label).strip(), "callback_data": data}
+        for match in _RICH_BUTTON_RE.finditer(source)
+        if not any(start <= match.start() < end for start, end in row_spans)
+        for data, label in [match.groups()]
+    ]
+    rows.extend([button] for button in loose)
+    return {"inline_keyboard": rows} if rows else None
+
+
+def plain_html_text(source: str) -> str:
+    """Bot API HTML version of a panel page, for non-rich inline edits."""
+    text = str(source or "").replace("\\n", "\n")
+    text = text.replace("[[RICH_DIVIDER]]", "\n")
+    text = _RICH_BUTTON_ROW_RE.sub("", text)
+    text = _RICH_BUTTON_RE.sub("", text)
+    text = re.sub(r"</?(?:p|h[1-6]|li|tr|ul|ol|table|thead|tbody)[^>]*>", "\n", text)
+    text = re.sub(r"</?(?:td|th)[^>]*>", " | ", text)
+    text = re.sub(r"<hr\s*/?>", "\n", text)
+    text = re.sub(
+        r"</?(?!(?:b|strong|i|em|u|s|strike|del|code|pre|blockquote|a|tg-emoji|tg-spoiler)\b)[a-zA-Z][^>]*>",
+        "",
+        text,
+    )
+    text = re.sub(r"[◈⛂★]\s*", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip() or "<b>پنل سلف</b>"
+
+
+def inline_panel_result(owner_id: int, rich_html: str, markup: dict,
+                        plain_html: str | None = None) -> dict:
+    """The panel itself as an inline result of @FarvahrSelfBot."""
+    if plain_html is not None:
+        content = {
+            "message_text": plain_html,
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": True},
+        }
+    else:
+        content = {"rich_message": {"html": rich_html, "is_rtl": True}}
+    return {
+        "type": "article",
+        "id": f"panel-{int(owner_id)}",
+        "title": "پنل سلف",
+        "description": "منوی اصلی سلف",
+        "input_message_content": content,
+        "reply_markup": bind_markup(markup, owner_id),
     }
