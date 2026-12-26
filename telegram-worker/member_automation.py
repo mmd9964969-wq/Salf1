@@ -401,6 +401,10 @@ async def existing_member_automation_deliveries(
     }
 
 
+# Recovery window: only joins from the last few minutes are recovered.
+# Older joins never get a late welcome (no backlog flood on enable/start).
+MEMBER_RECONCILE_WINDOW_SECONDS = 5 * 60
+
 # Synthetic delivery keys for joins recovered without a service message
 # (admin log / participant update). The offsets keep them far away from
 # real group message ids while staying inside bigint range.

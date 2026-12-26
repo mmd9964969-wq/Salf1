@@ -260,3 +260,19 @@ class RecentDeliveryDedupTests(unittest.IsolatedAsyncioTestCase):
             Pool(False), 1, -100, 20, "welcome"))
         self.assertFalse(await recent_member_automation_delivery(
             None, 1, -100, 20, "welcome"))
+
+
+class NoOldWelcomeTests(unittest.TestCase):
+    def test_recovery_window_only_recent_joins(self):
+        from datetime import datetime, timedelta, timezone
+        from member_automation import (
+            MEMBER_RECONCILE_WINDOW_SECONDS, join_message_is_recent)
+        self.assertEqual(MEMBER_RECONCILE_WINDOW_SECONDS, 300)
+        now = datetime(2026, 12, 26, 13, 30, tzinfo=timezone.utc)
+        self.assertTrue(join_message_is_recent(
+            now - timedelta(minutes=4), now, MEMBER_RECONCILE_WINDOW_SECONDS))
+        # Old joins never get a late welcome.
+        self.assertFalse(join_message_is_recent(
+            now - timedelta(minutes=6), now, MEMBER_RECONCILE_WINDOW_SECONDS))
+        self.assertFalse(join_message_is_recent(
+            now - timedelta(hours=3), now, MEMBER_RECONCILE_WINDOW_SECONDS))

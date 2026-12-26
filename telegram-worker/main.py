@@ -43,6 +43,7 @@ from member_automation import (
     recent_member_automation_delivery,
     ADMIN_LOG_ACTION_OFFSET,
     PARTICIPANT_ACTION_OFFSET,
+    MEMBER_RECONCILE_WINDOW_SECONDS,
 )
 from call_presence import CallPresenceController, format_duration
 from runtime_guards import (
@@ -7027,7 +7028,6 @@ async def handle_member_automation_raw_update(update, customer_id: str):
 
 
 _member_reconcile_locks: dict = {}
-MEMBER_RECONCILE_WINDOW_SECONDS = 3 * 60 * 60
 # History fallback only: a busy group pushes a join out of a small fixed
 # window in minutes, so scan deep enough to cover the whole window.
 MEMBER_RECONCILE_SCAN_LIMIT = 1500
@@ -7083,9 +7083,16 @@ async def _reconcile_admin_log(client, customer_id, chat_id, entity, reason, now
             continue
         joins.append((int(getattr(event, "id", 0) or 0), uid,
                       getattr(event, "date", None)))
+    existing = await existing_member_automation_deliveries(
+        db_pool, int(customer_id), int(chat_id),
+        [ADMIN_LOG_ACTION_OFFSET + event_id for event_id, _uid, _d in joins])
     recovered = 0
+    skipped_existing = 0
     for event_id, uid, event_date in reversed(joins):  # oldest first
         if event_id <= 0:
+            continue
+        if (ADMIN_LOG_ACTION_OFFSET + event_id, uid, "welcome") in existing:
+            skipped_existing += 1
             continue
         recovered += 1
         try:
@@ -7097,7 +7104,8 @@ async def _reconcile_admin_log(client, customer_id, chat_id, entity, reason, now
             _ma_log("reconcile_error", customer_id, chat_id, uid,
                     reason=type(exc).__name__)
     return {"source": "admin_log", "events": len(events),
-            "joins": len(joins), "recovered": recovered}
+            "joins": len(joins), "recovered": recovered,
+            "skipped_existing": skipped_existing}
 
 
 async def _reconcile_history(client, customer_id, chat_id, entity, reason,
