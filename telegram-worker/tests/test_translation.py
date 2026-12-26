@@ -73,6 +73,33 @@ class TranslateTests(unittest.TestCase):
         self.assertEqual(again["text"], result["text"])
         self.assertEqual(len(calls), 1)  # second call served from cache
 
+    def test_microsoft_fetch_parsing(self):
+        class Response:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return [{"detectedLanguage": {"language": "fa"},
+                         "translations": [{"text": "Hi &amp; bye",
+                                           "to": "en"}]}]
+
+        class Session:
+            def post(self, url, params=None, json=None):
+                assert "edge.microsoft.com" in url
+                assert params == {"to": "en"}
+                assert json == ["سلام"]
+                return Response()
+
+        text, source = asyncio.run(
+            tr._fetch_microsoft(Session(), "سلام", "en"))
+        self.assertEqual(text, "Hi & bye")
+        self.assertEqual(source, "fa")
+
     def test_invalid_target(self):
         with self.assertRaises(ValueError):
             asyncio.run(tr.translate_text("سلام", "de"))

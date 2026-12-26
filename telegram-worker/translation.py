@@ -215,19 +215,27 @@ async def _fetch_google(session, chunk: str, target: str):
     return translated, source
 
 
-async def _fetch_argos(session, chunk: str, target: str):
-    url = "https://translate.argosopentech.com/translate"
-    source = detect_language(chunk) or "auto"
-    payload = {"q": chunk, "source": source, "target": target,
-               "format": "text"}
-    async with session.post(url, json=payload) as response:
+async def _fetch_microsoft(session, chunk: str, target: str):
+    # Microsoft Edge browser translation endpoint. No key is needed and
+    # it is not exhausted by shared datacenter IPs the way the Google
+    # and MyMemory free endpoints are. The old Argos public instance
+    # no longer resolves, so it was removed from the chain.
+    import html as _html
+
+    url = "https://edge.microsoft.com/translate/translatetext"
+    async with session.post(url, params={"to": target},
+                            json=[chunk]) as response:
         if response.status != 200:
-            raise TranslationError("argos_status")
+            raise TranslationError("microsoft_status")
         data = await response.json(content_type=None)
-    translated = str(data.get("translatedText") or "")
+    first = data[0] if isinstance(data, list) and data else {}
+    translations = first.get("translations") or []
+    translated = str(translations[0].get("text") or "") if translations else ""
+    translated = _html.unescape(translated)
     if not translated.strip():
-        raise TranslationError("argos_empty")
-    return translated, source if source != "auto" else None
+        raise TranslationError("microsoft_empty")
+    source = (first.get("detectedLanguage") or {}).get("language")
+    return translated, source
 
 
 async def _fetch_mymemory(session, chunk: str, target: str):
@@ -275,7 +283,8 @@ async def translate_text(text: str, target: str, fetcher=None) -> dict:
                     results.append(chunk)
                     continue
                 last_error = None
-                for fetch in (_fetch_google, _fetch_argos, _fetch_mymemory):
+                for fetch in (_fetch_microsoft, _fetch_google,
+                              _fetch_mymemory):
                     try:
                         translated, found = await fetch(session, chunk, target)
                         break
