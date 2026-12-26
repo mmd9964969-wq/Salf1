@@ -146,6 +146,10 @@ from translation import (
     translate_text as tr_translate_text,
     validate_text as tr_validate_text,
 )
+from delete_reply import (
+    execute as delete_reply_execute,
+    parse_command as parse_delete_reply_command,
+)
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
@@ -2949,6 +2953,7 @@ PANEL_CALLBACKS = {
     "anim_create", "anim_delete", "anim_delete_confirm", "anim_final_toggle",
     "tr_main", "tr_input", "tr_default", "tr_original", "tr_delete",
     "tr_delete_confirm", "tr_send_saved", "tr_refresh",
+    "delete_reply",
     "panel_account",
     "panel_self",
     "panel_automation",
@@ -5907,6 +5912,84 @@ async def handle_self_command(event, customer_id: str, text: str):
     return True
 
 
+# ---------------------------------------------------------------------------
+# Delete reply: reply to a message and write «حذف» (only for me) or
+# «حذف دوطرفه» (for everyone). The command message is removed too and
+# no text reply is ever sent. Logic in delete_reply.py.
+# ---------------------------------------------------------------------------
+def delete_reply_view() -> str:
+    return f"""<b>Sᴀʟғ1 · حذف پیام</b>
+
+{RICH_DIVIDER}
+
+روی پیام موردنظر ریپلای کنید و یکی از این دستورها را بنویسید.
+
+حذف | پیام فقط برای شما حذف می‌شود.
+حذف دوطرفه | پیام برای همه حذف می‌شود.
+
+پیام دستور هم خودش حذف می‌شود و هیچ پاسخ متنی ارسال نمی‌شود.
+در سوپرگروه و کانال حذف فقط برای شما در تلگرام وجود ندارد و دستور «حذف» پیام را برای دیگران دست نمی‌زند.
+
+{RICH_DIVIDER}
+
+{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
+"""
+
+
+async def handle_delete_reply_command(event, customer_id: str,
+                                      text: str) -> bool:
+    """Owner-only silent delete of the replied message."""
+    if not getattr(event, "out", False):
+        return False
+    mode = parse_delete_reply_command(text)
+    if mode is None:
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    if sender_id is not None and int(sender_id) != int(customer_id):
+        return False
+    message = getattr(event, "message", None)
+    reply_to = getattr(message, "reply_to", None)
+    target_id = int(getattr(reply_to, "reply_to_msg_id", 0) or
+                    getattr(message, "reply_to_msg_id", 0) or 0)
+    if not target_id:
+        # No reply: leave the word untouched in normal conversation.
+        return False
+    client = getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None:
+        return True
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    command_entity = getattr(event, "chat", None) or chat_id
+    target_entity = command_entity
+    target_chat_id = chat_id
+    # Cross-chat quote reply: the target lives in another chat.
+    reply_peer = getattr(reply_to, "reply_to_peer_id", None)
+    if reply_peer is not None:
+        try:
+            resolved = await client.get_entity(reply_peer)
+            target_entity = resolved
+            target_chat_id = int(getattr(resolved, "id", 0) or 0)
+            if type(resolved).__name__ == "Channel":
+                target_chat_id = -1000000000000 - target_chat_id
+            elif type(resolved).__name__ == "Chat":
+                target_chat_id = -target_chat_id
+        except Exception:
+            pass
+    try:
+        await delete_reply_execute(
+            client,
+            command_entity=command_entity,
+            command_id=int(getattr(message, "id", 0) or 0),
+            target_entity=target_entity,
+            target_id=target_id,
+            mode=mode,
+            target_chat_id=target_chat_id,
+        )
+    except Exception as exc:
+        print(f"Delete reply failed for {customer_key(customer_id)}: "
+              f"{type(exc).__name__}", flush=True)
+    return True
+
+
 async def message_event(event, customer_id: str):
     # Private auto reply starts the instant the message lands and runs
     # concurrently: it must never wait behind timed-media handling.
@@ -5939,6 +6022,9 @@ async def message_event(event, customer_id: str):
     if timed_handled:
         return
     if not text:
+        return
+
+    if await handle_delete_reply_command(event, customer_id, text):
         return
 
     if await handle_timed_media_command(event, customer_id, text):
@@ -9412,6 +9498,7 @@ async def self_features_text(user_id: int):
 پاسخ خودکار پیوی : {"【 فعال 】" if par_enabled else "【 خاموش 】"}
 انیمیشن : 【 آماده 】
 ترجمه : 【 آماده 】
+حذف پیام : 【 آماده 】
 قابلیت‌های فعال : 【 {active_count} 】
 
 {RICH_DIVIDER}
@@ -9453,7 +9540,7 @@ async def self_features_text(user_id: int):
 
 {rich_button_row(rich_button("› خوشامدگویی و تعامل اعضا", "member_automation", "success"))}
 {rich_button_row(rich_button("› انیمیشن", "anim", "success"), rich_button("› ترجمه", "tr_main", "success"))}
-{rich_button_row(rich_button("› حضور پایدار در کال", "call_presence"))}
+{rich_button_row(rich_button("› حذف پیام", "delete_reply", "success"), rich_button("› حضور پایدار در کال", "call_presence"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
 
@@ -11441,6 +11528,10 @@ async def process_callback(callback_query: dict):
 
     if data.startswith("tr_"):
         await handle_translation_callback(data, user_id, chat_id, message_id)
+        return
+
+    if data == "delete_reply":
+        await bot_edit(chat_id, message_id, delete_reply_view())
         return
 
     if data in {"auto_reply", "ar_groups"}:
