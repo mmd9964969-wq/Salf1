@@ -447,7 +447,7 @@ async def recent_member_automation_delivery(
             where customer_id=$1 and chat_id=$2 and user_id=$3
               and delivery_type=$4
               and status in ('pending','processing','sent')
-              and created_at >= $5 - interval '2 minutes'
+              and created_at >= $5::timestamptz - interval '2 minutes'
             limit 1
         """, int(customer_id), int(chat_id), int(user_id), delivery_type,
             since)

@@ -7088,10 +7088,14 @@ async def _reconcile_admin_log(client, customer_id, chat_id, entity, reason, now
         if event_id <= 0:
             continue
         recovered += 1
-        await _reconcile_enqueue(
-            customer_id, chat_id, entity,
-            ADMIN_LOG_ACTION_OFFSET + event_id, [uid], reason,
-            join_at=event_date)
+        try:
+            await _reconcile_enqueue(
+                customer_id, chat_id, entity,
+                ADMIN_LOG_ACTION_OFFSET + event_id, [uid], reason,
+                join_at=event_date)
+        except Exception as exc:
+            _ma_log("reconcile_error", customer_id, chat_id, uid,
+                    reason=type(exc).__name__)
     return {"source": "admin_log", "events": len(events),
             "joins": len(joins), "recovered": recovered}
 
