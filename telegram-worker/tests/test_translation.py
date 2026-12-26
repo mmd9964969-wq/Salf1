@@ -109,35 +109,19 @@ if __name__ == "__main__":
     unittest.main()
 
 
+
 class ResultLayoutTests(unittest.TestCase):
-    def test_rich_layout(self):
+    def test_only_translated_text_nothing_extra(self):
         lines = tr.result_lines(
             "سلام به انگلیسی",
             {"text": "Hello in English", "source": "fa", "target": "en"},
             True)
-        text = "\n".join(lines)
-        self.assertEqual(lines[0], "<b>« مرکز ترجمه »</b>")
-        self.assertIn("زبان مبدا : فارسی", lines)
-        self.assertIn("زبان مقصد : انگلیسی", lines)
-        self.assertIn("<b>ترجمه</b>", lines)
-        self.assertIn("<blockquote>Hello in English</blockquote>", lines)
-        self.assertIn("<b>متن اصلی</b>", lines)
-        self.assertIn("<blockquote>سلام به انگلیسی</blockquote>", lines)
-        self.assertEqual(text.count("[[RICH_DIVIDER]]"), 2)
+        self.assertEqual(lines, ["Hello in English"])
 
     def test_user_text_stays_verbatim_and_escaped(self):
         lines = tr.result_lines(
-            "قیمت : 5 - تومان <b>x</b>",
-            {"text": "Price : 5 - tomans", "source": None, "target": "en"},
+            "قیمت : 5 - تومان",
+            {"text": "Price : 5 - <b>tomans</b>", "source": None,
+             "target": "en"},
             True)
-        self.assertIn("<blockquote>Price : 5 - tomans</blockquote>", lines)
-        self.assertIn(
-            "<blockquote>قیمت : 5 - تومان &lt;b&gt;x&lt;/b&gt;</blockquote>",
-            lines)
-        self.assertNotIn("زبان مبدا : فارسی", lines)
-
-    def test_original_hidden(self):
-        lines = tr.result_lines(
-            "سلام", {"text": "Hello", "source": "fa", "target": "en"},
-            False)
-        self.assertNotIn("<b>متن اصلی</b>", lines)
+        self.assertEqual(lines, ["Price : 5 - &lt;b&gt;tomans&lt;/b&gt;"])

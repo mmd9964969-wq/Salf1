@@ -5243,18 +5243,6 @@ async def _tr_do(user_id: int, text: str, target: str | None):
     return original, result
 
 
-def _tr_result_text(original: str, result: dict, show_original: bool) -> str:
-    return "\n".join(tr_result_lines(original, result, show_original,
-                                      divider=RICH_DIVIDER))
-
-
-def _tr_plain_html(source: str) -> str:
-    """Same rich layout as Bot API HTML for editing the owner's own
-    message where the bot cannot post a native Rich Message."""
-    return (source.replace(RICH_DIVIDER, "─" * 18)
-            .replace(" : ", " | "))
-
-
 async def handle_translation_command(event, customer_id: str,
                                      text: str) -> bool:
     """Owner-only translation commands on the owner's own message."""
@@ -5353,39 +5341,10 @@ async def handle_translation_command(event, customer_id: str,
         except (ValueError, TranslationError) as exc:
             await message.edit(str(exc))
             return True
-        settings = await _tr_settings(customer_id)
-        show_original = bool(settings.get("show_original"))
-        rich_text = _tr_result_text(original, result, show_original)
-        # Native Rich Message wherever the bot can post it: the bot
-        # chat itself, or a group/channel the bot belongs to. The
-        # owner's command message is removed once the rich result
-        # lands, so only the result remains. In a private chat or
-        # Saved Messages the bot cannot post here, so the owner's own
-        # message is edited with the same layout as parsed HTML
-        # instead of showing raw tags.
-        chat_type = _panel_chat_type(event, user_id)
-        chat_id = getattr(event, "chat_id", None)
-        delivered = False
-        if chat_type in {"bot_private", "group", "channel"} and chat_id:
-            try:
-                if chat_type == "bot_private":
-                    sent = await bot_send(
-                        user_id,
-                        await translation_result_view(
-                            user_id, original, result))
-                else:
-                    sent = await bot_send(int(chat_id), rich_text)
-                delivered = isinstance(sent, dict) and bool(sent.get("ok"))
-            except Exception:
-                delivered = False
-        if delivered:
-            try:
-                await message.delete()
-            except Exception:
-                pass
-        else:
-            await message.edit(_tr_plain_html(rich_text),
-                               parse_mode="html", link_preview=False)
+        # Only the translated text, nothing extra: the owner's own
+        # command message becomes exactly the translation.
+        await message.edit(result["text"], parse_mode=None,
+                           link_preview=False)
         return True
     return False
 
