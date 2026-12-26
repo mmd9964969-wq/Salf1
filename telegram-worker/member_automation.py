@@ -48,12 +48,12 @@ def render_member_automation_message(template: str, user: Any, group_title: str)
         raise ValueError("شناسه کاربر برای ساخت تگ معتبر نیست.")
 
     username = _user_value(user, "username").lstrip("@")
-    first_name = _user_value(user, "first_name", "کاربر")
+    first_name = _user_value(user, "first_name")
     last_name = _user_value(user, "last_name")
     display_name = " ".join(part for part in (first_name, last_name) if part).strip() or "کاربر"
-    # Jawati's rule: a user with a username keeps @username only.
-    # A numeric-id user without a username gets their account name
-    # linked as a clickable tag, also in place of {username}.
+    # The name itself is always a clickable profile tag, whether or not the
+    # member has a username. {mention} and {username} keep @username when
+    # one exists; without a username they use the linked account name.
     # Telethon: tg://user?id= may fail when the sender has no cached
     # access hash for this member; tg://user?ref= (User.ref) is reliable.
     mention_ref = _user_value(user, "mention_ref") or _user_value(user, "ref")
@@ -65,18 +65,25 @@ def render_member_automation_message(template: str, user: Any, group_title: str)
         f'<a href="{mention_href}">'
         f"{html.escape(display_name)}</a>"
     )
+    linked_first_name_html = (
+        f'<a href="{mention_href}">'
+        f"{html.escape(first_name or display_name)}</a>"
+    )
     mention_html = html.escape(f"@{username}") if username else linked_name_html
     username_html = html.escape(f"@{username}") if username else linked_name_html
 
-    # The mention is mandatory for both welcome and pinned-message reminders.
-    if "{mention}" not in value:
+    # A clickable tag is mandatory for welcome and pinned-message
+    # reminders. Any of these variables already provides it, so only append
+    # {mention} when the template names the member in no way at all. This
+    # also stops a second duplicate tag line under a {first_name} welcome.
+    if not any(token in value for token in ("{mention}", "{username}", "{first_name}")):
         value = value.rstrip() + "\n{mention}"
 
     rendered = html.escape(value, quote=False)
     replacements = {
         "{mention}": mention_html,
         "{username}": username_html,
-        "{first_name}": html.escape(first_name) if username else linked_name_html,
+        "{first_name}": linked_first_name_html,
         "{user_id}": str(int(user_id)),
         "{group_name}": html.escape(str(group_title or "")),
     }

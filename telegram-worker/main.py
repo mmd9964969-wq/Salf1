@@ -7996,17 +7996,25 @@ async def _deliver_member_outbox_row(row):
         if _m:
             profile = await member_automation_resolve_profile(
                 client, entity, int(_m.group(1)))
-            if profile.get("username"):
-                rendered_text = _re.sub(
-                    r'<a href="tg://user\?id=\d+">.*?</a>',
-                    "@" + profile["username"], rendered_text)
-            elif profile.get("first_name") and profile.get("mention_ref"):
+            if profile.get("mention_ref"):
+                # Upgrade to the reliable ref link while keeping the exact
+                # rendered name as the clickable profile tag. Never swap
+                # the linked name for @username here.
                 display = " ".join(
                     x for x in (profile["first_name"], profile["last_name"]) if x)
+                def _upgrade_name_link(match):
+                    label = match.group(1)
+                    if label == "کاربر" and display:
+                        label = html.escape(display)
+                    return (f'<a href="tg://user?ref={profile["mention_ref"]}">'
+                            f"{label}</a>")
                 rendered_text = _re.sub(
-                    r'<a href="tg://user\?id=\d+">.*?</a>',
-                    f'<a href="tg://user?ref={profile["mention_ref"]}">'
-                    f'{html.escape(display)}</a>', rendered_text)
+                    r'<a href="tg://user\?id=\d+">(.*?)</a>',
+                    _upgrade_name_link, rendered_text, flags=_re.DOTALL)
+            elif profile.get("username") or profile.get("first_name"):
+                # Profile is known; keep the tg://user?id= name link as
+                # rendered instead of replacing the name with @username.
+                pass
             elif int(row.get("attempts") or 1) <= 3:
                 raise ConnectionError("mention_profile_unresolved")
         options = {"parse_mode": "html", "link_preview": False}

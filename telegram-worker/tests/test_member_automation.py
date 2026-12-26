@@ -34,17 +34,30 @@ class MemberAutomationTemplateTests(unittest.TestCase):
             last_name="Builder",
         )
 
-    def test_username_user_keeps_username_only_and_variables_expand(self):
+    def test_username_user_name_is_profile_link_and_variables_expand(self):
         rendered = render_member_automation_message(
             "سلام {first_name} · {group_name} · {mention} · {username} · {user_id}",
             self.user,
             "گروه آزمایشی",
         )
         self.assertIn("@javad_test", rendered)
-        self.assertNotIn("tg://user?id=", rendered)
-        self.assertIn("Javad", rendered)
+        self.assertIn('<a href="tg://user?id=123456789">Javad</a>', rendered)
         self.assertIn("گروه آزمایشی", rendered)
         self.assertIn("123456789", rendered)
+
+    def test_decorative_first_name_with_username_is_tagged(self):
+        user = SimpleNamespace(
+            id=777, username="donya_user",
+            first_name="▁ ▂ ▄ ▅ ▆ ▇ █ Donya █ ▇ ▆ ▅ ▄ ▂ ▁",
+            last_name="",
+        )
+        rendered = render_member_automation_message(
+            "سلام خوش اومدی رفیق - {first_name}", user, "گروه")
+        self.assertEqual(
+            rendered,
+            'سلام خوش اومدی رفیق - <a href="tg://user?id=777">'
+            "▁ ▂ ▄ ▅ ▆ ▇ █ Donya █ ▇ ▆ ▅ ▄ ▂ ▁</a>",
+        )
 
     def test_missing_username_uses_user_id_mention(self):
         user = SimpleNamespace(
@@ -53,7 +66,7 @@ class MemberAutomationTemplateTests(unittest.TestCase):
         rendered = render_member_automation_message("خوش آمدی {username}", user, "گروه")
         self.assertIn('<a href="tg://user?id=987654321">جواد جوادی</a>', rendered)
         self.assertTrue(rendered.endswith("</a>"))
-        self.assertIn("\n", rendered)
+        self.assertNotIn("\n", rendered)
 
     def test_user_supplied_html_is_escaped(self):
         rendered = render_member_automation_message(
