@@ -130,6 +130,21 @@ from animations import (
     save_settings as anim_save_settings,
     toggle_favorite as anim_toggle_favorite,
 )
+from translation import (
+    LANGUAGE_ORDER as TR_LANGUAGE_ORDER,
+    LANGUAGES as TR_LANGUAGES,
+    TranslationError,
+    delete_data as tr_delete_data,
+    detect_language as tr_detect_language,
+    get_settings as tr_get_settings,
+    init_translation_tables,
+    language_name as tr_language_name,
+    parse_command as parse_tr_command,
+    record_translation as tr_record,
+    save_settings as tr_save_settings,
+    translate_text as tr_translate_text,
+    validate_text as tr_validate_text,
+)
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
@@ -2931,6 +2946,8 @@ PANEL_CALLBACKS = {
     "par_delete", "par_delete_confirm", "par_refresh",
     "anim", "anim_settings", "anim_mine", "anim_favs", "anim_recent",
     "anim_create", "anim_delete", "anim_delete_confirm", "anim_final_toggle",
+    "tr_main", "tr_input", "tr_default", "tr_original", "tr_delete",
+    "tr_delete_confirm", "tr_send_saved", "tr_refresh",
     "panel_account",
     "panel_self",
     "panel_automation",
@@ -5140,6 +5157,310 @@ async def handle_animation_callback(data: str, user_id: int,
     return False
 
 
+# ---------------------------------------------------------------------------
+# Translation: 7 languages. «ترجمه به انگلیسی سلام» or reply «ترجمه».
+# The result replaces the owner's own command message; nothing is sent
+# automatically and private text is never logged. Logic in translation.py.
+# ---------------------------------------------------------------------------
+_translation_delete_pending: set[str] = set()
+_translation_last: dict[int, dict] = {}
+
+
+async def _tr_settings(customer_id: str) -> dict:
+    return await tr_get_settings(db_pool, int(customer_id))
+
+
+def _tr_language_buttons(prefix: str) -> list[str]:
+    buttons = [rich_button(f"› {TR_LANGUAGES[code][0]}", f"{prefix}:{code}")
+               for code in TR_LANGUAGE_ORDER]
+    return _anim_rows(buttons)
+
+
+async def translation_home_view(user_id: int, note: str = "") -> str:
+    settings = await _tr_settings(str(user_id))
+    lines = ["<b>Sᴀʟғ1 · ترجمه</b>", "",
+             "متن را به 7 زبان ترجمه کنید.",
+             "ترجمه به انگلیسی سلام", "",
+             f"زبان پیش فرض | {tr_language_name(settings['default_target'])}",
+             "نمایش متن اصلی | "
+             + ("روشن" if settings.get("show_original") else "خاموش"),
+             f"ترجمه امروز | {settings.get('today_count', 0)}",
+             f"ترجمه کل | {settings.get('total_count', 0)}"]
+    if note:
+        lines.extend(["", html.escape(note)])
+    rows = [rich_button_row(rich_button("› ترجمه متن", "tr_input", "success"),
+                            rich_button("› زبان پیش فرض", "tr_default"))]
+    rows.append(rich_button_row(
+        rich_button("› نمایش متن اصلی", "tr_original"),
+        rich_button("› حذف داده ترجمه", "tr_delete", "danger")))
+    rows.append(rich_button_row(rich_button("‹ بازگشت", "self_features",
+                                            "primary")))
+    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+
+
+async def translation_default_view(user_id: int, note: str = "") -> str:
+    settings = await _tr_settings(str(user_id))
+    lines = ["<b>Sᴀʟғ1 · زبان پیش فرض ترجمه</b>", "",
+             "زبان مقصد پیش فرض را انتخاب کنید.", "",
+             f"زبان فعلی | {tr_language_name(settings['default_target'])}"]
+    if note:
+        lines.extend(["", html.escape(note)])
+    rows = _tr_language_buttons("tr_set_default")
+    rows.append(rich_button_row(rich_button("‹ بازگشت", "tr_main",
+                                            "primary")))
+    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+
+
+async def translation_result_view(user_id: int, original: str,
+                                  result: dict, note: str = "") -> str:
+    settings = await _tr_settings(str(user_id))
+    source = result.get("source")
+    lines = [f"<b>Sᴀʟғ1 · ترجمه به {tr_language_name(result['target'])}</b>",
+             ""]
+    if source in TR_LANGUAGES:
+        lines.append(f"زبان مبدا | {tr_language_name(source)}")
+        lines.append("")
+    lines.append(html.escape(result["text"]))
+    if settings.get("show_original"):
+        lines.extend(["", "متن اصلی", html.escape(original)])
+    if note:
+        lines.extend(["", html.escape(note)])
+    rows = _tr_language_buttons("tr_to")
+    rows.append(rich_button_row(rich_button(
+        "› ارسال به پیام های ذخیره شده", "tr_send_saved", "success")))
+    rows.append(rich_button_row(rich_button("‹ بازگشت", "tr_main",
+                                            "primary")))
+    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+
+
+async def _tr_do(user_id: int, text: str, target: str | None):
+    """Resolve the target language and translate. Returns (original, result)."""
+    original = tr_validate_text(text)
+    settings = await _tr_settings(str(user_id))
+    if not target:
+        target = settings["default_target"]
+        detected = tr_detect_language(original)
+        if detected and detected == target:
+            target = "en" if target == "fa" else "fa"
+    result = await tr_translate_text(original, target)
+    _translation_last[int(user_id)] = {
+        "original": original, "translated": result["text"],
+        "target": result["target"], "source": result.get("source")}
+    _spawn_callback_task(tr_record(db_pool, int(user_id)))
+    return original, result
+
+
+def _tr_result_text(original: str, result: dict, show_original: bool) -> str:
+    lines = [f"<b>ترجمه به {tr_language_name(result['target'])}</b>", "",
+             html.escape(result["text"])]
+    if show_original:
+        lines.extend(["", "متن اصلی", html.escape(original)])
+    return "\n".join(lines)
+
+
+async def handle_translation_command(event, customer_id: str,
+                                     text: str) -> bool:
+    """Owner-only translation commands on the owner's own message."""
+    if not getattr(event, "out", False):
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    if sender_id is not None and int(sender_id) != int(customer_id):
+        return False
+    user_id = int(customer_id)
+    message = getattr(event, "message", None)
+    if message is None:
+        return False
+    try:
+        parsed = parse_tr_command(text)
+    except ValueError as exc:
+        await message.edit(str(exc))
+        return True
+    if parsed is None:
+        return False
+    action, payload = parsed
+    if action == "settings":
+        settings = await _tr_settings(customer_id)
+        await message.edit(
+            "<b>تنظیمات ترجمه</b>\n\n"
+            f"زبان پیش فرض | {tr_language_name(settings['default_target'])}\n"
+            "نمایش متن اصلی | "
+            + ("روشن" if settings.get("show_original") else "خاموش")
+            + f"\nترجمه امروز | {settings.get('today_count', 0)}"
+            + f"\nترجمه کل | {settings.get('total_count', 0)}\n\n"
+            "زبان پیش فرض ترجمه انگلیسی\n"
+            "نمایش متن اصلی در ترجمه\n"
+            "ترجمه به انگلیسی سلام")
+        return True
+    if action == "help":
+        await message.edit(
+            "<b>راهنمای ترجمه</b>\n\n"
+            "ترجمه به انگلیسی سلام\n"
+            "ترجمه انگلیسی سلام\n"
+            "ترجمه سلام\n"
+            "روی یک پیام ریپلای کنید و بنویسید ترجمه.\n"
+            "زبان ها فارسی و انگلیسی و عربی و روسی و چینی "
+            "و اسپانیایی و فرانسوی است.")
+        return True
+    if action == "set_default":
+        settings = await _tr_settings(customer_id)
+        settings["default_target"] = payload
+        await tr_save_settings(db_pool, user_id, settings)
+        await message.edit(
+            f"زبان پیش فرض ترجمه {tr_language_name(payload)} شد.")
+        return True
+    if action == "toggle_original":
+        settings = await _tr_settings(customer_id)
+        settings["show_original"] = not bool(settings.get("show_original"))
+        await tr_save_settings(db_pool, user_id, settings)
+        await message.edit("نمایش متن اصلی در ترجمه "
+                           + ("روشن شد." if settings["show_original"]
+                              else "خاموش شد."))
+        return True
+    if action == "delete_ask":
+        _translation_delete_pending.add(customer_id)
+        await message.edit("تنظیمات و آمار ترجمه پاک می‌شود.\n"
+                           "برای تأیید بنویسید.\nتأیید حذف داده ترجمه")
+        return True
+    if action == "delete_confirm":
+        if customer_id in _translation_delete_pending:
+            _translation_delete_pending.discard(customer_id)
+            await tr_delete_data(db_pool, user_id)
+            _translation_last.pop(user_id, None)
+            await message.edit("داده ترجمه پاک شد.")
+        else:
+            await message.edit("نخست بنویسید.\nحذف داده ترجمه")
+        return True
+    if action == "translate":
+        body = str(payload.get("text") or "").strip()
+        if not body:
+            reply = None
+            try:
+                reply = await event.get_reply_message()
+            except Exception:
+                reply = None
+            if reply is not None:
+                body = str(getattr(reply, "message", None)
+                           or getattr(reply, "raw_text", None) or "").strip()
+        if not body:
+            await message.edit(
+                "متن ترجمه را بنویسید یا روی یک پیام ریپلای کنید.\n\n"
+                "ترجمه به انگلیسی سلام")
+            return True
+        try:
+            await message.edit("در حال ترجمه.")
+        except Exception:
+            pass
+        try:
+            original, result = await _tr_do(user_id, body,
+                                            payload.get("target"))
+        except (ValueError, TranslationError) as exc:
+            await message.edit(str(exc))
+            return True
+        settings = await _tr_settings(customer_id)
+        await message.edit(_tr_result_text(
+            original, result, bool(settings.get("show_original"))))
+        return True
+    return False
+
+
+async def handle_translation_callback(data: str, user_id: int,
+                                      chat_id: int, message_id: int) -> bool:
+    if data in {"tr_main", "tr_refresh"}:
+        await bot_edit(chat_id, message_id,
+                       await translation_home_view(user_id))
+        return True
+    if data == "tr_input":
+        bot_states[user_id] = {"state": "tr_input"}
+        await bot_edit(chat_id, message_id, await translation_home_view(
+            user_id, "متن ترجمه را همین جا بفرستید. برای لغو بنویسید لغو."))
+        return True
+    if data == "tr_default":
+        await bot_edit(chat_id, message_id,
+                       await translation_default_view(user_id))
+        return True
+    if data.startswith("tr_set_default:"):
+        code = data.split(":", 1)[1]
+        if code not in TR_LANGUAGES:
+            await bot_edit(chat_id, message_id,
+                           await translation_default_view(
+                               user_id, "زبان انتخاب‌شده معتبر نیست."))
+            return True
+        settings = await _tr_settings(str(user_id))
+        settings["default_target"] = code
+        await tr_save_settings(db_pool, user_id, settings)
+        await bot_edit(chat_id, message_id, await translation_home_view(
+            user_id, f"زبان پیش فرض ترجمه {tr_language_name(code)} شد."))
+        return True
+    if data == "tr_original":
+        settings = await _tr_settings(str(user_id))
+        settings["show_original"] = not bool(settings.get("show_original"))
+        await tr_save_settings(db_pool, user_id, settings)
+        await bot_edit(chat_id, message_id, await translation_home_view(
+            user_id, "نمایش متن اصلی "
+            + ("روشن شد." if settings["show_original"] else "خاموش شد.")))
+        return True
+    if data.startswith("tr_to:"):
+        code = data.split(":", 1)[1]
+        last = _translation_last.get(int(user_id))
+        if not last or code not in TR_LANGUAGES:
+            await bot_edit(chat_id, message_id, await translation_home_view(
+                user_id, "نخست یک متن ترجمه کنید."))
+            return True
+        try:
+            original, result = await _tr_do(user_id, last["original"], code)
+        except (ValueError, TranslationError) as exc:
+            await bot_edit(chat_id, message_id,
+                           await translation_home_view(user_id, str(exc)))
+            return True
+        await bot_edit(chat_id, message_id,
+                       await translation_result_view(user_id, original,
+                                                     result))
+        return True
+    if data == "tr_send_saved":
+        last = _translation_last.get(int(user_id))
+        client = clients.get(str(user_id))
+        if not last:
+            note = "نخست یک متن ترجمه کنید."
+        elif client is None or not client.is_connected():
+            note = "اکانت متصل نیست."
+        else:
+            await client.send_message("me", last["translated"])
+            note = "ترجمه به پیام های ذخیره شده ارسال شد."
+        if last:
+            result = {"text": last["translated"], "target": last["target"],
+                      "source": last.get("source")}
+            await bot_edit(chat_id, message_id,
+                           await translation_result_view(
+                               user_id, last["original"], result, note))
+        else:
+            await bot_edit(chat_id, message_id,
+                           await translation_home_view(user_id, note))
+        return True
+    if data == "tr_delete":
+        _translation_delete_pending.add(str(user_id))
+        await bot_edit(
+            chat_id, message_id,
+            "<b>Sᴀʟғ1 · حذف داده ترجمه</b>\n\n"
+            "تنظیمات و آمار ترجمه پاک می‌شود.\n\n"
+            + rich_button_row(rich_button(
+                "› تأیید حذف داده ترجمه", "tr_delete_confirm", "danger"))
+            + "\n" + rich_button_row(rich_button(
+                "‹ بازگشت", "tr_main", "primary")))
+        return True
+    if data == "tr_delete_confirm":
+        if str(user_id) in _translation_delete_pending:
+            _translation_delete_pending.discard(str(user_id))
+            await tr_delete_data(db_pool, user_id)
+            _translation_last.pop(int(user_id), None)
+            note = "داده ترجمه پاک شد."
+        else:
+            note = "حذف داده تأیید نشده است."
+        await bot_edit(chat_id, message_id,
+                       await translation_home_view(user_id, note))
+        return True
+    return False
+
+
 async def handle_self_command(event, customer_id: str, text: str):
     # Self-account commands are intentionally slashless.
     if text.lstrip().startswith("/"):
@@ -5641,6 +5962,9 @@ async def message_event(event, customer_id: str):
         return
 
     if await handle_animation_command(event, customer_id, text):
+        return
+
+    if await handle_translation_command(event, customer_id, text):
         return
 
     if await handle_self_command(event, customer_id, text):
@@ -9101,6 +9425,7 @@ async def self_features_text(user_id: int):
 وضعیت حضور : {"【 فعال 】" if presence_enabled else "【 خاموش 】"}
 پاسخ خودکار پیوی : {"【 فعال 】" if par_enabled else "【 خاموش 】"}
 انیمیشن : 【 آماده 】
+ترجمه : 【 آماده 】
 قابلیت‌های فعال : 【 {active_count} 】
 
 {RICH_DIVIDER}
@@ -9141,7 +9466,7 @@ async def self_features_text(user_id: int):
 خوشامدگویی خودکار اعضای جدید و ارسال یادآوری با تگ عضو روی پیام پین‌شده هر گروه.
 
 {rich_button_row(rich_button("› خوشامدگویی و تعامل اعضا", "member_automation", "success"))}
-{rich_button_row(rich_button("› انیمیشن", "anim", "success"))}
+{rich_button_row(rich_button("› انیمیشن", "anim", "success"), rich_button("› ترجمه", "tr_main", "success"))}
 {rich_button_row(rich_button("› حضور پایدار در کال", "call_presence"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
@@ -10175,6 +10500,75 @@ async def process_bot_message(message: dict):
             user_id, par_note))
         return
 
+    try:
+        tr_parsed = parse_tr_command(text or str(message.get("caption") or ""))
+    except ValueError as exc:
+        await bot_send(chat["id"],
+                       await translation_home_view(user_id, str(exc)))
+        return
+    if tr_parsed is not None:
+        tr_action, tr_payload = tr_parsed
+        if tr_action == "translate":
+            tr_body = str(tr_payload.get("text") or "").strip()
+            if not tr_body:
+                reply_msg = message.get("reply_to_message") or {}
+                tr_body = str(reply_msg.get("text")
+                              or reply_msg.get("caption") or "").strip()
+            if not tr_body:
+                bot_states[user_id] = {"state": "tr_input",
+                                       "target": tr_payload.get("target")}
+                await bot_send(chat["id"], await translation_home_view(
+                    user_id,
+                    "متن ترجمه را بفرستید. برای لغو بنویسید لغو."))
+                return
+            try:
+                tr_original, tr_result = await _tr_do(
+                    user_id, tr_body, tr_payload.get("target"))
+            except (ValueError, TranslationError) as exc:
+                await bot_send(chat["id"],
+                               await translation_home_view(user_id, str(exc)))
+                return
+            await bot_send(chat["id"], await translation_result_view(
+                user_id, tr_original, tr_result))
+            return
+        if tr_action == "set_default":
+            tr_settings = await _tr_settings(str(user_id))
+            tr_settings["default_target"] = tr_payload
+            await tr_save_settings(db_pool, user_id, tr_settings)
+            await bot_send(chat["id"], await translation_home_view(
+                user_id,
+                f"زبان پیش فرض ترجمه {tr_language_name(tr_payload)} شد."))
+            return
+        if tr_action == "toggle_original":
+            tr_settings = await _tr_settings(str(user_id))
+            tr_settings["show_original"] = not bool(
+                tr_settings.get("show_original"))
+            await tr_save_settings(db_pool, user_id, tr_settings)
+            await bot_send(chat["id"], await translation_home_view(
+                user_id, "نمایش متن اصلی "
+                + ("روشن شد." if tr_settings["show_original"]
+                   else "خاموش شد.")))
+            return
+        if tr_action == "delete_ask":
+            _translation_delete_pending.add(str(user_id))
+            await bot_send(chat["id"], await translation_home_view(
+                user_id,
+                "برای حذف داده ترجمه بنویسید تأیید حذف داده ترجمه."))
+            return
+        if tr_action == "delete_confirm":
+            if str(user_id) in _translation_delete_pending:
+                _translation_delete_pending.discard(str(user_id))
+                await tr_delete_data(db_pool, user_id)
+                _translation_last.pop(user_id, None)
+                tr_note = "داده ترجمه پاک شد."
+            else:
+                tr_note = "نخست بنویسید حذف داده ترجمه."
+            await bot_send(chat["id"],
+                           await translation_home_view(user_id, tr_note))
+            return
+        await bot_send(chat["id"], await translation_home_view(user_id))
+        return
+
     if await handle_presence_input_state(user_id, int(chat["id"]), text):
         return
 
@@ -10189,6 +10583,9 @@ async def process_bot_message(message: dict):
                 await bot_send(chat["id"], await presence_page(user_id))
             elif previous_state.startswith("par_"):
                 await bot_send(chat["id"], await private_auto_reply_view(
+                    user_id, "عملیات لغو شد."))
+            elif previous_state.startswith("tr_"):
+                await bot_send(chat["id"], await translation_home_view(
                     user_id, "عملیات لغو شد."))
             elif previous_state.startswith("auto_reply_"):
                 target_group = int(current_state.get("chat_id") or 0) if isinstance(current_state, dict) else 0
@@ -10206,6 +10603,21 @@ async def process_bot_message(message: dict):
                     await clock_settings_text(user_id),
                     await clock_main_markup_async(user_id),
                 )
+            return
+
+        if state == "tr_input":
+            tr_target = current_state.get("target")
+            bot_states.pop(user_id, None)
+            try:
+                tr_original, tr_result = await _tr_do(
+                    user_id, text or str(message.get("caption") or ""),
+                    tr_target)
+            except (ValueError, TranslationError) as exc:
+                await bot_send(chat["id"],
+                               await translation_home_view(user_id, str(exc)))
+                return
+            await bot_send(chat["id"], await translation_result_view(
+                user_id, tr_original, tr_result))
             return
 
         if state == "par_set_text":
@@ -11039,6 +11451,10 @@ async def process_callback(callback_query: dict):
 
     if data == "anim" or data.startswith("anim_"):
         await handle_animation_callback(data, user_id, chat_id, message_id)
+        return
+
+    if data.startswith("tr_"):
+        await handle_translation_callback(data, user_id, chat_id, message_id)
         return
 
     if data in {"auto_reply", "ar_groups"}:
@@ -12915,6 +13331,14 @@ async def main():
             except Exception as exc:
                 print(
                     f"WARNING: animation feature unavailable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            try:
+                await init_translation_tables(db_pool)
+                print("Salf1 translation schema ready.")
+            except Exception as exc:
+                print(
+                    f"WARNING: translation feature unavailable: "
                     f"{type(exc).__name__}: {exc}"
                 )
             await init_presence_runtime_state_table()

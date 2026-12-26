@@ -1,0 +1,82 @@
+import asyncio
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import translation as tr
+
+
+class ParseTests(unittest.TestCase):
+    def test_seven_languages(self):
+        self.assertEqual(len(tr.LANGUAGES), 7)
+        for name, code in [("فارسی", "fa"), ("انگلیسی", "en"),
+                           ("عربی", "ar"), ("روسی", "ru"),
+                           ("چینی", "zh"), ("اسپانیایی", "es"),
+                           ("فرانسوی", "fr")]:
+            action, payload = tr.parse_command(f"ترجمه به {name} سلام")
+            self.assertEqual(action, "translate")
+            self.assertEqual(payload, {"target": code, "text": "سلام"})
+
+    def test_forms(self):
+        self.assertEqual(tr.parse_command("ترجمه"),
+                         ("translate", {"target": None, "text": ""}))
+        self.assertEqual(tr.parse_command("ترجمه به انگلیسی"),
+                         ("translate", {"target": "en", "text": ""}))
+        self.assertEqual(tr.parse_command("ترجمه انگلیسی سلام دنیا"),
+                         ("translate", {"target": "en", "text": "سلام دنیا"}))
+        self.assertEqual(tr.parse_command("ترجمه سلام دنیا"),
+                         ("translate", {"target": None, "text": "سلام دنیا"}))
+        self.assertEqual(tr.parse_command("ترجمه به English Hello"),
+                         ("translate", {"target": "en", "text": "Hello"}))
+        self.assertEqual(tr.parse_command("تنظیمات ترجمه")[0], "settings")
+        self.assertEqual(tr.parse_command("زبان پیش فرض ترجمه روسی"),
+                         ("set_default", "ru"))
+        self.assertIsNone(tr.parse_command("سلام"))
+        with self.assertRaises(ValueError):
+            tr.parse_command("ترجمه به آلمانی سلام")
+
+    def test_validation_and_detect(self):
+        with self.assertRaises(ValueError):
+            tr.validate_text("   ")
+        with self.assertRaises(ValueError):
+            tr.validate_text("x" * 2001)
+        self.assertEqual(tr.detect_language("你好世界"), "zh")
+        self.assertEqual(tr.detect_language("Привет"), "ru")
+        self.assertEqual(tr.detect_language("سلام چطوری"), "fa")
+        self.assertEqual(tr.detect_language("مرحبا بالعالم"), "ar")
+
+    def test_chunk_and_protect(self):
+        chunks = tr.chunk_text("\n".join(["سلام دنیا"] * 100))
+        self.assertTrue(all(len(c) <= tr.CHUNK_LENGTH for c in chunks))
+        protected, saved = tr.protect("ببین https://example.com و {first_name}")
+        self.assertNotIn("example.com", protected)
+        self.assertEqual(tr.restore(protected, saved),
+                         "ببین https://example.com و {first_name}")
+
+
+class TranslateTests(unittest.TestCase):
+    def test_translate_with_fetcher_and_cache(self):
+        calls = []
+
+        async def fetcher(chunk, target):
+            calls.append((chunk, target))
+            return ("Hello [[0]]", "fa")
+
+        result = asyncio.run(tr.translate_text(
+            "سلام https://example.com", "en", fetcher=fetcher))
+        self.assertEqual(result["text"], "Hello https://example.com")
+        self.assertEqual(result["source"], "fa")
+        again = asyncio.run(tr.translate_text(
+            "سلام https://example.com", "en", fetcher=fetcher))
+        self.assertEqual(again["text"], result["text"])
+        self.assertEqual(len(calls), 1)  # second call served from cache
+
+    def test_invalid_target(self):
+        with self.assertRaises(ValueError):
+            asyncio.run(tr.translate_text("سلام", "de"))
+
+
+if __name__ == "__main__":
+    unittest.main()
