@@ -12,6 +12,8 @@ from timed_media import (
     default_timed_media_settings,
     detect_timed_media,
     enqueue_timed_media_job,
+    log_event,
+    mark_timed_media_retry,
     parse_command,
     scope_allows,
     sender_html,
@@ -171,6 +173,33 @@ class QueueBurstTests(unittest.IsolatedAsyncioTestCase):
             claimed = await claim_due_timed_media_jobs(pool, 50)
             self.assertEqual(len(claimed), count + 1)
             self.assertTrue(all(r["attempts"] == 1 for r in claimed))
+
+
+class ExactlyOnceTests(unittest.IsolatedAsyncioTestCase):
+    def test_log_event_accepts_media_kind(self):
+        # Regression: _tm_log(kind, ..., kind="voice") raised TypeError
+        # after delivery, retrying the job and saving the voice 4 times.
+        record = log_event("sent", "cust", 123, 456, kind="voice",
+                           sent_message_id=789)
+        self.assertEqual(record["type"], "timed_media.sent")
+        self.assertEqual(record["kind"], "voice")
+        record = log_event("received", "cust", 123, 456, kind="voice", ttl=10)
+        self.assertEqual(record["type"], "timed_media.received")
+
+    async def test_retry_never_overwrites_sent_job(self):
+        queries = []
+
+        class Pool:
+            async def execute(self, query, *args):
+                queries.append(query)
+                return "UPDATE 0"
+
+        status = await mark_timed_media_retry(
+            Pool(),
+            {"customer_id": 1, "chat_id": 2, "message_id": 3, "attempts": 1},
+            "TypeError: boom", 5, "/tmp/media.ogg")
+        self.assertEqual(status, "pending")
+        self.assertIn("status <> 'sent'", queries[0])
 
 
 if __name__ == "__main__":

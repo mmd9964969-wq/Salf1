@@ -35,6 +35,24 @@ COMMANDS = {
 }
 
 
+def log_event(event: str, customer_id: Any, chat_id: Any = 0,
+              message_id: Any = 0, **extra: Any) -> dict[str, Any]:
+    """Build one timed-media log record.
+
+    The first argument is named ``event`` on purpose: callers pass the
+    media kind as ``kind=...`` and a parameter also named ``kind`` made
+    every received/sent log raise TypeError -- after the copy had already
+    been delivered, so the job was retried and saved again and again.
+    """
+    return {
+        "type": f"timed_media.{event}",
+        "customer": str(customer_id),
+        "chat_id": int(chat_id or 0),
+        "message_id": int(message_id or 0),
+        **extra,
+    }
+
+
 def normalize_command(value: str) -> str:
     text = str(value or "").strip()
     text = text.replace("ي", "ی").replace("ك", "ک").replace("‌", " ")
@@ -411,6 +429,7 @@ async def mark_timed_media_retry(pool: Any, job: dict[str, Any], error: str,
         set status=$4, last_error=$5, local_path=$6,
             next_attempt_at=now() + ($7 * interval '1 second'), updated_at=now()
         where customer_id=$1 and chat_id=$2 and message_id=$3
+          and status <> 'sent'
     """, int(job["customer_id"]), int(job["chat_id"]), int(job["message_id"]),
         status, str(error)[:1000], local_path, max(1, int(delay_seconds)))
     return status

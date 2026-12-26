@@ -61,6 +61,7 @@ from timed_media import (
     detect_timed_media,
     enqueue_timed_media_job,
     get_timed_media_settings,
+    log_event as timed_media_log_event,
     init_timed_media_tables,
     mark_timed_media_retry,
     mark_timed_media_sent,
@@ -3501,10 +3502,15 @@ async def handle_sticker_command(event, customer_id: str):
 # copy goes to that same account's Saved Messages -- nowhere else.
 # ---------------------------------------------------------------------------
 
-def _tm_log(kind, customer_id, chat_id=0, message_id=0, **extra):
-    print({"type": f"timed_media.{kind}", "customer": customer_key(str(customer_id)),
-           "chat_id": int(chat_id or 0), "message_id": int(message_id or 0), **extra},
-          flush=True)
+def _tm_log(event, customer_id, chat_id=0, message_id=0, **extra):
+    # Logging must never break delivery: a log error after a successful
+    # send once turned one saved voice into four copies.
+    try:
+        record = timed_media_log_event(
+            event, customer_key(str(customer_id)), chat_id, message_id, **extra)
+        print(record, flush=True)
+    except Exception:
+        pass
 
 
 def _tm_chat_type(event, customer_id: str) -> str:
@@ -3590,6 +3596,7 @@ async def _tm_process_job(job, message=None):
     customer_id = str(job["customer_id"])
     chat_id = int(job["chat_id"]); message_id = int(job["message_id"])
     local_path = job.get("local_path")
+    sent_message_id = 0
     try:
         async with timed_media_semaphore:
             client = clients.get(customer_id)
@@ -3634,13 +3641,20 @@ async def _tm_process_job(job, message=None):
                 sent = await client.send_file(
                     "me", local_path, caption=caption, parse_mode="html",
                     force_document=True)
+            sent_message_id = int(getattr(sent, "id", 0) or 0)
             original = str(job.get("original_caption") or "").strip()
             if original and len(caption) + len(original) + 2 > 950:
                 await client.send_message("me", original, link_preview=False)
-            await mark_timed_media_sent(db_pool, job, getattr(sent, "id", 0))
+            await mark_timed_media_sent(db_pool, job, sent_message_id)
             _tm_log("sent", customer_id, chat_id, message_id, kind=kind,
-                    sent_message_id=int(getattr(sent, "id", 0) or 0))
+                    sent_message_id=sent_message_id)
     except FloodWaitError as exc:
+        if sent_message_id:
+            try:
+                await mark_timed_media_sent(db_pool, job, sent_message_id)
+            except Exception:
+                pass
+            return
         delay = max(1, int(getattr(exc, "seconds", 30) or 30))
         status = await mark_timed_media_retry(
             db_pool, job, f"FloodWait {delay}s", delay, local_path)
@@ -3649,6 +3663,18 @@ async def _tm_process_job(job, message=None):
         _timed_media_wakeup.set()
         return
     except Exception as exc:
+        if sent_message_id:
+            # The copy already reached Saved Messages. Never retry the
+            # send for a later bookkeeping error: that is exactly how
+            # one timed voice was saved four times.
+            try:
+                await mark_timed_media_sent(db_pool, job, sent_message_id)
+            except Exception:
+                pass
+            _tm_log("sent", customer_id, chat_id, message_id,
+                    sent_message_id=sent_message_id,
+                    note="post_send_error_ignored")
+            return
         attempts = int(job.get("attempts") or 1)
         # An expired/unavailable original can never come back; fail it
         # honestly instead of retrying a dead message. A downloaded file
