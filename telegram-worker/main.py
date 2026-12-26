@@ -3922,7 +3922,7 @@ def _par_log(event, customer_id, peer_id=0, message_id=0, **extra):
 
 async def _par_settings(customer_id: str) -> dict:
     cached = _par_settings_cache.get(str(customer_id))
-    if cached and time.monotonic() - cached[0] < 30:
+    if cached and time.monotonic() - cached[0] < 300:
         return dict(cached[1])
     settings = await par_get_settings(db_pool, int(customer_id))
     _par_settings_cache[str(customer_id)] = (time.monotonic(), dict(settings))
@@ -4183,7 +4183,9 @@ def normalize_command_text(value: str) -> str:
 
 async def _par_send_reply(customer_id: str, peer_id: int, message_id: int,
                           reply_text: str, first_name: str | None,
-                          cooldown_seconds: int, flood_retry: bool = True):
+                          cooldown_seconds: int, flood_retry: bool = True,
+                          owner_checked_at: float = 0.0,
+                          started_at: float = 0.0):
     """Send one claimed reply, re-checking online/manual right before."""
     client = clients.get(str(customer_id))
     if client is None or not client.is_connected():
@@ -4192,8 +4194,17 @@ async def _par_send_reply(customer_id: str, peer_id: int, message_id: int,
             "client_disconnected")
         return
     # Final gate at the last moment: if the owner came online or replied
-    # by hand while this was being prepared, nothing goes out.
-    state = await _par_owner_online_state(customer_id, force=True)
+    # by hand while this was being prepared, nothing goes out. When the
+    # offline check finished a moment ago (fast path), the in-memory
+    # owner-active flag is the last-moment gate and no second Telegram
+    # round trip delays the send.
+    if (owner_checked_at
+            and time.monotonic() - owner_checked_at < 2.0
+            and time.monotonic() >= float(
+                _par_owner_active_until.get(str(customer_id), 0.0))):
+        state = "offline"
+    else:
+        state = await _par_owner_online_state(customer_id, force=True)
     if state != "offline":
         await par_mark_failed(
             db_pool, int(customer_id), peer_id, message_id,
@@ -4203,7 +4214,10 @@ async def _par_send_reply(customer_id: str, peer_id: int, message_id: int,
                  reason="owner_online" if state == "online"
                  else "owner_state_unknown")
         return
-    if await par_has_recent_manual(
+    # The claim transaction already checked recent manual replies; only
+    # re-check the database on the slow path (e.g. flood retry). A manual
+    # reply arriving in between sets the owner-active flag checked above.
+    if not owner_checked_at and await par_has_recent_manual(
             db_pool, int(customer_id), peer_id, cooldown_seconds):
         await par_mark_failed(
             db_pool, int(customer_id), peer_id, message_id,
@@ -4228,7 +4242,9 @@ async def _par_send_reply(customer_id: str, peer_id: int, message_id: int,
         await par_mark_sent(
             db_pool, int(customer_id), peer_id, message_id, sent_id)
         _par_log("sent", customer_id, peer_id, message_id,
-                 sent_message_id=sent_id)
+                 sent_message_id=sent_id,
+                 elapsed_ms=int((time.monotonic() - started_at) * 1000)
+                 if started_at else 0)
     except FloodWaitError as exc:
         if sent_id:
             return
@@ -4266,7 +4282,14 @@ async def _par_send_reply(customer_id: str, peer_id: int, message_id: int,
 
 
 async def handle_private_auto_reply_event(event, customer_id: str) -> bool:
-    """One incoming private message. True when this feature handled it."""
+    """One incoming private message. True when this feature handled it.
+
+    Fast path: settings come from cache, the sender usually rides on the
+    update itself, and the owner-online check, exception check and the
+    atomic claim run as one parallel wave, so the reply goes out in the
+    same moment the message arrives instead of after a chain of waits.
+    """
+    started_at = time.monotonic()
     if db_pool is None or getattr(event, "out", False):
         return False
     if not getattr(event, "is_private", False):
@@ -4285,14 +4308,6 @@ async def handle_private_auto_reply_event(event, customer_id: str) -> bool:
     if not settings.get("enabled") or not str(
             settings.get("reply_text") or "").strip():
         return False
-    sender = getattr(event, "sender", None)
-    if sender is None:
-        try:
-            sender = await asyncio.wait_for(event.get_sender(), timeout=3)
-        except Exception:
-            sender = None
-    sender_is_bot = bool(getattr(sender, "bot", False)) or (
-        bool(bot_user_id) and peer_id == int(bot_user_id))
     age = None
     message_date = getattr(message, "date", None)
     if message_date is not None:
@@ -4302,16 +4317,43 @@ async def handle_private_auto_reply_event(event, customer_id: str) -> bool:
             age = (datetime.now(timezone.utc) - message_date).total_seconds()
         except Exception:
             age = None
-    exception = await par_is_exception(
-        db_pool, int(customer_id), peer_id,
-        getattr(sender, "username", None))
-    # Online check only after the cheap rejections, and always fresh
-    # enough that an owner who just opened Telegram is seen online.
-    owner_state = "offline"
-    if not (sender_is_bot or exception or (age is not None and age > 300)):
-        owner_state = await _par_owner_online_state(customer_id)
+    if age is not None and age > 300:
+        await par_record_skipped(
+            db_pool, int(customer_id), peer_id, message_id, "stale")
+        _par_log("skipped", customer_id, peer_id, message_id, reason="stale")
+        return True
+    sender = getattr(event, "sender", None)
+    cooldown = int(settings.get("cooldown_seconds") or 3600)
+
+    async def _fetch_sender():
+        if sender is not None:
+            return sender
+        try:
+            return await asyncio.wait_for(event.get_sender(), timeout=0.8)
+        except Exception:
+            return None
+
+    # One parallel wave: sender, owner state, exception and claim.
+    sender, owner_state, exception, claim = await asyncio.gather(
+        _fetch_sender(),
+        _par_owner_online_state(customer_id),
+        par_is_exception(db_pool, int(customer_id), peer_id,
+                         getattr(getattr(event, "chat", None),
+                                 "username", None)),
+        par_claim_reply(db_pool, int(customer_id), peer_id, message_id,
+                        cooldown),
+    )
+    owner_checked_at = time.monotonic()
+    if (not exception and getattr(sender, "username", None)
+            and getattr(sender, "username", None) != getattr(
+                getattr(event, "chat", None), "username", None)):
+        exception = await par_is_exception(
+            db_pool, int(customer_id), peer_id,
+            getattr(sender, "username", None))
+    sender_is_bot = bool(getattr(sender, "bot", False)) or (
+        bool(bot_user_id) and peer_id == int(bot_user_id))
     send, reason = par_decide_reply(
-        enabled=bool(settings.get("enabled")),
+        enabled=True,
         reply_text=str(settings.get("reply_text") or ""),
         owner_state=owner_state,
         is_private=True,
@@ -4322,15 +4364,17 @@ async def handle_private_auto_reply_event(event, customer_id: str) -> bool:
         is_exception=exception,
         message_age_seconds=age,
     )
+    claimed, claim_reason = claim
     if not send:
-        if reason in {"owner_online", "owner_state_unknown", "stale"}:
+        if claimed:
+            await par_mark_failed(
+                db_pool, int(customer_id), peer_id, message_id, reason,
+                status="skipped")
+        elif reason in {"owner_online", "owner_state_unknown"}:
             await par_record_skipped(
                 db_pool, int(customer_id), peer_id, message_id, reason)
         _par_log("skipped", customer_id, peer_id, message_id, reason=reason)
         return True
-    claimed, claim_reason = await par_claim_reply(
-        db_pool, int(customer_id), peer_id, message_id,
-        int(settings.get("cooldown_seconds") or 3600))
     if not claimed:
         _par_log("skipped", customer_id, peer_id, message_id,
                  reason=claim_reason)
@@ -4339,9 +4383,9 @@ async def handle_private_auto_reply_event(event, customer_id: str) -> bool:
         customer_id, peer_id, message_id,
         str(settings.get("reply_text") or ""),
         getattr(sender, "first_name", None),
-        int(settings.get("cooldown_seconds") or 3600))
+        cooldown, owner_checked_at=owner_checked_at,
+        started_at=started_at)
     return True
-
 
 async def handle_private_auto_reply_outgoing(event, customer_id: str):
     """Owner's own private message: manual reply + owner is present."""
@@ -4908,7 +4952,23 @@ async def handle_self_command(event, customer_id: str, text: str):
 
 
 async def message_event(event, customer_id: str):
-    # Timed/view-once media first: it usually has no text and expires fast,
+    # Private auto reply starts the instant the message lands and runs
+    # concurrently: it must never wait behind timed-media handling.
+    # The owner's own private message marks manual presence instead.
+    async def _auto_reply():
+        try:
+            if getattr(event, "out", False):
+                await handle_private_auto_reply_outgoing(event, customer_id)
+            else:
+                await handle_private_auto_reply_event(event, customer_id)
+        except Exception as exc:
+            print(f"Private auto reply event failed for "
+                  f"{customer_key(customer_id)}: {type(exc).__name__}: {exc}",
+                  flush=True)
+
+    auto_reply_task = asyncio.create_task(_auto_reply())
+
+    # Timed/view-once media: it usually has no text and expires fast,
     # so it must never wait behind text-command handling.
     timed_handled = False
     try:
@@ -4918,19 +4978,7 @@ async def message_event(event, customer_id: str):
               f"{type(exc).__name__}: {exc}", flush=True)
 
     text = (event.raw_text or "").strip()
-
-    # Private auto reply: incoming private messages (text or media) get
-    # the owner's custom text only while the owner is confirmed offline.
-    # The owner's own private message marks manual presence instead.
-    try:
-        if getattr(event, "out", False):
-            await handle_private_auto_reply_outgoing(event, customer_id)
-        else:
-            await handle_private_auto_reply_event(event, customer_id)
-    except Exception as exc:
-        print(f"Private auto reply event failed for "
-              f"{customer_key(customer_id)}: {type(exc).__name__}: {exc}",
-              flush=True)
+    await auto_reply_task
 
     if timed_handled:
         return
