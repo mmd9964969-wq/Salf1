@@ -219,3 +219,44 @@ class ReconcileQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await existing_member_automation_deliveries(pool, 1, -100, []),
             set())
+
+
+class AdminLogRecoveryTests(unittest.TestCase):
+    def test_admin_log_join_user_ids(self):
+        from member_automation import admin_log_join_user_id
+        # Approved join request: event user is the joined member.
+        self.assertEqual(admin_log_join_user_id(
+            "ChannelAdminLogEventActionParticipantJoinByRequest", 31, 99), 31)
+        self.assertEqual(admin_log_join_user_id(
+            "ChannelAdminLogEventActionParticipantJoin", 32), 32)
+        self.assertEqual(admin_log_join_user_id(
+            "ChannelAdminLogEventActionParticipantJoinByInvite", 33), 33)
+        # Invite: event user invited, participant joined.
+        self.assertEqual(admin_log_join_user_id(
+            "ChannelAdminLogEventActionParticipantInvite", 99, 34), 34)
+        self.assertEqual(admin_log_join_user_id(
+            "ChannelAdminLogEventActionParticipantLeave", 35), 0)
+
+    def test_synthetic_action_keys_do_not_collide_with_message_ids(self):
+        from member_automation import (
+            ADMIN_LOG_ACTION_OFFSET, PARTICIPANT_ACTION_OFFSET)
+        self.assertGreater(ADMIN_LOG_ACTION_OFFSET + 123, 10**12)
+        self.assertNotEqual(ADMIN_LOG_ACTION_OFFSET, PARTICIPANT_ACTION_OFFSET)
+
+
+class RecentDeliveryDedupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recent_delivery_blocks_second_path_only(self):
+        from member_automation import recent_member_automation_delivery
+
+        class Pool:
+            def __init__(self, found): self.found = found
+            async def fetchval(self, q, *a):
+                assert "status in ('pending','processing','sent')" in q
+                return True if self.found else None
+
+        self.assertTrue(await recent_member_automation_delivery(
+            Pool(True), 1, -100, 20, "welcome"))
+        self.assertFalse(await recent_member_automation_delivery(
+            Pool(False), 1, -100, 20, "welcome"))
+        self.assertFalse(await recent_member_automation_delivery(
+            None, 1, -100, 20, "welcome"))

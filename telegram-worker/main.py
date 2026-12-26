@@ -39,6 +39,10 @@ from member_automation import (
     join_message_is_recent,
     list_enabled_member_automation_settings,
     existing_member_automation_deliveries,
+    admin_log_join_user_id,
+    recent_member_automation_delivery,
+    ADMIN_LOG_ACTION_OFFSET,
+    PARTICIPANT_ACTION_OFFSET,
 )
 from call_presence import CallPresenceController, format_duration
 from runtime_guards import (
@@ -6763,7 +6767,7 @@ async def member_automation_resolve_profile(client, entity, uid, known=None):
             await asyncio.sleep(0.7 * (attempt + 1))
     return profile
 
-async def handle_member_automation_chat_action(event, customer_id: str):
+async def handle_member_automation_chat_action(event, customer_id: str, join_at=None):
     if db_pool is None or not enabled_cache.get(customer_id, False):
         _ma_log("skip", customer_id, getattr(event, "chat_id", 0), reason="db_or_account_disabled")
         return
@@ -6829,6 +6833,13 @@ async def handle_member_automation_chat_action(event, customer_id: str):
             ("pin", pin_enabled, settings.get("pin_text")),
         ):
             if not enabled: continue
+            if await recent_member_automation_delivery(
+                    db_pool, int(customer_id), chat_id, user_id, delivery_type,
+                    since=join_at):
+                _ma_log("duplicate_recent", customer_id, chat_id, user_id,
+                        delivery_type=delivery_type,
+                        action_message_id=action_message_id)
+                continue
             rendered = render_member_automation_message(str(template or ""), user, title)
             # Retry only the DB enqueue briefly; the outbox then owns delivery.
             for attempt in range(3):
@@ -6932,7 +6943,26 @@ async def handle_member_automation_raw_update(update, customer_id: str):
             chat_id = int(f"-100{channel_id}") if channel_id > 0 else 0
             _ma_log("received", customer_id, chat_id, user_id,
                     action="UpdateChannelParticipant", users=1)
-            if chat_id:
+            if chat_id and user_id:
+                # Welcome straight from the participant update; do not wait
+                # for a service message that may never arrive. The recent
+                # delivery check stops a second welcome when the service
+                # message or the admin-log scan sees the same join.
+                qts = int(getattr(update, "qts", 0) or 0)
+                client = clients.get(customer_id)
+                if client is not None and client.is_connected():
+                    entity = await client.get_entity(chat_id)
+                    class ParticipantJoinEvent:
+                        user_joined = True; user_added = True
+                        def __init__(self):
+                            self.chat_id = chat_id
+                            self.message = type("M", (), {
+                                "id": PARTICIPANT_ACTION_OFFSET + qts})()
+                            self.users = [{"id": user_id}]
+                        async def get_chat(self): return entity
+                    await handle_member_automation_chat_action(
+                        ParticipantJoinEvent(), customer_id,
+                        join_at=getattr(update, "date", None))
                 _spawn_callback_task(
                     member_automation_reconcile_chat_later(
                         customer_id, chat_id, "participant_update"))
@@ -6991,13 +7021,130 @@ async def handle_member_automation_raw_update(update, customer_id: str):
         def __init__(self):
             self.chat_id = chat_id; self.message = message; self.users = users
         async def get_chat(self): return entity
-    await handle_member_automation_chat_action(RawMemberJoinEvent(), customer_id)
+    await handle_member_automation_chat_action(
+        RawMemberJoinEvent(), customer_id,
+        join_at=getattr(message, "date", None))
 
 
 _member_reconcile_locks: dict = {}
 MEMBER_RECONCILE_WINDOW_SECONDS = 3 * 60 * 60
-MEMBER_RECONCILE_SCAN_LIMIT = 200
-MEMBER_RECONCILE_DEEP_SCAN_LIMIT = 1000
+# History fallback only: a busy group pushes a join out of a small fixed
+# window in minutes, so scan deep enough to cover the whole window.
+MEMBER_RECONCILE_SCAN_LIMIT = 1500
+MEMBER_RECONCILE_DEEP_SCAN_LIMIT = 6000
+
+
+async def _reconcile_enqueue(customer_id, chat_id, entity, action_id, user_ids, reason, join_at=None):
+    _ma_log("reconcile", customer_id, chat_id,
+            action_message_id=action_id, users=len(user_ids), reason=reason)
+    class ReconcileJoinEvent:
+        user_joined = True; user_added = True
+        def __init__(self):
+            self.chat_id = int(chat_id)
+            self.message = type("M", (), {"id": int(action_id)})()
+            self.users = [{"id": uid} for uid in user_ids]
+        async def get_chat(self): return entity
+    await handle_member_automation_chat_action(
+        ReconcileJoinEvent(), customer_id, join_at=join_at)
+
+
+async def _reconcile_admin_log(client, customer_id, chat_id, entity, reason, now):
+    """Recover joins from the group admin log; None if unavailable.
+
+    The admin log lists join events directly, so a busy group cannot push
+    an accepted join out of the scan window the way message history does.
+    """
+    from telethon.tl.types import ChannelAdminLogEventsFilter
+    try:
+        result = await asyncio.wait_for(
+            client(functions.channels.GetAdminLogRequest(
+                entity, q="", max_id=0, min_id=0, limit=100,
+                events_filter=ChannelAdminLogEventsFilter(
+                    join=True, invite=True))),
+            timeout=20)
+    except Exception as exc:
+        _ma_log("scan_admin_log_unavailable", customer_id, chat_id,
+                reason=type(exc).__name__)
+        return None
+    events = list(getattr(result, "events", None) or [])
+    joins = []
+    for event in events:
+        action = getattr(event, "action", None)
+        participant = getattr(action, "participant", None)
+        uid = admin_log_join_user_id(
+            type(action).__name__ if action is not None else "",
+            getattr(event, "user_id", 0),
+            getattr(participant, "user_id", 0))
+        if uid <= 0:
+            continue
+        if not join_message_is_recent(
+                getattr(event, "date", None), now,
+                MEMBER_RECONCILE_WINDOW_SECONDS):
+            continue
+        joins.append((int(getattr(event, "id", 0) or 0), uid,
+                      getattr(event, "date", None)))
+    recovered = 0
+    for event_id, uid, event_date in reversed(joins):  # oldest first
+        if event_id <= 0:
+            continue
+        recovered += 1
+        await _reconcile_enqueue(
+            customer_id, chat_id, entity,
+            ADMIN_LOG_ACTION_OFFSET + event_id, [uid], reason,
+            join_at=event_date)
+    return {"source": "admin_log", "events": len(events),
+            "joins": len(joins), "recovered": recovered}
+
+
+async def _reconcile_history(client, customer_id, chat_id, entity, reason,
+                             scan_limit, wanted_types, now):
+    joins = []
+    scanned = 0
+    recovered = 0
+
+    async def flush(chunk):
+        nonlocal recovered
+        if not chunk:
+            return
+        existing = await existing_member_automation_deliveries(
+            db_pool, int(customer_id), int(chat_id),
+            [action_id for action_id, _uids, _date in chunk])
+        for action_id, user_ids, msg_date in reversed(chunk):
+            missing = [
+                uid for uid in user_ids
+                if any((action_id, uid, kind) not in existing
+                       for kind in wanted_types)]
+            if not missing:
+                continue
+            recovered += len(missing)
+            await _reconcile_enqueue(
+                customer_id, chat_id, entity, action_id, missing, reason,
+                join_at=msg_date)
+
+    async for msg in client.iter_messages(entity, limit=int(scan_limit)):
+        scanned += 1
+        msg_date = getattr(msg, "date", None)
+        if msg_date is not None and not join_message_is_recent(
+                msg_date, now, MEMBER_RECONCILE_WINDOW_SECONDS):
+            if (now - msg_date).total_seconds() > MEMBER_RECONCILE_WINDOW_SECONDS:
+                break
+            continue
+        action = getattr(msg, "action", None)
+        action_name = type(action).__name__ if action is not None else ""
+        if action_name not in JOIN_ACTION_NAMES:
+            continue
+        sender_id = int(getattr(
+            getattr(msg, "from_id", None), "user_id", 0) or 0)
+        user_ids = extract_join_user_ids(
+            action_name, getattr(action, "users", None), sender_id)
+        if user_ids and int(getattr(msg, "id", 0) or 0) > 0:
+            joins.append((int(msg.id), user_ids, msg_date))
+            if len(joins) >= 20:
+                # Process in chunks so a FloodWait mid-scan cannot lose
+                # joins already found.
+                await flush(joins); joins = []
+    await flush(joins)
+    return {"source": "history", "scanned": scanned, "recovered": recovered}
 
 
 async def member_automation_reconcile_chat(customer_id: str, chat_id: int,
@@ -7005,82 +7152,56 @@ async def member_automation_reconcile_chat(customer_id: str, chat_id: int,
                                            scan_limit: int = MEMBER_RECONCILE_SCAN_LIMIT):
     """Recover welcomes whose live join update was missed.
 
-    Scans recent history of one enabled group for join service messages
-    (direct add, invite link, approved join request) and enqueues only
-    deliveries not already recorded. The outbox primary key makes this
-    idempotent, so running it forever can never double-welcome.
+    Admin log first (join events directly, immune to busy-group message
+    volume), history scan as fallback. Every pass logs a heartbeat so a
+    silent failure can never hide again. Dedup makes reruns harmless.
     """
     if db_pool is None or not enabled_cache.get(customer_id, False):
+        _ma_log("scan_skip", customer_id, chat_id,
+                reason="db_or_account_disabled", scan_reason=reason)
         return
     lock = _member_reconcile_locks.setdefault(
         (str(customer_id), int(chat_id)), asyncio.Lock())
     if lock.locked():
+        _ma_log("scan_skip", customer_id, chat_id,
+                reason="scan_in_progress", scan_reason=reason)
         return
     async with lock:
         client = clients.get(customer_id)
         if client is None or not client.is_connected():
+            _ma_log("scan_skip", customer_id, chat_id,
+                    reason="client_disconnected", scan_reason=reason)
             return
         settings = await get_member_automation_settings(
             db_pool, int(customer_id), int(chat_id))
         if not bool(settings.get("enabled")):
+            _ma_log("scan_skip", customer_id, chat_id,
+                    reason="settings_disabled", scan_reason=reason)
             return
         wanted_types = [
             kind for kind, flag in (
                 ("welcome", settings.get("welcome_enabled")),
                 ("pin", settings.get("pin_enabled"))) if flag]
         if not wanted_types:
+            _ma_log("scan_skip", customer_id, chat_id,
+                    reason="all_deliveries_disabled", scan_reason=reason)
             return
-        entity = await client.get_entity(int(chat_id))
+        entity = await asyncio.wait_for(
+            client.get_entity(int(chat_id)), timeout=15)
         if not member_automation_is_group(entity):
+            _ma_log("scan_skip", customer_id, chat_id,
+                    reason="not_group", scan_reason=reason)
             return
         now = datetime.now(timezone.utc)
-        joins = []  # (action_message_id, message, [user_ids])
-        async for msg in client.iter_messages(
-                entity, limit=int(scan_limit)):
-            msg_date = getattr(msg, "date", None)
-            if msg_date is not None and not join_message_is_recent(
-                    msg_date, now, MEMBER_RECONCILE_WINDOW_SECONDS):
-                if (now - msg_date).total_seconds() > MEMBER_RECONCILE_WINDOW_SECONDS:
-                    break
-                continue
-            action = getattr(msg, "action", None)
-            action_name = type(action).__name__ if action is not None else ""
-            if action_name not in JOIN_ACTION_NAMES:
-                continue
-            sender_id = int(getattr(
-                getattr(msg, "from_id", None), "user_id", 0) or 0)
-            user_ids = extract_join_user_ids(
-                action_name, getattr(action, "users", None), sender_id)
-            if user_ids and int(getattr(msg, "id", 0) or 0) > 0:
-                joins.append((int(msg.id), msg, user_ids))
-        if not joins:
-            return
-        existing = await existing_member_automation_deliveries(
-            db_pool, int(customer_id), int(chat_id),
-            [action_id for action_id, _msg, _uids in joins])
-        recovered = 0
-        for action_id, msg, user_ids in reversed(joins):  # oldest first
-            missing_users = [
-                uid for uid in user_ids
-                if any((action_id, uid, kind) not in existing
-                       for kind in wanted_types)]
-            if not missing_users:
-                continue
-            recovered += len(missing_users)
-            _ma_log("reconcile", customer_id, chat_id,
-                    action_message_id=action_id, users=len(missing_users),
-                    reason=reason)
-            class ReconcileJoinEvent:
-                user_joined = True; user_added = True
-                def __init__(self, _msg=msg, _uids=missing_users):
-                    self.chat_id = int(chat_id); self.message = _msg
-                    self.users = [{"id": uid} for uid in _uids]
-                async def get_chat(self): return entity
-            await handle_member_automation_chat_action(
-                ReconcileJoinEvent(), customer_id)
-        if recovered:
-            _ma_log("reconciled", customer_id, chat_id,
-                    users=recovered, reason=reason)
+        stats = await _reconcile_admin_log(
+            client, customer_id, chat_id, entity, reason, now)
+        if stats is None:
+            stats = await asyncio.wait_for(
+                _reconcile_history(
+                    client, customer_id, chat_id, entity, reason,
+                    scan_limit, wanted_types, now),
+                timeout=240)
+        _ma_log("scan", customer_id, chat_id, scan_reason=reason, **stats)
 
 
 async def member_automation_reconcile_chat_later(customer_id, chat_id, reason):

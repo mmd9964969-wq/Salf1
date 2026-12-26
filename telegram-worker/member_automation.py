@@ -399,3 +399,66 @@ async def existing_member_automation_deliveries(
         (int(r["action_message_id"]), int(r["user_id"]), str(r["delivery_type"]))
         for r in rows
     }
+
+
+# Synthetic delivery keys for joins recovered without a service message
+# (admin log / participant update). The offsets keep them far away from
+# real group message ids while staying inside bigint range.
+ADMIN_LOG_ACTION_OFFSET = 9_000_000_000_000
+PARTICIPANT_ACTION_OFFSET = 8_000_000_000_000
+
+_ADMIN_LOG_JOIN_ACTIONS = frozenset({
+    "ChannelAdminLogEventActionParticipantJoin",
+    "ChannelAdminLogEventActionParticipantJoinByInvite",
+    "ChannelAdminLogEventActionParticipantJoinByRequest",
+})
+
+
+def admin_log_join_user_id(action_name, event_user_id, participant_user_id=0):
+    """Joining user id from one admin-log event; 0 for non-joins.
+
+    For join / join-by-invite / approved join-request events the event
+    user is the member who joined. For an invite event the event user is
+    the inviter and the joined member is the participant.
+    """
+    if action_name in _ADMIN_LOG_JOIN_ACTIONS:
+        return int(event_user_id or 0)
+    if action_name == "ChannelAdminLogEventActionParticipantInvite":
+        return int(participant_user_id or 0)
+    return 0
+
+
+async def recent_member_automation_delivery(
+        pool, customer_id, chat_id, user_id, delivery_type, seconds=180,
+        since=None):
+    """True if this member already got this delivery for this join.
+
+    The same join can surface through the service message, a participant
+    update and the admin log; whichever path wins, the others must not
+    welcome twice. With ``since`` (the join time) any delivery created
+    at or after that join counts, however long ago the scan runs; a
+    genuinely new join later still welcomes.
+    """
+    if pool is None:
+        return False
+    if since is not None:
+        row = await pool.fetchval("""
+            select true from salf1_member_automation_deliveries
+            where customer_id=$1 and chat_id=$2 and user_id=$3
+              and delivery_type=$4
+              and status in ('pending','processing','sent')
+              and created_at >= $5 - interval '2 minutes'
+            limit 1
+        """, int(customer_id), int(chat_id), int(user_id), delivery_type,
+            since)
+        return bool(row)
+    row = await pool.fetchval("""
+        select true from salf1_member_automation_deliveries
+        where customer_id=$1 and chat_id=$2 and user_id=$3
+          and delivery_type=$4
+          and status in ('pending','processing','sent')
+          and created_at > now() - ($5 * interval '1 second')
+        limit 1
+    """, int(customer_id), int(chat_id), int(user_id), delivery_type,
+        max(1, int(seconds)))
+    return bool(row)
