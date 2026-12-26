@@ -16,6 +16,7 @@ import time
 import asyncpg
 from aiohttp import ClientSession, ClientTimeout, web
 from telethon import Button, TelegramClient, events, functions
+from telethon.tl import types as tl_types
 from telethon.sessions import MemorySession, StringSession
 from telethon.tl.types import MessageEntityCustomEmoji, SendMessageTypingAction, SendMessageCancelAction
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -79,6 +80,34 @@ from timed_media import (
     settings_text as timed_media_settings_text,
     status_text as timed_media_status_text,
     timed_media_stats,
+)
+from private_auto_reply import (
+    COOLDOWN_CHOICES as PAR_COOLDOWN_CHOICES,
+    add_exception as par_add_exception,
+    claim_reply as par_claim_reply,
+    classify_owner_status as par_classify_owner_status,
+    cooldown_text as par_cooldown_text,
+    decide_reply as par_decide_reply,
+    delete_data as par_delete_data,
+    exception_key as par_exception_key,
+    get_settings as par_get_settings,
+    has_recent_manual as par_has_recent_manual,
+    init_private_auto_reply_tables,
+    is_exception as par_is_exception,
+    list_exceptions as par_list_exceptions,
+    log_event as par_log_event,
+    mark_failed as par_mark_failed,
+    mark_sent as par_mark_sent,
+    parse_command as parse_par_command,
+    record_manual as par_record_manual,
+    record_skipped as par_record_skipped,
+    remove_exception as par_remove_exception,
+    render_reply_text as par_render_reply_text,
+    save_settings as par_save_settings,
+    settings_text as par_settings_text,
+    stats as par_stats,
+    status_text as par_status_text,
+    validate_reply_text as par_validate_reply_text,
 )
 from runtime_guards import (
     classify_chat_type,
@@ -508,6 +537,15 @@ session_runtime_lock_connections: dict[str, object] = {}
 timed_media_semaphore = asyncio.Semaphore(3)
 _timed_media_wakeup = asyncio.Event()
 _timed_media_delete_pending: set[str] = set()
+# Private auto reply: settings cache, pending custom text in Saved
+# Messages, owner online state and automation-sent ids. The owner state
+# is fail-closed: only a confirmed offline state may send a reply.
+_par_settings_cache: dict[str, tuple[float, dict]] = {}
+_par_pending_text: dict[str, float] = {}
+_par_delete_pending: set[str] = set()
+_par_owner_state: dict[str, tuple[str, float]] = {}
+_par_owner_active_until: dict[str, float] = {}
+_par_sent_message_ids: dict[str, set[int]] = {}
 
 
 def _spawn_callback_task(coro):
@@ -2867,6 +2905,9 @@ PANEL_POLICY = {
 PANEL_CALLBACKS = {
     "panel",
     "auto_reply", "ar_groups",
+    "par_main", "par_toggle", "par_set_text", "par_cooldown",
+    "par_exceptions", "par_exception_add", "par_exception_remove",
+    "par_delete", "par_delete_confirm", "par_refresh",
     "panel_account",
     "panel_self",
     "panel_automation",
@@ -3863,6 +3904,587 @@ async def timed_media_loop():
         _timed_media_wakeup.clear()
 
 
+# ---------------------------------------------------------------------------
+# Private-chat auto reply, only while the owner is offline.
+# The owner pre-sets one custom text. A private message gets that exact
+# text only when the owner is confirmed offline. Online, recently active
+# by hand, or an unconfirmable state all mean: send nothing.
+# ---------------------------------------------------------------------------
+
+def _par_log(event, customer_id, peer_id=0, message_id=0, **extra):
+    try:
+        print(par_log_event(
+            event, customer_key(str(customer_id)), peer_id, message_id,
+            **extra), flush=True)
+    except Exception:
+        pass
+
+
+async def _par_settings(customer_id: str) -> dict:
+    cached = _par_settings_cache.get(str(customer_id))
+    if cached and time.monotonic() - cached[0] < 30:
+        return dict(cached[1])
+    settings = await par_get_settings(db_pool, int(customer_id))
+    _par_settings_cache[str(customer_id)] = (time.monotonic(), dict(settings))
+    return settings
+
+
+async def _par_save(customer_id: str, settings: dict) -> dict:
+    saved = await par_save_settings(db_pool, int(customer_id), settings)
+    _par_settings_cache[str(customer_id)] = (time.monotonic(), dict(saved))
+    return saved
+
+
+def _par_note_owner_active(customer_id: str, seconds: float = 60.0):
+    """Owner just acted by hand; treat as online for a short grace."""
+    _par_owner_active_until[str(customer_id)] = time.monotonic() + seconds
+    _par_owner_state[str(customer_id)] = ("online", time.monotonic())
+
+
+async def _par_owner_online_state(customer_id: str,
+                                  force: bool = False) -> str:
+    """online | offline | unknown. Only offline may ever send."""
+    key = str(customer_id)
+    if time.monotonic() < float(_par_owner_active_until.get(key, 0.0)):
+        return "online"
+    cached = _par_owner_state.get(key)
+    if not force and cached and time.monotonic() - cached[1] < 3:
+        return cached[0]
+    client = clients.get(key)
+    if client is None or not client.is_connected():
+        return "unknown"
+    try:
+        users = await asyncio.wait_for(
+            client(functions.users.GetUsersRequest(
+                id=[tl_types.InputUserSelf()])),
+            timeout=5,
+        )
+        me = users[0] if users else None
+        state = par_classify_owner_status(getattr(me, "status", None))
+    except Exception as exc:
+        _par_log("owner_state_failed", customer_id,
+                 reason=type(exc).__name__)
+        return "unknown"
+    _par_owner_state[key] = (state, time.monotonic())
+    if state == "online":
+        _par_owner_active_until[key] = time.monotonic() + 5
+    return state
+
+
+async def _par_presence_forces_online(customer_id: str) -> bool:
+    """True when the presence engine itself keeps the account online.
+
+    That still counts as online here: the account is seen online, so the
+    auto reply stays silent until presence online is off or scheduled
+    away. The status pages say this plainly instead of looking broken.
+    """
+    try:
+        config = await presence_get_settings(int(customer_id))
+        _, local = _presence_v2_now_local(config)
+        return bool(_presence_v2_engine_active(config, "online", local))
+    except Exception:
+        return False
+
+
+async def _par_apply_action(customer_id: str, action: str, arg=None):
+    """Apply one official action. Returns (reply_html, next_state)."""
+    settings = await _par_settings(customer_id)
+    if action == "status":
+        state = await _par_owner_online_state(customer_id)
+        rendered = par_status_text(
+            settings, await par_stats(db_pool, int(customer_id)), state)
+        if state == "online" and await _par_presence_forces_online(customer_id):
+            rendered += (
+                "\n\nآنلاین بودن سلف روشن است. تا وقتی حساب آنلاین دیده "
+                "شود پاسخ خودکار ارسال نمی‌شود.")
+        return rendered, None
+    if action == "settings":
+        return par_settings_text(
+            settings,
+            await par_list_exceptions(db_pool, int(customer_id))), None
+    if action == "set_text":
+        return (
+            "<b>متن پاسخ خودکار را بفرستید.</b>\n\n"
+            "همان متنی را بنویسید که باید برای فرستنده ارسال شود.\n"
+            "برای نام فرستنده می‌توانید بنویسید {first_name}.\n"
+            "برای لغو بنویسید لغو."
+        ), "set_text"
+    if action == "enable":
+        if not str(settings.get("reply_text") or "").strip():
+            return (
+                "<b>پاسخ خودکار پیوی فعال نشد.</b>\n\n"
+                "نخست متن پاسخ را تنظیم کنید.\n\n"
+                "تنظیم متن پاسخ خودکار"
+            ), None
+        settings["enabled"] = True
+        await _par_save(customer_id, settings)
+        return (
+            "<b>پاسخ خودکار پیوی فعال شد.</b>\n\n"
+            "فقط وقتی آفلاین باشید به پیام خصوصی تازه با متن تنظیم‌شده "
+            "پاسخ داده می‌شود.\n"
+            "وقتی آنلاین باشید هیچ پاسخی ارسال نمی‌شود."
+        ), None
+    if action == "disable":
+        settings["enabled"] = False
+        await _par_save(customer_id, settings)
+        return (
+            "<b>پاسخ خودکار پیوی غیرفعال شد.</b>\n\n"
+            "پاسخ خودکاری ارسال نمی‌شود. متن تنظیم‌شده نگه داشته می‌شود."
+        ), None
+    if action == "cooldown":
+        settings["cooldown_seconds"] = int(arg)
+        await _par_save(customer_id, settings)
+        return (
+            "<b>فاصله پاسخ خودکار پیوی تنظیم شد.</b>\n\n"
+            f"فاصله پاسخ دوباره | {par_cooldown_text(int(arg))}"
+        ), None
+    if action == "exception_add":
+        added = await par_add_exception(db_pool, int(customer_id), str(arg))
+        return (
+            "<b>استثنای پاسخ خودکار پیوی ثبت شد.</b>\n\n"
+            f"استثنا | {html.escape(str(arg))}"
+            if added else
+            "<b>این استثنا از قبل ثبت شده است.</b>\n\n"
+            f"استثنا | {html.escape(str(arg))}"
+        ), None
+    if action == "exception_remove":
+        removed = await par_remove_exception(
+            db_pool, int(customer_id), str(arg))
+        return (
+            "<b>استثنای پاسخ خودکار پیوی حذف شد.</b>\n\n"
+            f"استثنا | {html.escape(str(arg))}"
+            if removed else
+            "<b>این استثنا در فهرست نبود.</b>\n\n"
+            f"استثنا | {html.escape(str(arg))}"
+        ), None
+    if action == "exception_list":
+        exceptions = await par_list_exceptions(db_pool, int(customer_id))
+        listing = "\n".join(html.escape(item) for item in exceptions)
+        return (
+            "<b>فهرست استثنای پاسخ خودکار پیوی</b>\n\n"
+            + (listing or "فهرست استثنا خالی است.")
+        ), None
+    if action == "delete_ask":
+        _par_delete_pending.add(str(customer_id))
+        return (
+            "<b>حذف داده پاسخ خودکار پیوی</b>\n\n"
+            "متن و تنظیم و آمار و فهرست استثنا پاک می‌شود و قابلیت "
+            "خاموش می‌شود.\n"
+            "پیام‌های ارسال‌شده قبلی حذف نمی‌شوند.\n\n"
+            "برای تأیید بنویسید.\n"
+            "تأیید حذف داده پاسخ خودکار پیوی"
+        ), None
+    if action == "delete_confirm":
+        if str(customer_id) not in _par_delete_pending:
+            return (
+                "<b>حذف داده پاسخ خودکار پیوی</b>\n\n"
+                "نخست بنویسید.\nحذف داده پاسخ خودکار پیوی"
+            ), None
+        _par_delete_pending.discard(str(customer_id))
+        await par_delete_data(db_pool, int(customer_id))
+        _par_settings_cache.pop(str(customer_id), None)
+        return (
+            "<b>داده پاسخ خودکار پیوی حذف شد.</b>\n\n"
+            "قابلیت خاموش شد."
+        ), None
+    return None, None
+
+
+async def handle_private_auto_reply_command(event, customer_id: str,
+                                            text: str) -> bool:
+    """Official commands in Saved Messages; elsewhere only the bot route."""
+    sender_id = getattr(event, "sender_id", None)
+    is_owner = bool(getattr(event, "out", False)) or (
+        sender_id is not None and int(sender_id) == int(customer_id))
+    if not is_owner:
+        return False
+    chat_type = _tm_chat_type(event, customer_id)
+    pending_since = _par_pending_text.get(str(customer_id))
+    parsed = parse_par_command(text)
+    if chat_type == "saved" and pending_since is not None:
+        if time.monotonic() - pending_since > 600:
+            _par_pending_text.pop(str(customer_id), None)
+        elif normalize_command_text(text) in {"لغو", "انصراف", "cancel"}:
+            _par_pending_text.pop(str(customer_id), None)
+            client = clients.get(str(customer_id))
+            if client is not None:
+                await _tm_send_saved(
+                    client,
+                    "<b>تنظیم متن پاسخ خودکار لغو شد.</b>\n\n"
+                    "متن قبلی دست نخورده ماند.")
+            return True
+        elif parsed is None:
+            client = clients.get(str(customer_id))
+            if client is None or db_pool is None:
+                return True
+            try:
+                reply_text = par_validate_reply_text(text)
+            except ValueError as exc:
+                await _tm_send_saved(
+                    client,
+                    "<b>متن پاسخ خودکار ثبت نشد.</b>\n\n"
+                    + html.escape(str(exc))
+                    + "\n\nمتن درست را بفرستید یا بنویسید لغو.")
+                return True
+            _par_pending_text.pop(str(customer_id), None)
+            settings = await _par_settings(customer_id)
+            settings["reply_text"] = reply_text
+            await _par_save(customer_id, settings)
+            await _tm_send_saved(
+                client,
+                "<b>متن پاسخ خودکار ثبت شد.</b>\n\n"
+                f"متن پاسخ | {html.escape(reply_text)}\n\n"
+                + ("قابلیت روشن است و فقط هنگام آفلاین بودن ارسال می‌شود."
+                   if settings.get("enabled") else
+                   "برای روشن کردن بنویسید.\n"
+                   "فعال کردن پاسخ خودکار پیوی"))
+            _par_log("text_saved", customer_id)
+            return True
+        else:
+            _par_pending_text.pop(str(customer_id), None)
+    if parsed is None:
+        return False
+    action, arg = parsed
+    if chat_type != "saved":
+        # Already inside @FarvahrSelfBot: the bot side answers there.
+        if bot_user_id and int(getattr(event, "chat_id", 0) or 0) == int(bot_user_id):
+            return True
+        # Edit the owner's own command into the route notice, so the
+        # command never stays silent and nothing changes in that chat.
+        client = clients.get(str(customer_id))
+        message_id = int(getattr(getattr(event, "message", None), "id", 0) or 0)
+        if client is not None and message_id:
+            try:
+                await client.edit_message(
+                    getattr(event, "chat", None) or int(event.chat_id),
+                    message_id,
+                    "تنظیم این قابلیت از طریق @"
+                    + panel_bot_username(bot_username)
+                    + " انجام می‌شود.",
+                )
+            except Exception:
+                pass
+        return True
+    client = clients.get(str(customer_id))
+    if client is None or db_pool is None:
+        return True
+    reply, next_state = await _par_apply_action(customer_id, action, arg)
+    if next_state == "set_text":
+        _par_pending_text[str(customer_id)] = time.monotonic()
+    if reply:
+        await _tm_send_saved(client, reply)
+    _par_log("command", customer_id, action=action)
+    return True
+
+
+def normalize_command_text(value: str) -> str:
+    return str(value or "").strip().replace("‌", " ").casefold()
+
+
+async def _par_send_reply(customer_id: str, peer_id: int, message_id: int,
+                          reply_text: str, first_name: str | None,
+                          cooldown_seconds: int, flood_retry: bool = True):
+    """Send one claimed reply, re-checking online/manual right before."""
+    client = clients.get(str(customer_id))
+    if client is None or not client.is_connected():
+        await par_mark_failed(
+            db_pool, int(customer_id), peer_id, message_id,
+            "client_disconnected")
+        return
+    # Final gate at the last moment: if the owner came online or replied
+    # by hand while this was being prepared, nothing goes out.
+    state = await _par_owner_online_state(customer_id, force=True)
+    if state != "offline":
+        await par_mark_failed(
+            db_pool, int(customer_id), peer_id, message_id,
+            "owner_online" if state == "online" else "owner_state_unknown",
+            status="skipped")
+        _par_log("skipped", customer_id, peer_id, message_id,
+                 reason="owner_online" if state == "online"
+                 else "owner_state_unknown")
+        return
+    if await par_has_recent_manual(
+            db_pool, int(customer_id), peer_id, cooldown_seconds):
+        await par_mark_failed(
+            db_pool, int(customer_id), peer_id, message_id,
+            "manual_recent", status="skipped")
+        _par_log("skipped", customer_id, peer_id, message_id,
+                 reason="manual_recent")
+        return
+    sent_id = 0
+    try:
+        # parse_mode=None: the owner's exact text goes out as written,
+        # never reinterpreted as markdown.
+        sent = await client.send_message(
+            peer_id, par_render_reply_text(reply_text, first_name),
+            link_preview=False, parse_mode=None)
+        sent_id = int(getattr(sent, "id", 0) or 0)
+        if sent_id:
+            sent_ids = _par_sent_message_ids.setdefault(str(customer_id), set())
+            sent_ids.add(sent_id)
+            if len(sent_ids) > 200:
+                sent_ids.clear()
+                sent_ids.add(sent_id)
+        await par_mark_sent(
+            db_pool, int(customer_id), peer_id, message_id, sent_id)
+        _par_log("sent", customer_id, peer_id, message_id,
+                 sent_message_id=sent_id)
+    except FloodWaitError as exc:
+        if sent_id:
+            return
+        delay = max(1, int(getattr(exc, "seconds", 30) or 30))
+        if flood_retry and delay <= 300:
+            _par_log("retry", customer_id, peer_id, message_id,
+                     reason="flood_wait", delay=delay)
+
+            async def _retry():
+                await asyncio.sleep(delay)
+                await _par_send_reply(
+                    customer_id, peer_id, message_id, reply_text,
+                    first_name, cooldown_seconds, flood_retry=False)
+
+            _spawn_callback_task(_retry())
+        else:
+            await par_mark_failed(
+                db_pool, int(customer_id), peer_id, message_id, "flood_wait")
+            _par_log("failed", customer_id, peer_id, message_id,
+                     reason="flood_wait")
+    except Exception as exc:
+        if sent_id:
+            # The reply already landed; bookkeeping must never resend it.
+            try:
+                await par_mark_sent(
+                    db_pool, int(customer_id), peer_id, message_id, sent_id)
+            except Exception:
+                pass
+            return
+        await par_mark_failed(
+            db_pool, int(customer_id), peer_id, message_id,
+            type(exc).__name__)
+        _par_log("failed", customer_id, peer_id, message_id,
+                 reason=type(exc).__name__)
+
+
+async def handle_private_auto_reply_event(event, customer_id: str) -> bool:
+    """One incoming private message. True when this feature handled it."""
+    if db_pool is None or getattr(event, "out", False):
+        return False
+    if not getattr(event, "is_private", False):
+        return False
+    if not enabled_cache.get(customer_id, False):
+        return False
+    message = getattr(event, "message", None)
+    if message is None or getattr(message, "action", None) is not None:
+        return False
+    peer_id = int(getattr(event, "chat_id", 0) or 0)
+    sender_id = int(getattr(event, "sender_id", 0) or 0)
+    message_id = int(getattr(message, "id", 0) or 0)
+    if not peer_id or not message_id or peer_id == int(customer_id):
+        return False
+    settings = await _par_settings(customer_id)
+    if not settings.get("enabled") or not str(
+            settings.get("reply_text") or "").strip():
+        return False
+    sender = getattr(event, "sender", None)
+    if sender is None:
+        try:
+            sender = await asyncio.wait_for(event.get_sender(), timeout=3)
+        except Exception:
+            sender = None
+    sender_is_bot = bool(getattr(sender, "bot", False)) or (
+        bool(bot_user_id) and peer_id == int(bot_user_id))
+    age = None
+    message_date = getattr(message, "date", None)
+    if message_date is not None:
+        try:
+            if message_date.tzinfo is None:
+                message_date = message_date.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - message_date).total_seconds()
+        except Exception:
+            age = None
+    exception = await par_is_exception(
+        db_pool, int(customer_id), peer_id,
+        getattr(sender, "username", None))
+    # Online check only after the cheap rejections, and always fresh
+    # enough that an owner who just opened Telegram is seen online.
+    owner_state = "offline"
+    if not (sender_is_bot or exception or (age is not None and age > 300)):
+        owner_state = await _par_owner_online_state(customer_id)
+    send, reason = par_decide_reply(
+        enabled=bool(settings.get("enabled")),
+        reply_text=str(settings.get("reply_text") or ""),
+        owner_state=owner_state,
+        is_private=True,
+        is_outgoing=False,
+        sender_is_bot=sender_is_bot,
+        sender_is_self=sender_id == int(customer_id),
+        sender_deleted=bool(getattr(sender, "deleted", False)),
+        is_exception=exception,
+        message_age_seconds=age,
+    )
+    if not send:
+        if reason in {"owner_online", "owner_state_unknown", "stale"}:
+            await par_record_skipped(
+                db_pool, int(customer_id), peer_id, message_id, reason)
+        _par_log("skipped", customer_id, peer_id, message_id, reason=reason)
+        return True
+    claimed, claim_reason = await par_claim_reply(
+        db_pool, int(customer_id), peer_id, message_id,
+        int(settings.get("cooldown_seconds") or 3600))
+    if not claimed:
+        _par_log("skipped", customer_id, peer_id, message_id,
+                 reason=claim_reason)
+        return True
+    await _par_send_reply(
+        customer_id, peer_id, message_id,
+        str(settings.get("reply_text") or ""),
+        getattr(sender, "first_name", None),
+        int(settings.get("cooldown_seconds") or 3600))
+    return True
+
+
+async def handle_private_auto_reply_outgoing(event, customer_id: str):
+    """Owner's own private message: manual reply + owner is present."""
+    if not getattr(event, "out", False):
+        return
+    if not getattr(event, "is_private", False):
+        return
+    peer_id = int(getattr(event, "chat_id", 0) or 0)
+    message_id = int(getattr(getattr(event, "message", None), "id", 0) or 0)
+    if not peer_id or peer_id == int(customer_id):
+        return
+    if bot_user_id and peer_id == int(bot_user_id):
+        return
+    if message_id in _par_sent_message_ids.get(str(customer_id), set()):
+        return
+    # The auto reply itself, seen before its id was recorded.
+    settings = await _par_settings(customer_id)
+    text = str(getattr(event, "raw_text", "") or "").strip()
+    reply_text = str(settings.get("reply_text") or "").strip()
+    if reply_text and text and (
+            text == reply_text
+            or text == par_render_reply_text(reply_text, None)):
+        return
+    _par_note_owner_active(customer_id)
+    if db_pool is not None and message_id:
+        try:
+            await par_record_manual(
+                db_pool, int(customer_id), peer_id, message_id)
+        except Exception:
+            pass
+
+
+async def handle_private_auto_reply_raw(update, customer_id: str):
+    """Owner presence signals from other devices."""
+    name = type(update).__name__
+    if name == "UpdateUserStatus":
+        if int(getattr(update, "user_id", 0) or 0) != int(customer_id):
+            return
+        state = par_classify_owner_status(getattr(update, "status", None))
+        _par_owner_state[str(customer_id)] = (state, time.monotonic())
+        if state == "online":
+            _par_owner_active_until[str(customer_id)] = (
+                time.monotonic() + 30)
+        elif state == "offline":
+            _par_owner_active_until.pop(str(customer_id), None)
+    elif name in {"UpdateReadHistoryOutbox", "UpdateReadChannelOutbox"}:
+        # The owner read incoming messages on some device: present now.
+        _par_note_owner_active(customer_id, seconds=60.0)
+
+
+async def private_auto_reply_view(user_id: int, note: str = "") -> str:
+    settings = await _par_settings(str(user_id))
+    state = await _par_owner_online_state(str(user_id))
+    stats = await par_stats(db_pool, int(user_id))
+    exceptions = await par_list_exceptions(db_pool, int(user_id))
+    enabled = bool(settings.get("enabled"))
+    text = str(settings.get("reply_text") or "").strip()
+    owner_line = {
+        "online": "آنلاین هستید. پاسخ خودکار اکنون ارسال نمی‌شود.",
+        "offline": "آفلاین هستید. پاسخ خودکار آماده ارسال است.",
+    }.get(state, "وضعیت آنلاین بودن روشن نیست. پاسخ خودکار ارسال نمی‌شود.")
+    lines = [
+        "<b>Sᴀʟғ1 · پاسخ خودکار پیوی</b>",
+        "",
+        "فقط وقتی آفلاین باشید به پیام خصوصی تازه پاسخ داده می‌شود.",
+        "وقتی آنلاین باشید هیچ پاسخی ارسال نمی‌شود.",
+        "",
+        f"وضعیت | {'روشن' if enabled else 'خاموش'}",
+        f"متن پاسخ | {html.escape(text) if text else 'تنظیم نشده است'}",
+        f"فاصله پاسخ دوباره | {par_cooldown_text(int(settings.get('cooldown_seconds') or 3600))}",
+        f"پاسخ امروز | {int(stats.get('sent_today') or 0)}",
+        f"فهرست استثنا | {html.escape('، '.join(exceptions) or 'خالی')}",
+        "",
+        owner_line,
+    ]
+    if state == "online" and await _par_presence_forces_online(str(user_id)):
+        lines.extend([
+            "",
+            "آنلاین بودن سلف روشن است. تا وقتی حساب آنلاین دیده شود "
+            "پاسخ خودکار ارسال نمی‌شود.",
+        ])
+    if note:
+        lines.extend(["", html.escape(note)])
+    toggle = (
+        rich_button("› غیرفعال کردن", "par_toggle", "danger") if enabled
+        else rich_button("› فعال کردن", "par_toggle", "success"))
+    buttons = [
+        rich_button_row(toggle),
+        rich_button_row(rich_button("› تنظیم متن پاسخ", "par_set_text")),
+        rich_button_row(
+            rich_button("› فاصله پاسخ دوباره", "par_cooldown"),
+            rich_button("› فهرست استثنا", "par_exceptions")),
+        rich_button_row(rich_button("› بروزرسانی وضعیت", "par_refresh")),
+        rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")),
+    ]
+    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
+
+
+async def private_auto_reply_cooldown_view(user_id: int) -> str:
+    settings = await _par_settings(str(user_id))
+    current = int(settings.get("cooldown_seconds") or 3600)
+    rows = []
+    choices = list(PAR_COOLDOWN_CHOICES)
+    for index in range(0, len(choices), 2):
+        pair = choices[index:index + 2]
+        rows.append(rich_button_row(*(
+            rich_button(
+                ("› " if seconds == current else "")
+                + par_cooldown_text(seconds),
+                f"par_cd:{seconds}",
+                "success" if seconds == current else None)
+            for seconds in pair)))
+    rows.append(rich_button_row(
+        rich_button("‹ بازگشت", "par_main", "primary")))
+    return (
+        "<b>Sᴀʟғ1 · فاصله پاسخ دوباره</b>\n\n"
+        "به هر شخص در این فاصله فقط یک پاسخ خودکار می‌رود.\n\n"
+        + "\n".join(rows))
+
+
+async def private_auto_reply_exceptions_view(user_id: int,
+                                             note: str = "") -> str:
+    exceptions = await par_list_exceptions(db_pool, int(user_id))
+    listing = "\n".join(html.escape(item) for item in exceptions)
+    lines = [
+        "<b>Sᴀʟғ1 · فهرست استثنای پاسخ خودکار پیوی</b>",
+        "",
+        "شخص داخل این فهرست هیچ پاسخ خودکاری نمی‌گیرد.",
+        "",
+        listing or "فهرست استثنا خالی است.",
+    ]
+    if note:
+        lines.extend(["", html.escape(note)])
+    buttons = [
+        rich_button_row(
+            rich_button("› افزودن استثنا", "par_exception_add", "success"),
+            rich_button("› حذف استثنا", "par_exception_remove", "danger")),
+        rich_button_row(rich_button("‹ بازگشت", "par_main", "primary")),
+    ]
+    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
+
+
+
 async def handle_self_command(event, customer_id: str, text: str):
     # Self-account commands are intentionally slashless.
     if text.lstrip().startswith("/"):
@@ -4288,18 +4910,37 @@ async def handle_self_command(event, customer_id: str, text: str):
 async def message_event(event, customer_id: str):
     # Timed/view-once media first: it usually has no text and expires fast,
     # so it must never wait behind text-command handling.
+    timed_handled = False
     try:
-        if await handle_timed_media_event(event, customer_id):
-            return
+        timed_handled = await handle_timed_media_event(event, customer_id)
     except Exception as exc:
         print(f"Timed media event failed for {customer_key(customer_id)}: "
               f"{type(exc).__name__}: {exc}", flush=True)
 
     text = (event.raw_text or "").strip()
+
+    # Private auto reply: incoming private messages (text or media) get
+    # the owner's custom text only while the owner is confirmed offline.
+    # The owner's own private message marks manual presence instead.
+    try:
+        if getattr(event, "out", False):
+            await handle_private_auto_reply_outgoing(event, customer_id)
+        else:
+            await handle_private_auto_reply_event(event, customer_id)
+    except Exception as exc:
+        print(f"Private auto reply event failed for "
+              f"{customer_key(customer_id)}: {type(exc).__name__}: {exc}",
+              flush=True)
+
+    if timed_handled:
+        return
     if not text:
         return
 
     if await handle_timed_media_command(event, customer_id, text):
+        return
+
+    if await handle_private_auto_reply_command(event, customer_id, text):
         return
 
     if await handle_self_command(event, customer_id, text):
@@ -4393,6 +5034,12 @@ def attach_events(client: TelegramClient, customer_id: str):
     client.add_event_handler(
         lambda update: _spawn_callback_task(
             handle_member_automation_raw_update_safe(update, customer_id)
+        ),
+        events.Raw,
+    )
+    client.add_event_handler(
+        lambda update: _spawn_callback_task(
+            handle_private_auto_reply_raw(update, customer_id)
         ),
         events.Raw,
     )
@@ -7715,7 +8362,9 @@ async def self_features_text(user_id: int):
     presence_enabled = bool(
         presence_config.get("online_enabled") or presence_config.get("activity_enabled")
     )
-    active_count = int(clock_enabled) + int(presence_enabled)
+    par_settings = await _par_settings(str(user_id))
+    par_enabled = bool(par_settings.get("enabled"))
+    active_count = int(clock_enabled) + int(presence_enabled) + int(par_enabled)
     return f"""<b>Sᴀʟғ1 · قابلیت‌های سلف</b>
 
 {RICH_DIVIDER}
@@ -7724,6 +8373,7 @@ async def self_features_text(user_id: int):
 
 ساعت : {"【 فعال 】" if clock_enabled else "【 خاموش 】"}
 وضعیت حضور : {"【 فعال 】" if presence_enabled else "【 خاموش 】"}
+پاسخ خودکار پیوی : {"【 فعال 】" if par_enabled else "【 خاموش 】"}
 قابلیت‌های فعال : 【 {active_count} 】
 
 {RICH_DIVIDER}
@@ -7757,7 +8407,7 @@ async def self_features_text(user_id: int):
 {RICH_DIVIDER}
 
 {rich_button_row(rich_button("› ساعت", "clock"), rich_button("› وضعیت حضور", "presence"))}
-{rich_button_row(rich_button("› پاسخ‌گوی خودکار", "auto_reply", "success"))}
+{rich_button_row(rich_button("› پاسخ‌گوی خودکار", "auto_reply", "success"), rich_button("› پاسخ خودکار پیوی", "par_main", "success"))}
 
 ◈ خوشامدگویی و تعامل اعضا
 
@@ -8780,6 +9430,23 @@ async def process_bot_message(message: dict):
                 )
             return
 
+    par_parsed = parse_par_command(text)
+    if par_parsed is not None:
+        par_action, par_arg = par_parsed
+        if par_action == "set_text":
+            bot_states[user_id] = {"state": "par_set_text"}
+            await bot_send(chat["id"], await private_auto_reply_view(
+                user_id,
+                "متن پاسخ خودکار را بفرستید. برای نام فرستنده "
+                "{first_name} بنویسید. برای لغو بنویسید لغو."))
+            return
+        par_reply, _ = await _par_apply_action(str(user_id), par_action, par_arg)
+        par_note = __import__("re").sub(
+            r"<[^>]+>", "", plain_panel_html(par_reply or ""))
+        await bot_send(chat["id"], await private_auto_reply_view(
+            user_id, par_note))
+        return
+
     if await handle_presence_input_state(user_id, int(chat["id"]), text):
         return
 
@@ -8792,6 +9459,9 @@ async def process_bot_message(message: dict):
             bot_states.pop(user_id, None)
             if previous_state.startswith("presence_"):
                 await bot_send(chat["id"], await presence_page(user_id))
+            elif previous_state.startswith("par_"):
+                await bot_send(chat["id"], await private_auto_reply_view(
+                    user_id, "عملیات لغو شد."))
             elif previous_state.startswith("auto_reply_"):
                 target_group = int(current_state.get("chat_id") or 0) if isinstance(current_state, dict) else 0
                 await bot_send(chat["id"], await auto_reply_group_view(user_id, target_group, "عملیات لغو شد.") if target_group else await auto_reply_groups_view(user_id))
@@ -8808,6 +9478,48 @@ async def process_bot_message(message: dict):
                     await clock_settings_text(user_id),
                     await clock_main_markup_async(user_id),
                 )
+            return
+
+        if state == "par_set_text":
+            try:
+                reply_text = par_validate_reply_text(text)
+            except ValueError as exc:
+                await bot_send(chat["id"], await private_auto_reply_view(
+                    user_id,
+                    str(exc) + " متن درست را بفرستید یا بنویسید لغو."))
+                return
+            par_settings = await _par_settings(str(user_id))
+            par_settings["reply_text"] = reply_text
+            await _par_save(str(user_id), par_settings)
+            bot_states.pop(user_id, None)
+            await bot_send(chat["id"], await private_auto_reply_view(
+                user_id,
+                "متن پاسخ خودکار ثبت شد. "
+                + ("قابلیت روشن است و فقط هنگام آفلاین بودن ارسال می‌شود."
+                   if par_settings.get("enabled") else
+                   "برای روشن کردن دکمه فعال کردن را بزنید.")))
+            return
+
+        if state in {"par_exception_add", "par_exception_remove"}:
+            key = par_exception_key(text)
+            if not key:
+                await bot_send(
+                    chat["id"],
+                    await private_auto_reply_exceptions_view(
+                        user_id,
+                        "نام کاربری یا شناسه عددی درست نیست. "
+                        "دوباره بفرستید یا بنویسید لغو."))
+                return
+            if state == "par_exception_add":
+                await par_add_exception(db_pool, user_id, key)
+                note = "استثنا ثبت شد."
+            else:
+                removed = await par_remove_exception(db_pool, user_id, key)
+                note = "استثنا حذف شد." if removed else "این استثنا در فهرست نبود."
+            bot_states.pop(user_id, None)
+            await bot_send(
+                chat["id"],
+                await private_auto_reply_exceptions_view(user_id, note))
             return
 
         if state == "auto_reply_trigger":
@@ -9532,6 +10244,69 @@ async def process_callback(callback_query: dict):
 
     if data == "call_refresh":
         await bot_edit(chat_id, message_id, await call_presence_page(user_id))
+        return
+
+    if data in {"par_main", "par_refresh"}:
+        await bot_edit(chat_id, message_id,
+                       await private_auto_reply_view(user_id))
+        return
+
+    if data == "par_toggle":
+        par_settings = await _par_settings(str(user_id))
+        if par_settings.get("enabled"):
+            par_reply, _ = await _par_apply_action(str(user_id), "disable")
+            note = "پاسخ خودکار پیوی غیرفعال شد."
+        else:
+            par_reply, _ = await _par_apply_action(str(user_id), "enable")
+            note = ("پاسخ خودکار پیوی فعال شد. فقط هنگام آفلاین بودن "
+                    "ارسال می‌شود."
+                    if (await _par_settings(str(user_id))).get("enabled")
+                    else "نخست متن پاسخ را تنظیم کنید.")
+        await bot_edit(chat_id, message_id,
+                       await private_auto_reply_view(user_id, note))
+        return
+
+    if data == "par_set_text":
+        bot_states[user_id] = {"state": "par_set_text"}
+        await bot_edit(chat_id, message_id, await private_auto_reply_view(
+            user_id,
+            "متن پاسخ خودکار را بفرستید. برای نام فرستنده "
+            "{first_name} بنویسید. برای لغو بنویسید لغو."))
+        return
+
+    if data == "par_cooldown":
+        await bot_edit(chat_id, message_id,
+                       await private_auto_reply_cooldown_view(user_id))
+        return
+
+    if data.startswith("par_cd:"):
+        try:
+            seconds = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            seconds = 0
+        if seconds in PAR_COOLDOWN_CHOICES:
+            await _par_apply_action(str(user_id), "cooldown", seconds)
+            note = ("فاصله پاسخ دوباره تنظیم شد. "
+                    + par_cooldown_text(seconds))
+        else:
+            note = "فاصله انتخاب‌شده معتبر نیست."
+        await bot_edit(chat_id, message_id,
+                       await private_auto_reply_view(user_id, note))
+        return
+
+    if data == "par_exceptions":
+        await bot_edit(chat_id, message_id,
+                       await private_auto_reply_exceptions_view(user_id))
+        return
+
+    if data in {"par_exception_add", "par_exception_remove"}:
+        bot_states[user_id] = {"state": data}
+        await bot_edit(
+            chat_id, message_id,
+            await private_auto_reply_exceptions_view(
+                user_id,
+                "نام کاربری یا شناسه عددی شخص را بفرستید. "
+                "برای لغو بنویسید لغو."))
         return
 
     if data in {"auto_reply", "ar_groups"}:
@@ -11392,6 +12167,14 @@ async def main():
             except Exception as exc:
                 print(
                     f"WARNING: timed media feature unavailable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            try:
+                await init_private_auto_reply_tables(db_pool)
+                print("Salf1 private auto reply schema ready.")
+            except Exception as exc:
+                print(
+                    f"WARNING: private auto reply feature unavailable: "
                     f"{type(exc).__name__}: {exc}"
                 )
             await init_presence_runtime_state_table()
