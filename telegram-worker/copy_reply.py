@@ -34,6 +34,16 @@ def is_copy_command(text: str) -> bool:
     return normalize_command(text) == COMMAND
 
 
+def parse_copy_link_command(text: str) -> str | None:
+    """Direct form «کپی https://t.me/...» returns the post URL or None."""
+    value = str(text or "").strip()
+    parts = value.split(None, 1)
+    if len(parts) != 2 or normalize_command(parts[0]) != COMMAND:
+        return None
+    parsed = parse_post_link(parts[1].strip())
+    return parsed["url"] if parsed else None
+
+
 def parse_post_link(text: str) -> dict[str, Any] | None:
     """Parse a t.me post link to {chat, message_id, url} or None.
 

@@ -1,6 +1,6 @@
 import asyncio, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from copy_reply import is_copy_command, parse_post_link, build_metadata, copy_message, resolve_chat_entity
+from copy_reply import is_copy_command, parse_post_link, build_metadata, copy_message, resolve_chat_entity, parse_copy_link_command
 
 def test_command():
     assert is_copy_command("کپی")
@@ -62,6 +62,12 @@ def test_resolve_uncached_group():
     entity=asyncio.run(resolve_chat_entity(UncachedClient(), -1001234567890))
     assert entity.title=="گروه واقعی"
 
+def test_direct_link():
+    assert parse_copy_link_command("کپی https://t.me/FarvahrBotGuide/15")=="https://t.me/FarvahrBotGuide/15"
+    assert parse_copy_link_command("كپي t.me/c/1234567890/42")=="https://t.me/c/1234567890/42"
+    assert parse_copy_link_command("کپی سلام") is None
+    assert parse_copy_link_command("کپی") is None
+
 if __name__=="__main__":
-    test_command(); test_links(); test_metadata(); test_copy_text(); test_resolve_uncached_group()
+    test_command(); test_links(); test_metadata(); test_copy_text(); test_resolve_uncached_group(); test_direct_link()
     print("copy_reply tests passed")

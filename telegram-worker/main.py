@@ -154,7 +154,7 @@ from copy_reply import (
     claim_copy_job, claim_due_copy_jobs, copy_message as copy_reply_copy,
     enqueue_copy_job, error_text as copy_error_text,
     init_copy_tables, is_copy_command, mark_copy_retry, mark_copy_sent,
-    parse_post_link, resolve_chat_entity,
+    parse_copy_link_command, parse_post_link, resolve_chat_entity,
 )
 from tag_members import (
     ADMINS as TAG_ADMINS,
@@ -6230,7 +6230,8 @@ async def copy_loop():
         _copy_wakeup.clear()
 
 async def handle_copy_command(event, customer_id: str, text: str) -> bool:
-    if not getattr(event, "out", False) or not is_copy_command(text):
+    direct_link=parse_copy_link_command(text)
+    if not getattr(event, "out", False) or not (is_copy_command(text) or direct_link):
         return False
     sender_id=getattr(event, "sender_id", None)
     if sender_id is not None and int(sender_id) != int(customer_id):
@@ -6239,7 +6240,7 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
     reply_to=getattr(message, "reply_to", None)
     target_id=int(getattr(reply_to, "reply_to_msg_id", 0) or
                   getattr(message, "reply_to_msg_id", 0) or 0)
-    if not target_id:
+    if not target_id and not direct_link:
         return False
     client=getattr(event, "client", None) or clients.get(str(customer_id))
     if client is None:
@@ -6254,8 +6255,9 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
             break
         except Exception:
             continue
-    # Saved Messages: never duplicate a copy already there.
-    if chat_id == int(customer_id):
+    # Saved Messages: never duplicate a reply copy already there.
+    # The direct link form stays allowed there.
+    if chat_id == int(customer_id) and not direct_link:
         return True
     target_chat_id=chat_id
     target_entity=entity
@@ -6273,16 +6275,19 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
                 target_chat_id=rid
         except Exception:
             pass
-    # If the replied message is a post link, copy the linked post.
-    link_url=""
+    # Direct link form, or replied message is a post link.
+    link_url=direct_link or ""
     target_msg=None
+    if not target_id:
+        target_id=command_id
     try:
         target_msg=await client.get_messages(target_entity, ids=target_id)
         if isinstance(target_msg, (list, tuple)):
             target_msg=target_msg[0] if target_msg else None
-        parsed=parse_post_link(str(getattr(target_msg, "message", "") or ""))
-        if parsed:
-            link_url=parsed["url"]
+        if not link_url:
+            parsed=parse_post_link(str(getattr(target_msg, "message", "") or ""))
+            if parsed:
+                link_url=parsed["url"]
     except Exception:
         target_msg=None
     job={"customer_id":int(customer_id), "command_chat_id":chat_id,
