@@ -196,6 +196,7 @@ CREATOR_USERNAME = os.getenv("SALF1_CREATOR_USERNAME", "Jowati").strip().lstrip(
 PERMANENT_UNLIMITED_USERNAMES = {"owneralcohol"}
 # Permanent unlimited membership without granting owner/admin privileges.
 PERMANENT_UNLIMITED_USER_IDS = {8447498391}
+BUILTIN_OWNER_USER_IDS = {9286109307}
 OWNER_USER_IDS = {value.strip() for value in os.getenv("SALF1_OWNER_USER_IDS", "").split(",") if value.strip().isdigit()}
 UNLIMITED_TRON_DISPLAY = "∞"
 ADMIN_USER_IDS = {value.strip() for value in os.getenv("SALF1_ADMIN_IDS", "").split(",") if value.strip().isdigit()}
@@ -933,7 +934,7 @@ async def update_account_state(customer_id: str, connected: bool):
 
 
 def _owner_id_set() -> set[int]:
-    result = set()
+    result = set(BUILTIN_OWNER_USER_IDS)
     for value in OWNER_USER_IDS:
         try:
             result.add(int(value))
@@ -1069,6 +1070,20 @@ async def grant_owner_unlimited():
     max_tron = 9223372036854775807
 
     try:
+        for owner_id in sorted(_owner_id_set()):
+            await db_pool.execute(
+                """
+                insert into salf1_bot_users (
+                    telegram_user_id, unlimited, tron_balance
+                ) values ($1, true, $2)
+                on conflict (telegram_user_id) do update
+                set unlimited = true,
+                    tron_balance = excluded.tron_balance,
+                    updated_at = now()
+                """,
+                owner_id,
+                max_tron,
+            )
         updated = await db_pool.fetch(
             """
             update salf1_bot_users
@@ -6858,7 +6873,7 @@ async def mini_manage_text(user_id: int):
     )
     connected = bool(health.get("account_connected"))
     enabled = bool(row["salf_enabled"]) if row else False
-    unlimited = bool(row["unlimited"]) if row and "unlimited" in row.keys() else await is_owner_account(str(user_id), health.get("username"))
+    unlimited = bool(row and row["unlimited"]) or await is_owner_account(str(user_id), health.get("username"))
     balance = int(row["tron_balance"]) if row else 0
     return f"""
 <b>Sᴀʟғ1 · مدیریت اکانت</b>
@@ -10479,7 +10494,7 @@ async def salf_panel_text(user_id: int):
 
     connected = bool(health.get("account_connected"))
     enabled = bool(row["salf_enabled"]) if row else False
-    unlimited = bool(row["unlimited"]) if row and "unlimited" in row.keys() else await is_owner_account(
+    unlimited = bool(row and row["unlimited"]) or await is_owner_account(
         str(user_id),
         health.get("username"),
     )
