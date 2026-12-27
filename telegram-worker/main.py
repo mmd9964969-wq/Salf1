@@ -154,7 +154,8 @@ from copy_reply import (
     claim_copy_job, claim_due_copy_jobs, copy_message as copy_reply_copy,
     enqueue_copy_job, error_text as copy_error_text,
     init_copy_tables, is_copy_command, mark_copy_retry, mark_copy_sent,
-    parse_copy_link_command, parse_post_link, resolve_chat_entity,
+    delete_command_message, parse_copy_link_command, parse_post_link,
+    resolve_chat_entity,
 )
 from tag_members import (
     ADMINS as TAG_ADMINS,
@@ -6248,13 +6249,11 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
     chat_id=int(getattr(event, "chat_id", 0) or 0)
     command_id=int(getattr(message, "id", 0) or 0)
     entity=getattr(event, "chat", None) or chat_id
-    # Delete the command first, for everyone, retry once.
-    for revoke in (True, False):
-        try:
-            await client.delete_messages(entity, [command_id], revoke=revoke)
-            break
-        except Exception:
-            continue
+    # Delete the command first, for everyone. No revoke=False fallback:
+    # in private chats that leaves «کپی» visible to the other side.
+    if not await delete_command_message(client, event, chat_id, command_id):
+        print({"type":"copy.delete_failed","customer":customer_key(customer_id)},
+              flush=True)
     # Saved Messages: never duplicate a reply copy already there.
     # The direct link form stays allowed there.
     if chat_id == int(customer_id) and not direct_link:

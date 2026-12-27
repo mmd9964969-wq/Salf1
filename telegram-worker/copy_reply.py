@@ -418,3 +418,43 @@ async def resolve_chat_entity(client, chat_id):
     except Exception:
         pass
     raise LookupError("copy_chat_unavailable")
+
+
+async def delete_command_message(client, event, chat_id, command_id) -> bool:
+    """Delete «کپی» for everyone, resolving the private peer correctly.
+
+    Never fall back to revoke=False: that deletes only for the owner and
+    leaves the command visible to the other side in private chats.
+    """
+    candidates = []
+    # Telethon event carries the exact input peer (with access hash).
+    for getter in ("get_input_chat", "get_chat"):
+        fn = getattr(event, getter, None)
+        if callable(fn):
+            try:
+                candidates.append(await fn())
+            except Exception:
+                pass
+    message = getattr(event, "message", None)
+    candidates.append(getattr(message, "peer_id", None))
+    candidates.append(getattr(event, "chat", None))
+    # Marked id last; get_input_entity resolves cached private peers.
+    try:
+        candidates.append(await client.get_input_entity(int(chat_id)))
+    except Exception:
+        pass
+    candidates.append(int(chat_id))
+    seen = set()
+    for entity in candidates:
+        if entity is None:
+            continue
+        key = (type(entity).__name__, repr(entity))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            await client.delete_messages(entity, [int(command_id)], revoke=True)
+            return True
+        except Exception:
+            continue
+    return False

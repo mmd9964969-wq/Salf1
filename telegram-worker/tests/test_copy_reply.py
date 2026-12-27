@@ -1,6 +1,6 @@
 import asyncio, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from copy_reply import is_copy_command, parse_post_link, build_metadata, copy_message, resolve_chat_entity, parse_copy_link_command
+from copy_reply import is_copy_command, parse_post_link, build_metadata, copy_message, resolve_chat_entity, parse_copy_link_command, delete_command_message
 
 def test_command():
     assert is_copy_command("کپی")
@@ -69,5 +69,28 @@ def test_direct_link():
     assert parse_copy_link_command("کپی") is None
 
 if __name__=="__main__":
-    test_command(); test_links(); test_metadata(); test_copy_text(); test_resolve_uncached_group(); test_direct_link()
+    print("copy_reply tests passed")
+
+
+def test_private_delete_revoke():
+    class Peer: pass
+    peer=Peer()
+    class Client:
+        def __init__(self): self.calls=[]
+        async def get_input_entity(self, chat_id): return peer
+        async def delete_messages(self, entity, ids, revoke=False):
+            self.calls.append((entity, ids, revoke))
+            if entity is not peer: raise ValueError("bad peer")
+    class Msg: peer_id=None
+    class Event:
+        message=Msg(); chat=None
+        async def get_input_chat(self): raise ValueError("no cache")
+        async def get_chat(self): return None
+    client=Client()
+    assert asyncio.run(delete_command_message(client, Event(), 123, 45))
+    assert client.calls[-1]==(peer,[45],True)
+    assert all(c[2] is True for c in client.calls)
+
+if __name__=="__main__":
+    test_command(); test_links(); test_metadata(); test_copy_text(); test_resolve_uncached_group(); test_direct_link(); test_private_delete_revoke()
     print("copy_reply tests passed")
