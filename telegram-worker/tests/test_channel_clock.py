@@ -202,10 +202,24 @@ class FullSettingsTests(unittest.TestCase):
         self.assertEqual(entry["custom"]["font"], "minimal")
 
     def test_template_validation_and_render(self):
-        from channel_clock import render_template, validate_template
+        from channel_clock import (normalize_template, render_template,
+                                   resolve_settings, validate_template)
         self.assertFalse(validate_template("", "beside")[0])
         self.assertFalse(validate_template("{TIME} {NOPE}", "only")[0])
-        self.assertFalse(validate_template("{TIME}", "beside")[0])
+        # "- {TIME}" beside the name is a valid fragment: the base
+        # name is prepended instead of rejecting the variable.
+        self.assertTrue(validate_template("- {TIME}", "beside")[0])
+        self.assertEqual(normalize_template("- {TIME}", "beside"),
+                         "{BASE_NAME} - {TIME}")
+        self.assertEqual(
+            render_template(normalize_template("- {TIME}", "beside"),
+                            {"{TIME}": "00:23"}, "فروهر"),
+            "فروهر - 00:23")
+        # A stored fragment expands through resolve_settings too.
+        clock = {"channel_clock": {
+            "template_custom": True, "template_beside": "- {TIME}"}}
+        self.assertEqual(resolve_settings(clock)["template_beside"],
+                         "{BASE_NAME} - {TIME}")
         self.assertFalse(validate_template("{BASE_NAME} {TIME}", "only")[0])
         self.assertTrue(validate_template("{BASE_NAME} | {TIME}", "beside")[0])
         title = render_template(

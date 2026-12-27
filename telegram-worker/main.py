@@ -204,6 +204,7 @@ from channel_clock import (
     normalize_channels as channel_clock_normalize,
     normalize_section as channel_clock_normalize_section,
     normalize_stats as channel_clock_normalize_stats,
+    normalize_template as channel_clock_normalize_template,
     parse_command as parse_channel_clock_command,
     profile_snapshot as channel_clock_profile_snapshot,
     rename_service_message_ids as channel_clock_rename_service_ids,
@@ -8805,8 +8806,10 @@ async def handle_cch_callback(data, user_id, chat_id, message_id):
                 store["schedule_end"] = "23:59"
                 store["schedule_days"] = [0, 1, 2, 3, 4, 5, 6]
             page_after = "sched"
-        if scope is None:
-            config["channel_clock"] = section
+        # _cch_target already installed the mutated section in config;
+        # writing the stale pre-edit copy back here silently dropped
+        # global template/timezone/schedule changes, so {TIME} beside
+        # the channel name never updated in Telegram.
         await _cch_persist(user_id, config)
     elif action == "apply":
         only = int(entry["id"]) if entry is not None else None
@@ -9017,8 +9020,11 @@ async def handle_cch_input(user_id, state, text):
                 else CHANNEL_CLOCK_ONLY
             ok, error = channel_clock_validate_template(value, mode)
             if ok:
+                # "- {TIME}" is stored as "{BASE_NAME} - {TIME}" so the
+                # variable renders beside the channel name and updates.
                 store["template_beside" if kind == "tpl_beside"
-                      else "template_only"] = value
+                      else "template_only"] = \
+                    channel_clock_normalize_template(value, mode)
                 store["template_custom"] = True
                 page = "tpl"
         elif kind in ("sched_start", "sched_end"):
@@ -9036,8 +9042,8 @@ async def handle_cch_input(user_id, state, text):
         else:
             error = "ورودی شناخته نشد."
         if not error:
-            if scope is None:
-                config["channel_clock"] = section
+            # Same stale-copy guard as the callback path: config already
+            # holds the mutated section from _cch_target.
             await _cch_persist(user_id, config)
     if error:
         return (f"<b>Sᴀʟғ1 · ساعت کانال</b>\n\n{html.escape(error)}",

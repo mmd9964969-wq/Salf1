@@ -274,6 +274,21 @@ def render_channel_title(base_title: str, time_text: str, mode: str,
                            base_title)
 
 
+def normalize_template(template: str, mode: str) -> str:
+    """Canonical smart template for a mode.
+
+    Beside-name users naturally type only the part that goes next to
+    the name, e.g. ``- {TIME}``. That used to be rejected for missing
+    {BASE_NAME}, so the variable never reached the channel title.
+    Treat such a fragment as the suffix of the base name instead:
+    ``- {TIME}`` -> ``{BASE_NAME} - {TIME}``.
+    """
+    value = str(template or "").strip()
+    if mode == MODE_BESIDE and value and "{BASE_NAME}" not in value:
+        return "{BASE_NAME} " + value
+    return value
+
+
 def validate_template(template: str, mode: str):
     """(ok, error_text) for a smart title template."""
     value = str(template or "").strip()
@@ -282,8 +297,6 @@ def validate_template(template: str, mode: str):
     for token in re.findall(r"\{[^{}]*\}", value):
         if token not in TEMPLATE_VARIABLES:
             return False, f"متغیر {token} مجاز نیست."
-    if mode == MODE_BESIDE and "{BASE_NAME}" not in value:
-        return False, "در حالت کنار اسم، قالب باید {BASE_NAME} داشته باشد."
     if mode == MODE_ONLY and "{BASE_NAME}" in value:
         return False, "در حالت فقط ساعت، قالب نباید {BASE_NAME} داشته باشد."
     fixed = value
@@ -373,6 +386,11 @@ def resolve_settings(clock_config: dict, entry: dict | None = None) -> dict:
             effective.get("name_separator") or "|",
             bool(effective.get("separator_spaces", True)),
         )
+    else:
+        # A stored fragment such as "- {TIME}" means "base name, then
+        # this"; expand it so {TIME} really renders beside the name.
+        effective["template_beside"] = normalize_template(
+            effective.get("template_beside") or "", MODE_BESIDE)
     return effective
 
 
