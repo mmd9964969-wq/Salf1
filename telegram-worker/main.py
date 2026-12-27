@@ -26,6 +26,7 @@ from auto_replies import (
     create_auto_reply_rule, set_auto_reply_enabled, delete_auto_reply_rule,
     update_auto_reply_rule, claim_auto_reply,
 )
+from login_phone import normalize_login_phone
 from member_automation import (
     get_member_automation_settings,
     init_member_automation_tables,
@@ -2621,13 +2622,16 @@ async def start_login(request):
         return customer_error()
 
     data = await request.json()
-    phone = str(data.get("phone", "")).strip()
-    force_resend = bool(data.get("resend"))
-    if not phone:
+    try:
+        phone = normalize_login_phone(
+            str(data.get("country_code", "")), str(data.get("phone", ""))
+        )
+    except ValueError as exc:
         return web.json_response(
-            {"ok": False, "code": "PHONE_REQUIRED", "error": "phone is required"},
+            {"ok": False, "code": "PHONE_INVALID", "error": str(exc)},
             status=400,
         )
+    force_resend = bool(data.get("resend"))
 
     try:
         result = await start_customer_login(
@@ -13855,13 +13859,21 @@ LOGIN_HTML = """<!doctype html>
 <meta name="referrer" content="no-referrer">
 <title>Persian Self — Secure Login</title>
 <style>
-body{margin:0;background:#0b0c0f;color:#f4f4f5;font-family:Arial,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center}
-.card{width:min(92vw,420px);background:#15171c;border:1px solid #2a2d34;border-radius:22px;padding:28px;box-sizing:border-box;box-shadow:0 18px 60px rgba(0,0,0,.45)}
-h1{font-size:21px;margin:0 0 8px}.sub{color:#9da3ad;font-size:13px;line-height:1.8;margin-bottom:22px}
-label{display:block;font-size:13px;color:#c9cdd4;margin:12px 0 7px}
-input{width:100%;box-sizing:border-box;background:#0f1115;border:1px solid #30343d;color:#fff;border-radius:12px;padding:13px;font-size:16px;outline:none}
-button{width:100%;margin-top:16px;border:0;border-radius:12px;padding:13px;font-size:15px;cursor:pointer;background:#f4f4f5;color:#111318}
-.notice{margin-top:16px;padding:12px;border-radius:12px;background:#101218;color:#c7cbd3;font-size:13px;line-height:1.8;white-space:pre-line}
+*{box-sizing:border-box}
+body{margin:0;color:#f4f4f5;font-family:Arial,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px;background:radial-gradient(900px 600px at 85% -10%,rgba(56,189,248,.35),transparent 60%),radial-gradient(800px 600px at 0% 110%,rgba(168,85,247,.32),transparent 60%),linear-gradient(160deg,#070a14,#0b0c0f 55%,#120a1e)}
+.card{width:min(94vw,430px);background:linear-gradient(155deg,rgba(255,255,255,.14),rgba(255,255,255,.05) 45%,rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);border-radius:28px;padding:30px 26px;box-shadow:0 30px 80px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.35);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%)}
+h1{font-size:22px;margin:0 0 8px;letter-spacing:.2px}.sub{color:#c3c9d4;font-size:13px;line-height:1.9;margin-bottom:22px}
+label{display:block;font-size:13px;color:#e2e6ee;margin:12px 0 7px}
+input{width:100%;background:rgba(10,12,18,.45);border:1px solid rgba(255,255,255,.2);color:#fff;border-radius:14px;padding:14px;font-size:17px;outline:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.12);transition:border-color .2s,box-shadow .2s}
+input:focus{border-color:rgba(125,211,252,.8);box-shadow:0 0 0 3px rgba(56,189,248,.25)}
+input::placeholder{color:#8e949f}
+.phoneRow{display:flex;gap:10px;direction:rtl}
+.phoneRow .cc{flex:0 0 112px;text-align:center;direction:ltr}
+.phoneRow .num{flex:1;direction:ltr;text-align:left}
+.hint{font-size:12px;color:#9da3ad;line-height:1.8;margin-top:8px}
+button{width:100%;margin-top:16px;border:1px solid rgba(255,255,255,.35);border-radius:14px;padding:14px;font-size:15px;font-weight:700;cursor:pointer;color:#0b1020;background:linear-gradient(135deg,#e0f2fe,#a5b4fc 55%,#f0abfc);box-shadow:0 12px 30px rgba(99,102,241,.35),inset 0 1px 0 rgba(255,255,255,.7);transition:transform .15s,opacity .15s}
+button:active{transform:scale(.985)}
+.notice{margin-top:16px;padding:13px;border-radius:14px;background:rgba(10,12,18,.4);border:1px solid rgba(255,255,255,.14);color:#d6dbe4;font-size:13px;line-height:1.9;white-space:pre-line}
 .ok{color:#9fe3b1}.err{color:#ff9f9f}.muted{color:#8e949f}
 .hidden{display:none}
 </style>
@@ -13872,9 +13884,13 @@ button{width:100%;margin-top:16px;border:0;border-radius:12px;padding:13px;font-
 <div class="sub">ورود اکانت از این پنل انجام می‌شود. کد ورود و رمز دو مرحله‌ای را داخل چت تلگرام ارسال نکنید.</div>
 
 <section id="phoneStep">
-<label>شماره تلفن</label>
-<form id="phoneForm" method="post" action="/login/start" method="post" enctype="application/x-www-form-urlencoded">
-<input id="phone" name="phone" placeholder="+98912..." autocomplete="tel" inputmode="tel" required>
+<label>کد کشور و شماره تلفن</label>
+<form id="phoneForm" method="post" action="/login/start" enctype="application/x-www-form-urlencoded">
+<div class="phoneRow">
+<input id="countryCode" class="cc" name="country_code" placeholder="+880" value="+880" autocomplete="tel-country-code" inputmode="tel" required aria-label="کد کشور">
+<input id="phone" class="num" name="phone" placeholder="1410764718" autocomplete="tel-national" inputmode="tel" required aria-label="شماره تلفن">
+</div>
+<div class="hint">اول کد کشور، بعد شماره. مثال بنگلادش: کد کشور +880 و شماره 1410764718. صفر اول شماره لازم نیست.</div>
 <input type="hidden" name="token" value="">
 <button id="startBtn" type="submit">ارسال کد ورود</button>
 </form>
@@ -13936,13 +13952,31 @@ async function api(path,body){
   if(!r.ok) throw new Error(d.error||'خطای ارتباط با سرور');
   return d;
 }
+function loginPhone(){
+  const cc=document.getElementById('countryCode').value.trim().replace(/[^+0-9]/g,'');
+  const num=document.getElementById('phone').value.trim().replace(/[^+0-9]/g,'');
+  return {country_code:cc,phone:num};
+}
+function validLoginPhone(p){
+  const cc=p.country_code.replace(/^\\+/,'').replace(/^00/,'');
+  if(!/^[1-9][0-9]{0,2}$/.test(cc)) return 'کد کشور معتبر نیست. مثال بنگلادش +880 است.';
+  let num=p.phone.replace(/^\\+/,'').replace(/^00/,'');
+  if(num.startsWith(cc)&&num.length>cc.length+6) num=num.slice(cc.length);
+  num=num.replace(/^0+/,'');
+  if(num.length<5) return 'شماره تلفن کوتاه است. شماره کامل را وارد کنید.';
+  if(cc==='880'&&!(num.length===10&&num.startsWith('1'))) return 'شماره بنگلادش باید 10 رقم و با 1 شروع شود.';
+  if(cc.length+num.length>15) return 'شماره تلفن طولانی است.';
+  return '';
+}
 async function startLogin(resend=false){
-  const phone=document.getElementById('phone').value.trim();
-  if(!phone) return msg('شماره تلفن را وارد کنید.','err');
+  const parts=loginPhone();
+  const phone=parts.phone;
+  const invalid=validLoginPhone(parts);
+  if(invalid) return msg(invalid,'err');
   setBusy(startBtn,true);
   try{
     msg(resend ? 'در حال درخواست کد جدید…' : 'در حال ارسال کد…');
-    const d=await api('/api/web-login/start',{phone,resend});
+    const d=await api('/api/web-login/start',{country_code:parts.country_code,phone,resend});
     phoneStep.classList.add('hidden');
     codeStep.classList.remove('hidden');
     passStep.classList.add('hidden');
@@ -14004,12 +14038,13 @@ phoneForm.addEventListener('submit',e=>{e.preventDefault();startLogin()});
 codeForm.addEventListener('submit',e=>{e.preventDefault();verifyCode()});
 passwordForm.addEventListener('submit',e=>{e.preventDefault();verifyPassword()});
 newCodeBtn.addEventListener('click',async()=>{
-  const phone=document.getElementById('phone').value.trim();
-  if(!phone) return showPhone();
+  const parts=loginPhone();
+  const phone=parts.phone;
+  if(validLoginPhone(parts)) return showPhone();
   setBusy(newCodeBtn,true);
   try{
     msg('در حال درخواست کد جدید…');
-    const d=await api('/api/web-login/start',{phone,resend:true});
+    const d=await api('/api/web-login/start',{country_code:parts.country_code,phone,resend:true});
     phoneStep.classList.add('hidden');
     codeStep.classList.remove('hidden');
     passStep.classList.add('hidden');
@@ -14090,11 +14125,13 @@ async def web_login_start_form(request: web.Request):
         return web.Response(text="لینک ورود منقضی یا نامعتبر است.", content_type="text/plain", status=401)
     try:
         form = await request.post()
-        phone = str(form.get("phone") or "").replace(" ", "")
+        phone = normalize_login_phone(
+            str(form.get("country_code") or ""), str(form.get("phone") or "")
+        )
+    except ValueError as exc:
+        return web.Response(text=str(exc), content_type="text/plain", status=400)
     except Exception:
         return web.Response(text="درخواست نامعتبر است.", content_type="text/plain", status=400)
-    if not phone.startswith("+") or len(phone) < 8:
-        return web.Response(text="شماره را با فرمت بین‌المللی وارد کنید.", content_type="text/plain", status=400)
     try:
         result = await start_customer_login(str(ctx["customer_id"]), phone)
     except Exception as exc:
@@ -14133,9 +14170,12 @@ async def web_login_start(request: web.Request):
     except Exception:
         return web.json_response({"ok": False, "error": "درخواست نامعتبر است."}, status=400)
 
-    phone = str(payload.get("phone") or "").replace(" ", "")
-    if not phone.startswith("+") or len(phone) < 8:
-        return web.json_response({"ok": False, "error": "شماره را با فرمت بین‌المللی وارد کنید."}, status=400)
+    try:
+        phone = normalize_login_phone(
+            str(payload.get("country_code") or ""), str(payload.get("phone") or "")
+        )
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     try:
         result = await start_customer_login(str(ctx["customer_id"]), phone)
