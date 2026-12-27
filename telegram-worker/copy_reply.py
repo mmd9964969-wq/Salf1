@@ -7,7 +7,9 @@ is downloaded and re-sent. Nothing is sent to the source chat.
 """
 from __future__ import annotations
 
+import copy as _copy
 import html
+import random
 import os
 import re
 import shutil
@@ -147,6 +149,189 @@ def build_metadata(*, chat=None, sender=None, message=None,
 def error_text() -> str:
     return ("<b>کپی انجام نشد.</b>\n\n"
             "پیام یا پست در دسترس نیست. نسخه‌ای ساخته نشد.")
+
+
+# --- premium emoji / rich messages --------------------------------------
+# A non-Premium account cannot re-send MessageEntityCustomEmoji or a
+# RichMessage (RICH_MESSAGE_UNSUPPORTED). The plain alt emoji already
+# sits in the text, so dropping the entity keeps readable content.
+
+def plain_entities(entities):
+    if not entities:
+        return None
+    kept=[e for e in entities
+          if type(e).__name__ != "MessageEntityCustomEmoji"
+          and _attr(e, "document_id") is None]
+    return kept or None
+
+def _rich_plain(node, depth=0) -> str:
+    if node is None or depth > 40:
+        return ""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, (list, tuple)):
+        return "".join(_rich_plain(x, depth+1) for x in node)
+    name=type(node).__name__
+    if name in ("TextCustomEmoji", "RichTextCustomEmoji"):
+        return str(_attr(node, "alt", "") or "")
+    if name in ("TextMath", "PageBlockMath"):
+        return str(_attr(node, "source", "") or "")
+    if name == "PageBlockDivider":
+        return "\n———\n"
+    if name == "PageBlockAnchor":
+        return ""
+    parts=[]
+    for field in ("text", "texts", "title", "caption", "credit",
+                  "items", "blocks", "rows", "cells", "buttons"):
+        value=_attr(node, field)
+        if value is None:
+            continue
+        rendered=_rich_plain(value, depth+1)
+        if rendered.strip():
+            parts.append(rendered)
+    if name.startswith("PageBlock") or name in (
+            "PageListItemText", "PageListItemBlocks",
+            "PageListOrderedItemText", "PageListOrderedItemBlocks",
+            "PageTableRow"):
+        return "\n".join(x.strip() for x in parts if x.strip()) + ("\n" if parts else "")
+    if name == "PageTableCell":
+        return " | ".join(parts)
+    return "".join(parts)
+
+def rich_plain_text(rich) -> str:
+    text=_rich_plain(_attr(rich, "blocks") or [])
+    lines=[ln.rstrip() for ln in text.splitlines()]
+    out=[]
+    for ln in lines:
+        if ln.strip() or (out and out[-1].strip()):
+            out.append(ln)
+    text=re.sub(r"\n{3,}","\n\n","\n".join(out)).strip()
+    return text.replace("\n\n———\n","\n———\n")
+
+_AUTO_UNWRAP={"TextAutoUrl","TextAutoEmail","TextAutoPhone","TextMention",
+              "TextHashtag","TextCashtag","TextBotCommand","TextBankCard",
+              "TextTonAddress","TextDiff","TextMentionName"}
+_ALLOWED_BUTTONS={"InlineButtonTypeUrl","InlineButtonTypeCopy",
+                  "InputInlineButtonTypeUserProfile"}
+
+def _sanitize_rich(node, depth=0):
+    if node is None or depth > 40 or isinstance(node, (str,int,float,bool)):
+        return node
+    if isinstance(node, (list,tuple)):
+        return [x for x in (_sanitize_rich(v,depth+1) for v in node)
+                if x is not None]
+    name=type(node).__name__
+    if name in ("TextCustomEmoji","RichTextCustomEmoji"):
+        from telethon.tl.types import TextPlain
+        return TextPlain(text=str(_attr(node,"alt","") or ""))
+    if name in _AUTO_UNWRAP:
+        return _sanitize_rich(_attr(node,"text"), depth+1)
+    if name in ("PageBlockThinking",):
+        return None
+    if name == "PageBlockButtonRow":
+        buttons=[b for b in (_sanitize_rich(b,depth+1)
+                             for b in (_attr(node,"buttons") or [])) if b]
+        if not buttons:
+            return None
+        node=_copy.copy(node); node.buttons=buttons; return node
+    if name in ("PageButton","TextButton"):
+        if type(_attr(node,"type")).__name__ not in _ALLOWED_BUTTONS:
+            return _sanitize_rich(_attr(node,"text"),depth+1) \
+                if name=="TextButton" else None
+    node=_copy.copy(node)
+    for field in ("text","texts","title","caption","credit","items",
+                  "blocks","rows","cells","buttons","type","style","geo"):
+        if hasattr(node, field):
+            setattr(node, field, _sanitize_rich(getattr(node,field),depth+1))
+    if name == "TextUrl":
+        node.webpage_id=0
+    if name == "PageBlockPhoto":
+        node.url=None; node.webpage_id=None
+    if name == "PageBlockMap":
+        # Received geo cannot be re-sent as-is; caption text survives
+        # in the plain fallback, so drop the block from rich resend.
+        return None
+    return node
+
+def _input_media(items, cls):
+    out=[]
+    for item in items or []:
+        try:
+            out.append(cls(id=int(item.id), access_hash=int(item.access_hash),
+                           file_reference=item.file_reference))
+        except Exception:
+            pass
+    return out or None
+
+async def _try_send_rich(client, rich) -> int | None:
+    try:
+        from telethon.tl.functions.messages import SendMessageRequest
+        from telethon.tl.types import InputDocument, InputPhoto, InputRichMessage
+        blocks=_sanitize_rich(list(_attr(rich,"blocks") or []))
+        if not blocks:
+            return None
+        payload=InputRichMessage(
+            blocks=blocks, rtl=bool(_attr(rich,"rtl",False)),
+            photos=_input_media(_attr(rich,"photos"), InputPhoto),
+            documents=_input_media(_attr(rich,"documents"), InputDocument))
+        peer=await client.get_input_entity("me")
+        result=await client(SendMessageRequest(
+            peer=peer, message="", random_id=random.getrandbits(63),
+            rich_message=payload, no_webpage=True))
+        for upd in (_attr(result,"updates") or []):
+            msg=_attr(upd,"message")
+            mid=int(_attr(msg,"id",0) or _attr(upd,"id",0) or 0)
+            if mid:
+                return mid
+        return 0
+    except Exception:
+        return None
+
+async def _send_plain_chunks(client, text, entities=None) -> int:
+    chunks=[text[i:i+4000] for i in range(0,len(text),4000)] or [text]
+    first_id=0
+    for index,chunk in enumerate(chunks):
+        try:
+            sent=await client.send_message(
+                "me", chunk,
+                formatting_entities=entities if index==0 else None,
+                link_preview=False)
+        except Exception:
+            if not entities:
+                raise
+            sent=await client.send_message("me", chunk, link_preview=False)
+        if not first_id:
+            first_id=int(_attr(sent,"id",0) or 0)
+    return first_id
+
+async def _copy_rich_fallback_media(client, rich) -> None:
+    for item in list(_attr(rich,"photos") or [])+list(_attr(rich,"documents") or []):
+        try:
+            await client.send_file("me", item)
+        except Exception:
+            try:
+                path=await client.download_media(item)
+                if path:
+                    await client.send_file("me", path, force_document=True)
+            except Exception:
+                pass
+
+async def _full_rich(client, entity, message):
+    rich=_attr(message,"rich_message")
+    if rich is None or not _attr(rich,"part",False):
+        return rich
+    try:
+        from telethon.tl.functions.messages import GetRichMessageRequest
+        peer=await client.get_input_entity(entity)
+        result=await client(GetRichMessageRequest(
+            peer=peer, id=int(_attr(message,"id"))))
+        for msg in (_attr(result,"messages") or []):
+            full=_attr(msg,"rich_message")
+            if full is not None:
+                return full
+    except Exception:
+        pass
+    return rich
 
 
 # --- durable queue -------------------------------------------------------
@@ -335,19 +520,32 @@ async def copy_message(client, entity, message, *, chat=None,
     metadata = build_metadata(chat=chat or entity, sender=sender,
                               message=message, link_url=link_url)
     caption = str(_attr(message, "message", "") or "")
-    entities = _attr(message, "entities", None)
+    entities = plain_entities(_attr(message, "entities", None))
+    rich = await _full_rich(client, entity, message)
+    if rich is not None:
+        sent_id = await _try_send_rich(client, rich)
+        if sent_id is None:
+            plain = rich_plain_text(rich)
+            if plain.strip():
+                sent_id = await _send_plain_chunks(client, plain)
+            await _copy_rich_fallback_media(client, rich)
+            if not plain.strip() and not (
+                    _attr(rich, "photos") or _attr(rich, "documents")):
+                raise LookupError("copy_empty_rich")
+        await client.send_message("me", metadata, parse_mode="html",
+                                  link_preview=False)
+        return int(sent_id or 0)
 
     if len(messages) == 1 and _media_kind(message) == "text":
         special = _special_text(message)
         body = special if special is not None else caption
         if not body.strip():
             raise LookupError("copy_empty_message")
-        sent = await client.send_message(
-            "me", body, formatting_entities=entities if special is None else None,
-            link_preview=False)
+        sent_id = await _send_plain_chunks(
+            client, body, entities if special is None else None)
         await client.send_message("me", metadata, parse_mode="html",
                                   link_preview=False)
-        return int(_attr(sent, "id", 0) or 0)
+        return int(sent_id or 0)
 
     tmp_dir = tempfile.mkdtemp(prefix="salf1-copy-")
     try:
@@ -385,11 +583,18 @@ async def copy_message(client, entity, message, *, chat=None,
             try:
                 sent = await client.send_file("me", files[0], **options)
             except Exception:
+                fallback_caption = (caption[:900] + "\n\n" + metadata) \
+                    if caption else metadata
                 sent = await client.send_file(
-                    "me", files[0], caption=metadata, parse_mode="html",
+                    "me", files[0], caption=fallback_caption[:1024],
+                    parse_mode="html" if not caption else None,
                     force_document=True)
         else:
-            sent = await client.send_file("me", files, **options)
+            try:
+                sent = await client.send_file("me", files, **options)
+            except Exception:
+                sent = await client.send_file(
+                    "me", files, caption=metadata, parse_mode="html")
         first = sent[0] if isinstance(sent, (list, tuple)) and sent else sent
         if caption and len(caption) + len(metadata) + 2 > 1024:
             await client.send_message("me", caption,

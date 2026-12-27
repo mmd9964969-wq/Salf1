@@ -94,3 +94,34 @@ def test_private_delete_revoke():
 if __name__=="__main__":
     test_command(); test_links(); test_metadata(); test_copy_text(); test_resolve_uncached_group(); test_direct_link(); test_private_delete_revoke()
     print("copy_reply tests passed")
+
+def test_premium_and_rich_fallback():
+    from copy_reply import plain_entities, rich_plain_text
+    class MessageEntityCustomEmoji: document_id=123
+    class Bold: document_id=None
+    assert len(plain_entities([MessageEntityCustomEmoji(), Bold()]))==1
+    class TextPlain:
+        def __init__(self,text): self.text=text
+    class TextCustomEmoji:
+        alt="🔥"
+    class TextConcat:
+        def __init__(self,texts): self.texts=texts
+    class PageBlockParagraph:
+        def __init__(self,text): self.text=text
+    class PageBlockDivider: pass
+    class Rich:
+        blocks=[PageBlockParagraph(TextConcat([TextPlain("سلام "),TextCustomEmoji()])),
+                PageBlockDivider(),
+                PageBlockParagraph(TextPlain("دنیا"))]
+    assert rich_plain_text(Rich())=="سلام 🔥\n———\nدنیا"
+    # Rich message with empty classic text must copy via fallback.
+    class RichMsg(FakeMsg):
+        message=""; rich_message=Rich()
+    client=FakeClient()
+    class C: title="کانال قفل"
+    sent=asyncio.run(copy_message(client,C(),RichMsg(),chat=C()))
+    assert sent==99
+    assert "سلام 🔥" in client.sent[0][1]
+
+test_premium_and_rich_fallback()
+print('rich premium tests passed')
