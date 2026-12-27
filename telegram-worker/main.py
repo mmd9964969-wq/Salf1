@@ -154,7 +154,7 @@ from copy_reply import (
     claim_copy_job, claim_due_copy_jobs, copy_message as copy_reply_copy,
     enqueue_copy_job, error_text as copy_error_text,
     init_copy_tables, is_copy_command, mark_copy_retry, mark_copy_sent,
-    parse_post_link,
+    parse_post_link, resolve_chat_entity,
 )
 from tag_members import (
     ADMINS as TAG_ADMINS,
@@ -6152,7 +6152,7 @@ async def handle_tag_command(event, customer_id: str, text: str) -> bool:
 _copy_wakeup = asyncio.Event()
 _copy_seen: set[tuple[str,int,int]] = set()
 
-async def _copy_process_job(job):
+async def _copy_process_job(job, entity_hint=None, message_hint=None):
     customer_id=str(job["customer_id"])
     client=clients.get(customer_id)
     sent_id=0
@@ -6164,11 +6164,20 @@ async def _copy_process_job(job):
             parsed=parse_post_link(link_url)
             if not parsed:
                 raise LookupError("copy_bad_link")
-            entity=await client.get_entity(parsed["chat"])
+            if isinstance(parsed["chat"], int):
+                entity=await resolve_chat_entity(client, parsed["chat"])
+            else:
+                entity=await client.get_entity(parsed["chat"])
             message=await client.get_messages(entity, ids=parsed["message_id"])
         else:
-            entity=await client.get_entity(int(job["target_chat_id"]))
-            message=await client.get_messages(entity, ids=int(job["target_id"]))
+            entity=entity_hint or await resolve_chat_entity(
+                client, int(job["target_chat_id"]))
+            message=message_hint
+            if message is None:
+                message=await client.get_messages(
+                    entity, ids=int(job["target_id"]))
+        if isinstance(message, (list, tuple)):
+            message=message[0] if message else None
         if message is None:
             raise LookupError("copy_unavailable")
         sent_id=await copy_reply_copy(client, entity, message, chat=entity,
@@ -6189,7 +6198,8 @@ async def _copy_process_job(job):
         status=await mark_copy_retry(db_pool, job, type(exc).__name__, delay,
                                      max_attempts=1 if permanent else 5)
         print({"type":"copy.failed","customer":customer_key(customer_id),
-               "error":type(exc).__name__,"status":status}, flush=True)
+               "error":type(exc).__name__,"detail":str(exc)[:120],
+               "status":status}, flush=True)
         if status=="failed" and client is not None and client.is_connected():
             try:
                 await client.send_message("me", copy_error_text(),
@@ -6248,10 +6258,12 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
     if chat_id == int(customer_id):
         return True
     target_chat_id=chat_id
+    target_entity=entity
     reply_peer=getattr(reply_to, "reply_to_peer_id", None)
     if reply_peer is not None:
         try:
             resolved=await client.get_entity(reply_peer)
+            target_entity=resolved
             rid=int(getattr(resolved, "id", 0) or 0)
             if type(resolved).__name__ == "Channel":
                 target_chat_id=-1000000000000-rid
@@ -6263,13 +6275,16 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
             pass
     # If the replied message is a post link, copy the linked post.
     link_url=""
+    target_msg=None
     try:
-        target_msg=await client.get_messages(entity, ids=target_id)
+        target_msg=await client.get_messages(target_entity, ids=target_id)
+        if isinstance(target_msg, (list, tuple)):
+            target_msg=target_msg[0] if target_msg else None
         parsed=parse_post_link(str(getattr(target_msg, "message", "") or ""))
         if parsed:
             link_url=parsed["url"]
     except Exception:
-        pass
+        target_msg=None
     job={"customer_id":int(customer_id), "command_chat_id":chat_id,
          "command_id":command_id, "target_chat_id":target_chat_id,
          "target_id":target_id, "link_url":link_url or None}
@@ -6285,7 +6300,11 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
         return True
     claimed=await claim_copy_job(db_pool, job)
     if claimed is not None:
-        _spawn_callback_task(_copy_process_job(claimed))
+        # Pass the live entity/message from the event: re-resolving a
+        # marked chat id later fails for uncached groups (ValueError).
+        _spawn_callback_task(_copy_process_job(
+            claimed, entity_hint=target_entity,
+            message_hint=None if link_url else target_msg))
     else:
         _copy_wakeup.set()
     return True

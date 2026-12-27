@@ -1,6 +1,6 @@
 import asyncio, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from copy_reply import is_copy_command, parse_post_link, build_metadata, copy_message
+from copy_reply import is_copy_command, parse_post_link, build_metadata, copy_message, resolve_chat_entity
 
 def test_command():
     assert is_copy_command("کپی")
@@ -47,6 +47,21 @@ def test_copy_text():
     assert client.sent[0][1]=="سلام دنیا"
     assert "کپی ذخیره شد" in client.sent[1][1]
 
+class UncachedClient:
+    """Simulates live failure: get_entity(marked group id) ValueError."""
+    async def get_entity(self, chat_id):
+        raise ValueError("Could not find the input entity")
+    async def iter_dialogs(self, limit=300):
+        class D: pass
+        d=D(); d.id=-1001234567890
+        class E: title="گروه واقعی"
+        d.entity=E()
+        yield d
+
+def test_resolve_uncached_group():
+    entity=asyncio.run(resolve_chat_entity(UncachedClient(), -1001234567890))
+    assert entity.title=="گروه واقعی"
+
 if __name__=="__main__":
-    test_command(); test_links(); test_metadata(); test_copy_text()
+    test_command(); test_links(); test_metadata(); test_copy_text(); test_resolve_uncached_group()
     print("copy_reply tests passed")

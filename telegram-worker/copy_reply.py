@@ -388,3 +388,23 @@ async def copy_message(client, entity, message, *, chat=None,
         return int(_attr(first, "id", 0) or 0)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def resolve_chat_entity(client, chat_id):
+    """Resolve a marked chat id to an entity.
+
+    get_entity(marked_id) raises ValueError when the entity is not in
+    the session cache (seen live for groups), so fall back to scanning
+    dialogs, whose entities carry their access hash.
+    """
+    try:
+        return await client.get_entity(int(chat_id))
+    except Exception:
+        pass
+    try:
+        async for dialog in client.iter_dialogs(limit=300):
+            if int(getattr(dialog, "id", 0) or 0) == int(chat_id):
+                return dialog.entity
+    except Exception:
+        pass
+    raise LookupError("copy_chat_unavailable")
