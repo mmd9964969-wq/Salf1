@@ -158,6 +158,13 @@ from copy_reply import (
     delete_command_message, parse_copy_link_command, parse_post_link,
     resolve_chat_entity,
 )
+from media_download import (
+    claim_download_job, claim_due_download_jobs, download_and_send,
+    download_stats, enqueue_download_job,
+    error_text as download_error_text, init_download_tables,
+    is_permanent_error as download_is_permanent,
+    mark_download_retry, mark_download_sent, parse_download_command,
+)
 from tag_members import (
     ADMINS as TAG_ADMINS,
     ALL as TAG_ALL,
@@ -6336,6 +6343,145 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# Media download: «دانلود <Instagram/YouTube link>» at highest quality to
+# Saved Messages, command deleted. Logic in media_download.py.
+# ---------------------------------------------------------------------------
+_download_wakeup = asyncio.Event()
+_download_seen: set[tuple[str,int,int]] = set()
+_download_semaphore = asyncio.Semaphore(2)
+
+async def _download_process_job(job):
+    customer_id=str(job["customer_id"])
+    client=clients.get(customer_id)
+    sent_id=0
+    try:
+        if client is None or not client.is_connected():
+            raise ConnectionError("client_disconnected")
+        async with _download_semaphore:
+            sent_id=await download_and_send(
+                client, source=str(job["source"]), url=str(job["url"]))
+        await mark_download_sent(db_pool, job, sent_id)
+        print({"type":"download.sent","customer":customer_key(customer_id),
+               "source":str(job["source"])}, flush=True)
+    except FloodWaitError as exc:
+        if sent_id:
+            await mark_download_sent(db_pool, job, sent_id); return
+        delay=max(1,int(getattr(exc,"seconds",30) or 30))
+        await mark_download_retry(db_pool, job, "flood_wait", delay)
+        _download_wakeup.set()
+    except Exception as exc:
+        if sent_id:
+            await mark_download_sent(db_pool, job, sent_id); return
+        permanent=download_is_permanent(exc)
+        delay=min(600, 30 * 2 ** min(int(job.get("attempts") or 1), 4))
+        status=await mark_download_retry(
+            db_pool, job, type(exc).__name__, delay,
+            max_attempts=1 if permanent else 3)
+        print({"type":"download.failed",
+               "customer":customer_key(customer_id),
+               "source":str(job.get("source") or ""),
+               "error":type(exc).__name__,"status":status}, flush=True)
+        if status=="failed" and client is not None and client.is_connected():
+            try:
+                await client.send_message(
+                    "me", download_error_text(str(job["source"]),
+                                              str(job["url"])),
+                    parse_mode="html", link_preview=False)
+            except Exception:
+                pass
+        else:
+            _download_wakeup.set()
+
+async def download_loop():
+    while True:
+        try:
+            if db_pool is not None:
+                rows=await claim_due_download_jobs(db_pool, 3)
+                ready=[r for r in rows if str(r["customer_id"]) in clients]
+                if ready:
+                    await asyncio.gather(
+                        *(_download_process_job(r) for r in ready))
+                    continue
+                if rows:
+                    await asyncio.sleep(5); continue
+        except Exception as exc:
+            print(f"Download loop error: {type(exc).__name__}", flush=True)
+        try:
+            await asyncio.wait_for(_download_wakeup.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+        _download_wakeup.clear()
+
+async def handle_download_command(event, customer_id: str, text: str) -> bool:
+    parsed=parse_download_command(text)
+    if not getattr(event, "out", False) or not parsed:
+        return False
+    sender_id=getattr(event, "sender_id", None)
+    if sender_id is not None and int(sender_id) != int(customer_id):
+        return False
+    client=getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None:
+        return True
+    chat_id=int(getattr(event, "chat_id", 0) or 0)
+    command_id=int(getattr(getattr(event, "message", None), "id", 0) or 0)
+    async def _delete_command():
+        if not await delete_command_message(client, event, chat_id, command_id):
+            print({"type":"download.delete_failed",
+                   "customer":customer_key(customer_id)}, flush=True)
+    _spawn_callback_task(_delete_command())
+    job={"customer_id":int(customer_id), "command_chat_id":chat_id,
+         "command_id":command_id, "source":parsed["source"],
+         "url":parsed["url"]}
+    key=(str(customer_id), chat_id, command_id)
+    if key in _download_seen:
+        return True
+    _download_seen.add(key)
+    try:
+        queued=await enqueue_download_job(db_pool, job)
+    except Exception:
+        queued=True
+    if not queued:
+        return True
+    claimed=await claim_download_job(db_pool, job)
+    if claimed is not None:
+        _spawn_callback_task(_download_process_job(claimed))
+    else:
+        _download_wakeup.set()
+    return True
+
+async def download_media_page(user_id: int):
+    stats=await download_stats(db_pool, user_id)
+    return f"""<b>Sᴀʟғ1 · دانلود رسانه</b>
+
+{RICH_DIVIDER}
+
+◈ وضعیت قابلیت
+
+وضعیت : 【 آماده 】
+کیفیت : 【 بالاترین کیفیت 】
+مقصد : 【 پیام‌های ذخیره‌شده 】
+دانلود موفق : 【 {stats["sent"]} 】
+دانلود ناموفق : 【 {stats["failed"]} 】
+در صف : 【 {stats["pending"]} 】
+
+{RICH_DIVIDER}
+
+◈ راهنمای دستور
+
+در هر گفتگو بنویسید «دانلود» و بعد از آن لینک پست اینستاگرام یا ویدیوی یوتیوب را بگذارید. پیام دستور حذف می‌شود و رسانه با بالاترین کیفیت در پیام‌های ذخیره‌شده ذخیره می‌شود.
+
+نمونه اینستاگرام : دانلود https://www.instagram.com/reel/...
+نمونه یوتیوب : دانلود https://www.youtube.com/watch?v=...
+
+پست عکس و ویدیو و ریلز و آلبوم اینستاگرام و ویدیو و شورتس یوتیوب پشتیبانی می‌شود. پست خصوصی و محتوای نیازمند ورود دانلود نمی‌شود.
+
+{RICH_DIVIDER}
+
+{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
+"""
+
+
 async def message_event(event, customer_id: str):
     # Private auto reply starts the instant the message lands and runs
     # concurrently: it must never wait behind timed-media handling.
@@ -6368,6 +6514,9 @@ async def message_event(event, customer_id: str):
     if timed_handled:
         return
     if not text:
+        return
+
+    if await handle_download_command(event, customer_id, text):
         return
 
     if await handle_copy_command(event, customer_id, text):
@@ -9852,6 +10001,7 @@ async def self_features_text(user_id: int):
 ترجمه : 【 آماده 】
 حذف پیام : 【 آماده 】
 تگ اعضا : 【 آماده 】
+دانلود رسانه : 【 آماده 】
 قابلیت‌های فعال : 【 {active_count} 】
 
 {RICH_DIVIDER}
@@ -9894,7 +10044,7 @@ async def self_features_text(user_id: int):
 {rich_button_row(rich_button("› خوشامدگویی و تعامل اعضا", "member_automation", "success"))}
 {rich_button_row(rich_button("› انیمیشن", "anim", "success"), rich_button("› ترجمه", "tr_main", "success"))}
 {rich_button_row(rich_button("› حذف پیام", "delete_reply", "success"), rich_button("› تگ اعضا", "tag_members", "success"))}
-{rich_button_row(rich_button("› حضور پایدار در کال", "call_presence"))}
+{rich_button_row(rich_button("› دانلود رسانه", "download_media", "success"), rich_button("› حضور پایدار در کال", "call_presence"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
 
@@ -11571,6 +11721,10 @@ async def process_callback(callback_query: dict):
         # Render navigation directly in Rich Message HTML instead of relying
         # on legacy inline_keyboard for this feature page.
         await bot_edit(chat_id, message_id, await self_features_text(user_id))
+        return
+
+    if data == "download_media":
+        await bot_edit(chat_id, message_id, await download_media_page(user_id))
         return
 
     if data in {"member_automation", "ma_groups"}:
@@ -13761,6 +13915,14 @@ async def main():
                     f"{type(exc).__name__}: {exc}"
                 )
             try:
+                await init_download_tables(db_pool)
+                print("Salf1 download schema ready.")
+            except Exception as exc:
+                print(
+                    f"WARNING: download feature unavailable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            try:
                 await init_private_auto_reply_tables(db_pool)
                 print("Salf1 private auto reply schema ready.")
             except Exception as exc:
@@ -13837,6 +13999,7 @@ async def main():
             tasks.append(asyncio.create_task(member_automation_reconcile_loop()))
             tasks.append(asyncio.create_task(timed_media_loop()))
             tasks.append(asyncio.create_task(copy_loop()))
+            tasks.append(asyncio.create_task(download_loop()))
             tasks.append(asyncio.create_task(bot_presence_loop()))
             if call_presence_controller is not None:
                 tasks.append(asyncio.create_task(call_presence_controller.run_forever()))
