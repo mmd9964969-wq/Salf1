@@ -6249,11 +6249,14 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
     chat_id=int(getattr(event, "chat_id", 0) or 0)
     command_id=int(getattr(message, "id", 0) or 0)
     entity=getattr(event, "chat", None) or chat_id
-    # Delete the command first, for everyone. No revoke=False fallback:
-    # in private chats that leaves «کپی» visible to the other side.
-    if not await delete_command_message(client, event, chat_id, command_id):
-        print({"type":"copy.delete_failed","customer":customer_key(customer_id)},
-              flush=True)
+    # Delete immediately in parallel with fetching/copying. No
+    # revoke=False fallback: in private chats that leaves «کپی»
+    # visible to the other side.
+    async def _delete_command():
+        if not await delete_command_message(client, event, chat_id, command_id):
+            print({"type":"copy.delete_failed",
+                   "customer":customer_key(customer_id)}, flush=True)
+    _spawn_callback_task(_delete_command())
     # Saved Messages: never duplicate a reply copy already there.
     # The direct link form stays allowed there.
     if chat_id == int(customer_id) and not direct_link:
