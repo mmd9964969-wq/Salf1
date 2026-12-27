@@ -251,3 +251,64 @@ class FullSettingsTests(unittest.TestCase):
         imported = import_settings(data)
         self.assertEqual(imported["font"], "bold")
         self.assertIsNone(import_settings("junk"))
+
+
+class DetectionTests(unittest.TestCase):
+    """Regression: channels were never detected.
+
+    In a broadcast channel the outgoing post sender is the channel
+    (-100<id>), and the panel only listed channels registered by an
+    in-channel command, so the list stayed empty.
+    """
+
+    def channel(self, **kw):
+        base = dict(id=1234567890, title="فروهر", broadcast=True,
+                    megagroup=False, gigagroup=False, creator=True,
+                    admin_rights=None, access_hash=42)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def test_in_channel_sender_is_the_channel_not_the_user(self):
+        from channel_clock import own_command_sender_ok
+        # Outgoing channel post: sender = marked channel id.
+        self.assertTrue(own_command_sender_ok(
+            -1001234567890, -1001234567890, 9286109307))
+        self.assertTrue(own_command_sender_ok(
+            -1001234567890, 1234567890, 9286109307))
+        self.assertTrue(own_command_sender_ok(9286109307, -1001, 9286109307))
+        self.assertTrue(own_command_sender_ok(None, -1001, 9286109307))
+        # Somebody else in another chat is not the owner command.
+        self.assertFalse(own_command_sender_ok(555, -1001234567890, 9286109307))
+        self.assertFalse(own_command_sender_ok(
+            -100999, -1001234567890, 9286109307))
+
+    def test_discovery_only_editable_broadcast_disabled(self):
+        from channel_clock import discovered_channel_entry
+        entry = discovered_channel_entry(self.channel(title="فروهر | 16:22"))
+        self.assertEqual(entry["id"], 1234567890)
+        self.assertEqual(entry["base_title"], "فروهر")
+        self.assertFalse(entry["enabled"])
+        self.assertEqual(entry["access_hash"], 42)
+        # Admin with change-info counts; plain member / megagroup not.
+        self.assertIsNotNone(discovered_channel_entry(self.channel(
+            creator=False,
+            admin_rights=SimpleNamespace(change_info=True))))
+        self.assertIsNone(discovered_channel_entry(self.channel(
+            creator=False, admin_rights=None)))
+        self.assertIsNone(discovered_channel_entry(
+            self.channel(megagroup=True, broadcast=True)))
+
+    def test_merge_keeps_existing_settings(self):
+        from channel_clock import merge_discovered_channels
+        existing = [{"id": 1, "base_title": "الف", "enabled": True,
+                     "mode": "only"}]
+        merged = merge_discovered_channels(existing, [
+            {"id": 1, "base_title": "دیگر", "access_hash": 7},
+            {"id": 2, "base_title": "ب", "enabled": False},
+        ])
+        self.assertEqual([e["id"] for e in merged], [1, 2])
+        self.assertTrue(merged[0]["enabled"])
+        self.assertEqual(merged[0]["mode"], "only")
+        self.assertEqual(merged[0]["base_title"], "الف")
+        self.assertEqual(merged[0]["access_hash"], 7)
+        self.assertFalse(merged[1]["enabled"])

@@ -196,7 +196,10 @@ from channel_clock import (
     find_channel as channel_clock_find,
     generated_template as channel_clock_generated_template,
     import_settings as channel_clock_import,
+    discovered_channel_entry,
     is_broadcast_channel,
+    merge_discovered_channels,
+    own_command_sender_ok,
     minute_config as channel_clock_minute_config,
     normalize_channels as channel_clock_normalize,
     normalize_section as channel_clock_normalize_section,
@@ -617,6 +620,7 @@ clock_next_allowed: dict[str, float] = {}
 # minute and only when the rendered minute changed (channel_clock.py).
 clock_channel_last: dict[str, dict] = {}
 clock_channel_next: dict[str, float] = {}
+clock_channel_discovered_at: dict[str, float] = {}
 # وضعیت اجرای موتور جدید «وضعیت حضور»
 presence_next_online: dict[str, float] = {}
 presence_last_online_state: dict[str, bool] = {}
@@ -4935,8 +4939,13 @@ async def handle_animation_command(event, customer_id: str, text: str) -> bool:
     """Owner-only animation commands on the owner's own message."""
     if not getattr(event, "out", False):
         return False
-    sender_id = getattr(event, "sender_id", None)
-    if sender_id is not None and int(sender_id) != int(customer_id):
+    # In a broadcast channel the outgoing post's sender is the
+    # channel itself (-100<id>), not the user: the old equality
+    # check silently dropped every in-channel command, so channels
+    # were never detected. event.out above is the owner proof.
+    if not own_command_sender_ok(getattr(event, "sender_id", None),
+                                 getattr(event, "chat_id", None),
+                                 customer_id):
         return False
     user_id = int(customer_id)
     chat_id = int(getattr(event, "chat_id", 0) or 0)
@@ -7846,6 +7855,45 @@ async def clock_cycle(user_id: int):
         await clock_channels_apply(user_id)
 
 
+async def cch_discover_channels(user_id: int, config: dict | None = None,
+                                  force: bool = False) -> dict:
+    """Detect editable broadcast channels from the account dialogs.
+
+    Channels used to appear only after an in-channel command, so the
+    panel showed «هنوز کانالی ثبت نشده است» even for the owner's own
+    channels. Discovery registers creator / change-info-admin
+    broadcast channels as *disabled* entries (never auto-enabled);
+    existing settings are preserved. Cached for 60s per user so
+    panel buttons never lock behind a dialog scan.
+    """
+    if config is None:
+        config = await clock_get_settings(user_id)
+    client = clients.get(str(user_id))
+    if client is None or not client.is_connected():
+        return config
+    now = time.monotonic()
+    if not force and now - clock_channel_discovered_at.get(
+            str(user_id), 0.0) < 60:
+        return config
+    clock_channel_discovered_at[str(user_id)] = now
+    discovered = []
+    try:
+        async for dialog in client.iter_dialogs():
+            entry = discovered_channel_entry(getattr(dialog, "entity", None))
+            if entry is not None:
+                discovered.append(entry)
+    except Exception as exc:
+        print(f"Channel clock discovery failed for "
+              f"{customer_key(str(user_id))}: {type(exc).__name__}: {exc}",
+              flush=True)
+        return config
+    merged = merge_discovered_channels(clock_channels(config), discovered)
+    if merged != clock_channels(config):
+        config["channels"] = merged
+        await clock_save_settings(user_id, config)
+    return config
+
+
 async def clock_channel_set(user_id: int, entity, action: str) -> str:
     """Enable/mode/position/off/status/preview/apply/delete one channel.
 
@@ -7970,11 +8018,16 @@ async def handle_channel_clock_command(event, customer_id: str,
     chat_id = int(getattr(event, "chat_id", 0) or 0)
     command_id = int(getattr(getattr(event, "message", None), "id", 0) or 0)
     entity = getattr(event, "chat", None)
-    if entity is None:
+    if entity is None or not is_broadcast_channel(entity) \
+            or not getattr(entity, "title", None):
+        # event.chat can be a minimal peer without broadcast/title/
+        # admin rights; resolve the full channel entity instead.
         try:
-            entity = await client.get_entity(chat_id)
+            resolved = await client.get_entity(chat_id)
         except Exception:
-            entity = None
+            resolved = None
+        if resolved is not None and is_broadcast_channel(resolved):
+            entity = resolved
     if entity is None or not is_broadcast_channel(entity):
         note = "ساعت کانال فقط داخل کانال پخش انجام می‌شود."
     else:
@@ -8071,7 +8124,9 @@ def cch_main_text(config):
         if entry.get("last_error"):
             line += f" · {html.escape(str(entry['last_error']))}"
         lines.append(line)
-    channel_text = "\n".join(lines) if lines else "هنوز کانالی ثبت نشده است."
+    channel_text = "\n".join(lines) if lines else (
+        "کانال قابل ویرایشی پیدا نشد. سلف باید متصل باشد و در کانال "
+        "سازنده باشید یا دسترسی «تغییر اطلاعات کانال» داشته باشید.")
     return f"""<b>Sᴀʟғ1 · ساعت کانال</b>
 
 <b>وضعیت بخش</b>
@@ -8089,7 +8144,7 @@ def cch_main_text(config):
 
 راهنما
 
-کانال را انتخاب کنید تا تنظیم همان کانال باز شود. برای افزودن کانال، داخل خود کانال دستور ساعت کانال را بنویسید."""
+کانال‌های شما خودکار شناسایی می‌شوند. کانال را انتخاب کنید و ساعت همان کانال را روشن کنید. داخل خود کانال هم می‌توانید بنویسید «ساعت کانال روشن»."""
 
 
 def cch_main_markup(config):
@@ -8505,6 +8560,12 @@ def _cch_confirm(action, scope, param=""):
 
 async def _cch_show(chat_id, message_id, user_id, page, scope):
     config = await clock_get_settings(user_id)
+    if page in ("home", "list", "chan", "status"):
+        try:
+            config = await asyncio.wait_for(
+                cch_discover_channels(user_id, config), timeout=15)
+        except Exception:
+            pass
     if page == "home":
         await bot_edit(chat_id, message_id, cch_main_text(config),
                        cch_main_markup(config))

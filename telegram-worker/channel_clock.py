@@ -411,6 +411,97 @@ def is_broadcast_channel(entity) -> bool:
     return bool(getattr(entity, "broadcast", False))
 
 
+def own_command_sender_ok(sender_id, chat_id, customer_id) -> bool:
+    """True for the account owner's own «ساعت کانال» command.
+
+    Inside a broadcast channel Telethon reports the *channel* as the
+    sender of an outgoing post (sender_id == -100<channel_id>), not
+    the user account. Checking sender_id == customer_id therefore
+    rejected every in-channel command and no channel was ever
+    detected/registered. The caller already requires event.out, so
+    accept the user id, the chat id, and the marked channel id.
+    """
+    if sender_id is None:
+        return True
+    try:
+        sender = int(sender_id)
+        chat = int(chat_id or 0)
+        customer = int(customer_id)
+    except (TypeError, ValueError):
+        return False
+    if sender == customer or sender == chat:
+        return True
+    # Marked channel id: -100<channel_id>; chat may be either form.
+    def _bare(value):
+        text = str(abs(value))
+        return int(text[3:]) if text.startswith("100") and len(text) > 3 else abs(value)
+    return bool(chat) and _bare(sender) == _bare(chat) and sender < 0
+
+
+def discovered_channel_entry(entity):
+    """Disabled entry for an editable broadcast channel, else None.
+
+    Discovery only *detects* channels the account can rename
+    (creator or change-info admin); it never enables the clock.
+    """
+    if not is_broadcast_channel(entity) or not can_edit_channel(entity):
+        return None
+    try:
+        channel_id = int(getattr(entity, "id", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if not channel_id:
+        return None
+    entry = {
+        "id": channel_id,
+        "base_title": strip_clock_suffix(
+            str(getattr(entity, "title", "") or "")),
+        "mode": MODE_BESIDE,
+        "enabled": False,
+    }
+    access_hash = getattr(entity, "access_hash", None)
+    if access_hash is not None:
+        try:
+            entry["access_hash"] = int(access_hash)
+        except (TypeError, ValueError):
+            pass
+    return entry
+
+
+def merge_discovered_channels(existing, discovered) -> list[dict]:
+    """Add newly detected channels; keep every existing setting.
+
+    Existing entries keep enabled/mode/custom/stats exactly; only a
+    missing base title or access hash is filled from discovery.
+    """
+    result = normalize_channels(existing)
+    by_id = {int(e["id"]): e for e in result}
+    for item in discovered or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            channel_id = int(item.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not channel_id:
+            continue
+        current = by_id.get(channel_id)
+        if current is None:
+            fresh = normalize_channels([item])
+            if fresh:
+                result.append(fresh[0])
+                by_id[channel_id] = fresh[0]
+            continue
+        if not current.get("base_title") and item.get("base_title"):
+            current["base_title"] = str(item["base_title"])[:TITLE_LIMIT]
+        if current.get("access_hash") is None and item.get("access_hash") is not None:
+            try:
+                current["access_hash"] = int(item["access_hash"])
+            except (TypeError, ValueError):
+                pass
+    return normalize_channels(result)
+
+
 def can_edit_channel(entity) -> bool:
     """Creator, or admin holding the change-info right."""
     if entity is None:
