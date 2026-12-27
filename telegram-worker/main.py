@@ -186,16 +186,31 @@ from channel_clock import (
     MODE_BESIDE as CHANNEL_CLOCK_BESIDE,
     MODE_ONLY as CHANNEL_CLOCK_ONLY,
     apply_title as channel_clock_apply_title,
+    bump_stats as channel_clock_bump_stats,
     can_edit_channel,
+    clean_settings as channel_clock_clean_settings,
+    default_section as channel_clock_default_section,
     due as channel_clock_due,
+    empty_stats as channel_clock_empty_stats,
+    export_settings as channel_clock_export,
     find_channel as channel_clock_find,
+    generated_template as channel_clock_generated_template,
+    import_settings as channel_clock_import,
     is_broadcast_channel,
     minute_config as channel_clock_minute_config,
     normalize_channels as channel_clock_normalize,
+    normalize_section as channel_clock_normalize_section,
+    normalize_stats as channel_clock_normalize_stats,
     parse_command as parse_channel_clock_command,
+    profile_snapshot as channel_clock_profile_snapshot,
     render_channel_title,
+    render_template as channel_clock_render_template,
+    resolve_settings as channel_clock_resolve,
+    schedule_active as channel_clock_schedule_active,
     strip_clock_suffix,
     upsert_channel as channel_clock_upsert,
+    validate_schedule as channel_clock_validate_schedule,
+    validate_template as channel_clock_validate_template,
 )
 from telethon.errors import (
     ApiIdInvalidError,
@@ -5659,6 +5674,13 @@ async def handle_self_command(event, customer_id: str, text: str):
             await bot_send(chat["id"], await presence_profiles_page(user_id))
             return
 
+        if state == "cch_input":
+            bot_states.pop(user_id, None)
+            _text, _markup = await handle_cch_input(
+                user_id, current_state, text)
+            await bot_send(chat["id"], _text, _markup)
+            return
+
         if state == "clock_timezone_custom":
             try:
                 tz = ZoneInfo(text)
@@ -5779,6 +5801,13 @@ async def handle_self_command(event, customer_id: str, text: str):
                 await clock_settings_text(user_id),
                 await clock_main_markup_async(user_id),
             )
+            return
+
+        if state == "cch_input":
+            bot_states.pop(user_id, None)
+            _text, _markup = await handle_cch_input(
+                user_id, current_state, text)
+            await bot_send(chat["id"], _text, _markup)
             return
 
         if state == "clock_timezone_custom":
@@ -7103,6 +7132,8 @@ CLOCK_DEFAULTS = {
     # Channel clock opt-ins, one entry per channel the owner enabled
     # inside that channel. Default empty: no channel is ever auto-added.
     "channels": [],
+    # Channel-clock centre settings; None values inherit this centre.
+    "channel_clock": None,
 }
 
 CLOCK_FONT_NAMES = {
@@ -7153,7 +7184,9 @@ def _clock_json(value, fallback):
     return fallback
 
 def clock_default_config():
-    return json.loads(json.dumps(CLOCK_DEFAULTS))
+    config = json.loads(json.dumps(CLOCK_DEFAULTS))
+    config["channel_clock"] = channel_clock_default_section()
+    return config
 
 async def init_clock_settings_table():
     if db_pool is None:
@@ -7200,6 +7233,9 @@ async def clock_get_settings(user_id: int):
         return defaults
     stored = _clock_json(row["config"], {})
     defaults.update(stored)
+    defaults["channel_clock"] = channel_clock_normalize_section(
+        defaults.get("channel_clock"))
+    defaults["channels"] = channel_clock_normalize(defaults.get("channels"))
     return defaults
 
 async def clock_save_settings(user_id: int, config: dict):
@@ -7207,6 +7243,9 @@ async def clock_save_settings(user_id: int, config: dict):
         return
     clean = clock_default_config()
     clean.update(config or {})
+    clean["channel_clock"] = channel_clock_normalize_section(
+        clean.get("channel_clock"))
+    clean["channels"] = channel_clock_normalize(clean.get("channels"))
     await db_pool.execute(
         """
         insert into salf1_clock_settings (customer_id, config)
@@ -7252,7 +7291,7 @@ def clock_format_time(now_utc: datetime, config: dict):
         base += separator + local.strftime("%M")
         if fmt_key.endswith("seconds"):
             base += separator + local.strftime("%S")
-        value = f"{base} {local.strftime('%p')}"
+        value = base if config.get("show_ampm") is False else f"{base} {local.strftime('%p')}"
     else:
         value = local.strftime("%H") + separator + local.strftime("%M")
         if fmt_key.endswith("seconds"):
@@ -7499,6 +7538,7 @@ async def clock_loop():
                             ) ch
                             where coalesce((ch->>'enabled')::boolean, false) = true
                                or coalesce((ch->>'pending_restore')::boolean, false) = true
+                               or coalesce((ch->>'pending_delete')::boolean, false) = true
                         )
                       )
                       and u.account_connected = true
@@ -7544,6 +7584,10 @@ def clock_channels(config: dict) -> list[dict]:
     return channel_clock_normalize((config or {}).get("channels"))
 
 
+def clock_channel_section(config: dict) -> dict:
+    return channel_clock_normalize_section((config or {}).get("channel_clock"))
+
+
 def _channel_peer(entry: dict):
     if entry.get("access_hash") is not None:
         return tl_types.InputPeerChannel(
@@ -7555,36 +7599,114 @@ async def _channel_entity(client, entry: dict):
     return await client.get_entity(_channel_peer(entry))
 
 
+def cch_effective(config: dict, entry: dict | None = None) -> dict:
+    return channel_clock_resolve(config, entry)
+
+
+def cch_render(config: dict, entry: dict, now_utc=None,
+               minute_offset: int = 0):
+    """(title, effective, local) for one channel at a moment."""
+    from datetime import timedelta as _td
+    now = (now_utc or datetime.now(timezone.utc)) + _td(minutes=minute_offset)
+    eff = cch_effective(config, entry)
+    cfg = dict(config or {})
+    for key in ("timezone", "city", "format", "digits", "separator",
+                "font", "show_city", "show_timezone", "show_date",
+                "show_day"):
+        if eff.get(key) is not None:
+            cfg[key] = eff[key]
+    cfg["show_ampm"] = bool(eff.get("show_ampm", True))
+    time_text, local = clock_format_time(
+        now, channel_clock_minute_config(cfg))
+    mode = eff.get("mode") or CHANNEL_CLOCK_BESIDE
+    base = str(entry.get("base_title") or "")
+    if mode == CHANNEL_CLOCK_BESIDE and not base:
+        mode = CHANNEL_CLOCK_ONLY
+    template = (eff.get("template_only") if mode == CHANNEL_CLOCK_ONLY
+                else eff.get("template_beside")) or "{TIME}"
+    ok, _err = channel_clock_validate_template(template, mode)
+    if not ok:
+        template = ("{TIME}" if mode == CHANNEL_CLOCK_ONLY else
+                    channel_clock_generated_template(
+                        eff.get("position") or "after",
+                        eff.get("name_separator") or "|",
+                        bool(eff.get("separator_spaces", True))))
+    offset = local.strftime("%z")
+    values = {
+        "{BASE_NAME}": base,
+        "{TIME}": time_text,
+        "{HH}": local.strftime("%H"),
+        "{MM}": local.strftime("%M"),
+        "{DATE}": local.strftime("%Y-%m-%d"),
+        "{DAY}": local.strftime("%A"),
+        "{CITY}": str(cfg.get("city") or cfg.get("timezone") or "UTC"),
+        "{TZ}": str(cfg.get("timezone") or "UTC"),
+        "{UTC}": f"UTC{offset[:3]}:{offset[3:]}" if len(offset) == 5 else "UTC",
+    }
+    extras = []
+    if cfg.get("show_day") and "{DAY}" not in template:
+        extras.append(values["{DAY}"])
+    if cfg.get("show_date") and "{DATE}" not in template:
+        extras.append(values["{DATE}"])
+    if cfg.get("show_city") and "{CITY}" not in template:
+        extras.append(values["{CITY}"])
+    if cfg.get("show_timezone") and "{TZ}" not in template:
+        extras.append(values["{TZ}"])
+    if extras:
+        values["{TIME}"] = time_text + " · " + " · ".join(extras)
+    title = channel_clock_render_template(template, values, base)
+    if not channel_clock_schedule_active(eff, local):
+        title = base
+    return title, eff, local
+
+
 async def clock_channel_edit(user_id: int, client, entry: dict,
-                             title: str, force: bool = False) -> dict:
+                             title: str, force: bool = False,
+                             check_external: bool = True) -> dict:
     """One cadence/FloodWait-guarded channel title edit."""
     key = f"{int(user_id)}:{int(entry['id'])}"
     state = clock_channel_last.get(key) or {}
+    last_title = state.get("title") or entry.get("last_title") or None
     verdict = channel_clock_due(
-        state.get("title"), state.get("at"),
+        last_title, state.get("at"),
         clock_channel_next.get(key, 0.0), title, time.monotonic(),
         force=force)
     if verdict != "apply":
         return {"ok": True, "changed": False, "reason": verdict}
+    external = {}
 
     async def _edit(new_title: str):
         entity = await _channel_entity(client, entry)
-        if str(getattr(entity, "title", "") or "") == new_title:
+        current = str(getattr(entity, "title", "") or "")
+        if current == new_title:
             return
         if not can_edit_channel(entity):
             raise PermissionError("channel_admin_required")
+        base = str(entry.get("base_title") or "")
+        if (check_external and entry.get("enabled")
+                and entry.get("last_title")
+                and current not in (entry["last_title"], new_title, base)
+                and strip_clock_suffix(current) != base):
+            external["title"] = current
+            raise RuntimeError("external_title_change")
         await client(functions.channels.EditTitleRequest(
             channel=entity, title=new_title))
 
     result = await channel_clock_apply_title(_edit, title)
     now_mono = time.monotonic()
+    if external:
+        result = {"ok": False, "reason": "external_change",
+                  "external_title": external["title"]}
     if result.get("ok"):
         clock_channel_last[key] = {"title": title, "at": now_mono}
         clock_channel_next.pop(key, None)
+        result["changed"] = True
     elif result.get("reason") == "flood_wait":
         clock_channel_next[key] = now_mono + int(result.get("seconds") or 60)
         print(f"Channel clock FloodWait for {customer_key(str(user_id))}: "
               f"{int(result.get('seconds') or 0)}s", flush=True)
+    elif result.get("reason") == "external_change":
+        clock_channel_next[key] = now_mono + 60
     else:
         clock_channel_next[key] = now_mono + 60
         print(f"Channel clock edit failed for {customer_key(str(user_id))}: "
@@ -7592,58 +7714,124 @@ async def clock_channel_edit(user_id: int, client, entry: dict,
     return result
 
 
-async def clock_channels_apply(user_id: int, force: bool = False) -> dict:
-    """Apply enabled channel clocks + pending base-title restores."""
+async def clock_channels_apply(user_id: int, force: bool = False,
+                               only_id: int | None = None) -> dict:
+    """Apply enabled channel clocks + pending restores/deletes."""
     config = await clock_get_settings(user_id)
-    entries = [e for e in clock_channels(config)
-               if e.get("enabled") or e.get("pending_restore")]
+    section = clock_channel_section(config)
+    all_entries = clock_channels(config)
+    entries = [e for e in all_entries
+               if (e.get("enabled") or e.get("pending_restore")
+                   or e.get("pending_delete"))
+               and (only_id is None or int(e["id"]) == int(only_id))]
     if not entries:
         return {"ok": True, "changed": False}
     client = clients.get(str(user_id))
     if client is None or not client.is_connected():
         return {"ok": False, "reason": "client_offline"}
-    # Same render as the profile clock (font/format/timezone/digits/
-    # separator), seconds forced off so titles change per minute only.
-    time_text, _ = clock_format_time(
-        datetime.now(timezone.utc), channel_clock_minute_config(config))
     changed = False
     dirty = False
-    for entry in entries:
-        try:
-            if entry.get("pending_restore") and not entry.get("enabled"):
-                title = str(entry.get("base_title") or "")
-                if not title:
-                    entry["pending_restore"] = False
-                    dirty = True
-                    continue
-            else:
-                title = render_channel_title(
-                    entry.get("base_title") or "", time_text,
-                    entry.get("mode") or CHANNEL_CLOCK_BESIDE)
-            result = await clock_channel_edit(
-                user_id, client, entry, title, force=force)
-        except Exception as exc:
-            print(f"Channel clock error for {customer_key(str(user_id))}: "
-                  f"{type(exc).__name__}: {exc}", flush=True)
-            continue
+    removed_ids = set()
+
+    async def _one(entry):
+        nonlocal changed, dirty
+        restoring = bool(entry.get("pending_restore")
+                         or entry.get("pending_delete")) \
+            and not entry.get("enabled")
+        if restoring:
+            title = str(entry.get("base_title") or "")
+            local = datetime.now(timezone.utc)
+            if not title:
+                if entry.get("pending_delete"):
+                    removed_ids.add(int(entry["id"]))
+                entry["pending_restore"] = False
+                entry["pending_delete"] = False
+                dirty = True
+                return
+        else:
+            title, _eff, local = cch_render(config, entry)
+            if not title:
+                return
+        result = await clock_channel_edit(
+            user_id, client, entry, title, force=force,
+            check_external=not restoring)
+        stamp = local.strftime("%Y-%m-%d %H:%M")
+        stats = channel_clock_normalize_stats(entry.get("stats"))
+        section_stats = channel_clock_normalize_stats(section.get("stats"))
         if result.get("changed"):
             changed = True
-            if entry.get("pending_restore") and not entry.get("enabled"):
-                entry["pending_restore"] = False
-                dirty = True
+            entry["last_title"] = title
+            entry["external_title"] = ""
+            stats = channel_clock_bump_stats(stats, "success")
+            section_stats = channel_clock_bump_stats(section_stats, "success")
+            stats["last_success"] = stamp
+            section_stats["last_success"] = stamp
             if entry.get("last_error"):
                 entry["last_error"] = ""
+            if restoring:
+                entry["pending_restore"] = False
+                if entry.get("pending_delete"):
+                    entry["pending_delete"] = False
+                    removed_ids.add(int(entry["id"]))
+            dirty = True
+        elif result.get("reason") == "unchanged":
+            key = f"{int(user_id)}:{int(entry['id'])}"
+            if clock_channel_last.get(key, {}).get("skipped_title") != title:
+                clock_channel_last.setdefault(key, {})["skipped_title"] = title
+                stats = channel_clock_bump_stats(stats, "skipped")
+                section_stats = channel_clock_bump_stats(
+                    section_stats, "skipped")
                 dirty = True
         elif not result.get("ok"):
-            error = ("محدودیت موقت تلگرام" if result.get("reason") == "flood_wait"
-                     else "تلگرام تغییر عنوان را نپذیرفت")
-            if entry.get("last_error") != error:
-                entry["last_error"] = error
-                dirty = True
+            reason = result.get("reason")
+            if reason == "flood_wait":
+                error = "محدودیت موقت تلگرام"
+                stats = channel_clock_bump_stats(stats, "flood")
+                section_stats = channel_clock_bump_stats(section_stats, "flood")
+            elif reason == "external_change":
+                error = "اسم کانال بیرون از سلف تغییر کرده است"
+                entry["external_title"] = str(
+                    result.get("external_title") or "")[:255]
+            elif reason == "no_access":
+                error = "دسترسی تغییر اطلاعات کانال وجود ندارد"
+            else:
+                error = "تلگرام تغییر عنوان را نپذیرفت"
+            stats = channel_clock_bump_stats(stats, "failed")
+            section_stats = channel_clock_bump_stats(section_stats, "failed")
+            if section.get("retry", True):
+                stats = channel_clock_bump_stats(stats, "retry")
+                section_stats = channel_clock_bump_stats(section_stats, "retry")
+            stats["last_error"] = error
+            stats["last_error_at"] = stamp
+            section_stats["last_error"] = error
+            section_stats["last_error_at"] = stamp
+            entry["last_error"] = error
+            dirty = True
+        entry["stats"] = stats
+        section["stats"] = section_stats
+
+    if section.get("queue", True):
+        for entry in entries:
+            try:
+                await _one(entry)
+            except Exception as exc:
+                print(f"Channel clock error for "
+                      f"{customer_key(str(user_id))}: "
+                      f"{type(exc).__name__}: {exc}", flush=True)
+    else:
+        results = await asyncio.gather(
+            *(_one(entry) for entry in entries), return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                print(f"Channel clock error for "
+                      f"{customer_key(str(user_id))}: "
+                      f"{type(result).__name__}: {result}", flush=True)
     if dirty:
-        config["channels"] = channel_clock_normalize(entries) + [
-            e for e in clock_channels(config)
-            if e["id"] not in {x["id"] for x in entries}]
+        by_id = {int(e["id"]): e for e in entries}
+        config["channels"] = channel_clock_normalize([
+            by_id.get(int(e["id"]), e) for e in all_entries
+            if int(e["id"]) not in removed_ids])
+        config["channel_clock"] = section
         await clock_save_settings(user_id, config)
     return {"ok": True, "changed": changed}
 
@@ -7654,12 +7842,12 @@ async def clock_cycle(user_id: int):
     if config.get("enabled"):
         await clock_apply_now(user_id)
     if any(e.get("enabled") or e.get("pending_restore")
-           for e in clock_channels(config)):
+           or e.get("pending_delete") for e in clock_channels(config)):
         await clock_channels_apply(user_id)
 
 
 async def clock_channel_set(user_id: int, entity, action: str) -> str:
-    """Enable/mode/off/status for one channel. Returns honest text.
+    """Enable/mode/position/off/status/preview/apply/delete one channel.
 
     Setting is saved synchronously; the title edit itself runs in the
     background so panel buttons and commands never lock on Telegram.
@@ -7676,12 +7864,33 @@ async def clock_channel_set(user_id: int, entity, action: str) -> str:
     if action == "status":
         if entry is None or not entry.get("enabled"):
             return "ساعت این کانال خاموش است."
+        title, eff, _local = cch_render(config, entry)
         text = (f"ساعت این کانال فعال است.\n"
-                f"حالت : {mode_name.get(entry.get('mode'), '')}\n"
-                f"اسم اصلی کانال : {entry.get('base_title') or '-'}")
+                f"حالت : {mode_name.get(eff.get('mode'), '')}\n"
+                f"اسم اصلی کانال : {entry.get('base_title') or '-'}\n"
+                f"عنوان ساخته‌شده : {title}")
         if entry.get("last_error"):
             text += f"\nآخرین خطا : {entry['last_error']}"
         return text
+
+    if action == "preview":
+        if entry is None:
+            entry = {"id": channel_id,
+                     "base_title": strip_clock_suffix(
+                         str(getattr(entity, "title", "") or "")),
+                     "mode": CHANNEL_CLOCK_BESIDE, "enabled": False}
+        title, _eff, _local = cch_render(config, entry)
+        return (f"پیش‌نمایش ساعت کانال\nعنوان ساخته‌شده : {title}\n"
+                "پیش‌نمایش تغییری روی کانال ایجاد نکرد.")
+
+    if action == "delete":
+        if entry is None:
+            return "این کانال در ساعت کانال ثبت نشده است."
+        entry["delete_requested"] = True
+        config["channels"] = channel_clock_upsert(channels, entry)
+        await clock_save_settings(user_id, config)
+        return ("حذف از ساعت کانال در پنل نیازمند تأیید است. "
+                "پنل ← ساعت ← ساعت کانال ← کانال‌ها را باز کنید.")
 
     if action == "off":
         if entry is None or not entry.get("enabled"):
@@ -7696,28 +7905,51 @@ async def clock_channel_set(user_id: int, entity, action: str) -> str:
         return ("ساعت کانال خاموش شد. اسم اصلی کانال ذخیره نشده بود، "
                 "پس عنوان فعلی دست نخورد.")
 
-    # Enable or switch mode: creator or change-info admin only.
+    if action == "apply":
+        if entry is None or not entry.get("enabled"):
+            return "ساعت این کانال خاموش است."
+        _spawn_callback_task(clock_channels_apply(
+            user_id, force=True, only_id=channel_id))
+        return "اعمال فوری ساعت کانال شروع شد."
+
+    # Enable / switch mode / position: creator or change-info admin only.
     if not can_edit_channel(entity):
         return ("ساعت کانال فعال نشد. برای تغییر عنوان کانال باید "
                 "سازنده کانال باشید یا دسترسی «تغییر اطلاعات کانال» "
                 "داشته باشید.")
     if entry is None:
-        entry = {"id": channel_id, "base_title": "", "mode": action,
-                 "enabled": False, "pending_restore": False, "last_error": ""}
+        entry = {"id": channel_id, "base_title": "",
+                 "mode": CHANNEL_CLOCK_BESIDE, "enabled": False,
+                 "pending_restore": False, "last_error": ""}
     if not entry.get("base_title"):
         entry["base_title"] = strip_clock_suffix(
             str(getattr(entity, "title", "") or ""))
+    if action in (CHANNEL_CLOCK_BESIDE, CHANNEL_CLOCK_ONLY) \
+            and not entry.get("base_title") \
+            and action == CHANNEL_CLOCK_BESIDE:
+        return ("ساعت کانال فعال نشد. اسم اصلی کانال معلوم نیست؛ "
+                "اول اسم کانال را درست کنید یا «ساعت کانال فقط ساعت» "
+                "را بنویسید.")
     access_hash = getattr(entity, "access_hash", None)
     if access_hash is not None:
         entry["access_hash"] = int(access_hash)
-    entry["mode"] = action
+    if action in ("before", "after"):
+        entry["position"] = action
+        if not entry.get("enabled"):
+            entry["mode"] = CHANNEL_CLOCK_BESIDE
+    else:
+        entry["mode"] = action
     entry["enabled"] = True
     entry["pending_restore"] = False
+    entry["pending_delete"] = False
     entry["last_error"] = ""
     config["channels"] = channel_clock_upsert(channels, entry)
     await clock_save_settings(user_id, config)
     _spawn_callback_task(clock_channels_apply(user_id, force=True))
-    return (f"ساعت کانال فعال شد.\nحالت : {mode_name[action]}\n"
+    title, eff, _local = cch_render(config, entry)
+    return (f"ساعت کانال فعال شد.\n"
+            f"حالت : {mode_name[eff.get('mode') or CHANNEL_CLOCK_BESIDE]}\n"
+            f"عنوان : {title}\n"
             "عنوان کانال حداکثر هر 60 ثانیه با دقیقه جدید به‌روز می‌شود.")
 
 
@@ -7758,6 +7990,989 @@ async def handle_channel_clock_command(event, customer_id: str,
     except Exception:
         pass
     return True
+
+
+# --- Channel clock centre panel (design: docs/channel-clock-design.md) ---
+
+CCH_PAGES = ("status", "list", "mode", "tz", "fmt", "font", "app", "tpl",
+             "sched", "eng", "prev", "stats", "prof", "adv")
+CCH_DAY_NAMES = ("دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه",
+                 "شنبه", "یکشنبه")
+
+
+def _cch_btn(text, data):
+    return {"text": text, "callback_data": data}
+
+
+def _cch_scope_entry(config, scope):
+    channels = clock_channels(config)
+    if scope is None or not (0 <= int(scope) < len(channels)):
+        return None
+    return channels[int(scope)]
+
+
+def _cch_target(config, scope, create_custom=False):
+    """Settings dict to write for a scope (section or channel custom)."""
+    if scope is None:
+        section = clock_channel_section(config)
+        config["channel_clock"] = section
+        return section
+    entry = _cch_scope_entry(config, scope)
+    if entry is None:
+        return None
+    if create_custom:
+        entry["custom_enabled"] = True
+    custom = dict(entry.get("custom") or {})
+    entry["custom"] = custom
+    channels = clock_channels(config)
+    channels[int(scope)] = entry
+    config["channels"] = channels
+    return custom
+
+
+def _cch_save_channels(config, channels):
+    config["channels"] = channel_clock_normalize(channels)
+
+
+async def _cch_persist(user_id, config, apply=True):
+    await clock_save_settings(user_id, config)
+    if apply:
+        _spawn_callback_task(clock_channels_apply(user_id, force=True))
+
+
+def _cch_channel_label(entry, channels):
+    name = str(entry.get("base_title") or "کانال")
+    if sum(1 for c in channels
+           if str(c.get("base_title") or "") == name) > 1:
+        name = f"{name} ({str(entry['id'])[-4:]})"
+    return name
+
+
+def cch_main_text(config):
+    section = clock_channel_section(config)
+    channels = clock_channels(config)
+    active = sum(1 for c in channels if c.get("enabled"))
+    sample = channels[0] if channels else {
+        "id": 0, "base_title": "فروهر", "mode": section.get("mode")}
+    _title, eff, local = cch_render(config, sample)
+    cfg = dict(config)
+    for key in ("timezone", "city", "format", "digits", "separator", "font"):
+        if eff.get(key) is not None:
+            cfg[key] = eff[key]
+    time_text, _ = clock_format_time(
+        datetime.now(timezone.utc), channel_clock_minute_config(cfg))
+    lines = []
+    for entry in channels[:10]:
+        mode = "فقط ساعت" if entry.get("mode") == CHANNEL_CLOCK_ONLY \
+            else "کنار اسم کانال"
+        state = "فعال" if entry.get("enabled") else "خاموش"
+        line = (f"{html.escape(_cch_channel_label(entry, channels))} : "
+                f"{state} · {mode}")
+        if entry.get("last_error"):
+            line += f" · {html.escape(str(entry['last_error']))}"
+        lines.append(line)
+    channel_text = "\n".join(lines) if lines else "هنوز کانالی ثبت نشده است."
+    return f"""<b>Sᴀʟғ1 · ساعت کانال</b>
+
+<b>وضعیت بخش</b>
+
+ساعت کانال : {"فعال" if active else "خاموش"}
+کانال ثبت‌شده : {len(channels)}
+کانال فعال : {active}
+زمان محلی : {html.escape(time_text)}
+فونت : {CLOCK_FONT_NAMES.get(str(cfg.get("font")), "ساده")}
+منطقه زمانی : {html.escape(str(cfg.get("timezone") or "UTC"))}
+
+<b>کانال‌ها</b>
+
+{channel_text}
+
+راهنما
+
+کانال را انتخاب کنید تا تنظیم همان کانال باز شود. برای افزودن کانال، داخل خود کانال دستور ساعت کانال را بنویسید."""
+
+
+def cch_main_markup(config):
+    channels = clock_channels(config)
+    active = any(c.get("enabled") for c in channels)
+    return {"inline_keyboard": [
+        [_cch_btn("› وضعیت ساعت کانال", "cch:page:status:g"),
+         _cch_btn("› کانال‌ها", "cch:page:list:0")],
+        [_cch_btn("› حالت نمایش", "cch:page:mode:g"),
+         _cch_btn("› منطقه زمانی", "cch:page:tz:g")],
+        [_cch_btn("› قالب ساعت", "cch:page:fmt:g"),
+         _cch_btn("› فونت ساعت", "cch:page:font:g")],
+        [_cch_btn("› ظاهر و فرمت", "cch:page:app:g"),
+         _cch_btn("› متن هوشمند", "cch:page:tpl:g")],
+        [_cch_btn("› زمان‌بندی", "cch:page:sched:g"),
+         _cch_btn("› موتور بروزرسانی", "cch:page:eng:g")],
+        [_cch_btn("› پیش‌نمایش", "cch:page:prev:g"),
+         _cch_btn("› آمار و گزارش", "cch:page:stats:g")],
+        [_cch_btn("› پروفایل‌های ساعت کانال", "cch:page:prof:g"),
+         _cch_btn("› تنظیمات پیشرفته", "cch:page:adv:g")],
+        [_cch_btn("› خاموش‌کردن همه" if active else "› فعال‌سازی همه",
+                  "cch:act:toggle_all:g")],
+        [_cch_btn("‹ بازگشت", "clock")],
+        [_cch_btn("› بستن پنل", "cch:close")],
+    ]}
+
+
+async def cch_page_text(user_id, page, scope):
+    config = await clock_get_settings(user_id)
+    section = clock_channel_section(config)
+    channels = clock_channels(config)
+    entry = _cch_scope_entry(config, scope)
+    eff = cch_effective(config, entry)
+    sample = entry or (channels[0] if channels else {
+        "id": 0, "base_title": "فروهر", "mode": section.get("mode")})
+    title, _e, local = cch_render(config, sample)
+    next_title, _e2, _l2 = cch_render(config, sample, minute_offset=1)
+    scope_name = ("همه کانال‌ها" if scope is None else
+                  _cch_channel_label(entry, channels) if entry else "کانال")
+    head = f"<b>Sᴀʟғ1 · ساعت کانال</b>\n\nمحدوده : {html.escape(scope_name)}\n"
+    if page == "status":
+        client = clients.get(str(user_id))
+        connected = bool(client and client.is_connected())
+        try:
+            account_row = await db_user(str(user_id))
+            salf_enabled = bool(account_row and account_row["salf_enabled"])
+        except Exception:
+            salf_enabled = False
+        stats = channel_clock_normalize_stats(section.get("stats"))
+        blockers = []
+        if not connected:
+            blockers.append("نشست تلگرام متصل نیست.")
+        if not channels:
+            blockers.append("کانالی ثبت نشده است.")
+        if any(c.get("last_error") for c in channels):
+            blockers.append("یک یا چند کانال خطا دارد.")
+        return head + f"""
+کانال ثبت‌شده : {len(channels)}
+کانال فعال : {sum(1 for c in channels if c.get('enabled'))}
+کانال خاموش : {sum(1 for c in channels if not c.get('enabled'))}
+کانال خطادار : {sum(1 for c in channels if c.get('last_error'))}
+اتصال حساب : {"متصل" if connected else "قطع"}
+سرویس سلف : {"فعال" if salf_enabled else "خاموش"}
+زمان محلی : {local.strftime('%H:%M')}
+منطقه زمانی : {html.escape(str(eff.get('timezone') or 'UTC'))}
+آخرین بروزرسانی موفق : {html.escape(stats['last_success'] or '-')}
+علت آماده نبودن : {html.escape(' '.join(blockers) or 'ندارد')}"""
+    if page == "list":
+        if not channels:
+            return head + "\nهنوز کانالی ثبت نشده است.\n\nداخل کانال خودتان «ساعت کانال کنار اسم» یا «ساعت کانال فقط ساعت» را بنویسید."
+        lines = []
+        page_no = int(scope or 0)
+        for idx, item in enumerate(
+                channels[page_no * 10:page_no * 10 + 10],
+                page_no * 10):
+            mode = "فقط ساعت" if item.get("mode") == CHANNEL_CLOCK_ONLY \
+                else "کنار اسم کانال"
+            lines.append(
+                f"{idx + 1}. {html.escape(_cch_channel_label(item, channels))}"
+                f" : {'فعال' if item.get('enabled') else 'خاموش'} · {mode}")
+        return head + "\n" + "\n".join(lines) + \
+            "\n\nکانال را انتخاب کنید تا تنظیم همان کانال باز شود."
+    if page == "chan" and entry is not None:
+        stats = channel_clock_normalize_stats(entry.get("stats"))
+        current = entry.get("last_title") or title
+        return head + f"""
+کانال : {html.escape(_cch_channel_label(entry, channels))}
+وضعیت : {"فعال" if entry.get('enabled') else "خاموش"}
+حالت : {"فقط ساعت" if eff.get('mode') == CHANNEL_CLOCK_ONLY else "کنار اسم کانال"}
+جای ساعت : {"قبل از اسم" if eff.get('position') == 'before' else "بعد از اسم"}
+تنظیم : {"جدا برای همین کانال" if entry.get('custom_enabled') else "مرکز ساعت"}
+عنوان فعلی : {html.escape(str(current))}
+اسم اصلی : {html.escape(str(entry.get('base_title') or '-'))}
+آخرین بروزرسانی : {html.escape(stats['last_success'] or '-')}
+خطای آخر : {html.escape(str(entry.get('last_error') or 'ندارد'))}""" + (
+            "\n\nاسم کانال بیرون از سلف تغییر کرده است : "
+            + html.escape(str(entry.get("external_title")))
+            if entry.get("external_title") else "") + (
+            "\n\nحذف از ساعت کانال درخواست شده و نیازمند تأیید است."
+            if entry.get("delete_requested") else "")
+    if page == "mode":
+        return head + f"""
+حالت : {"فقط ساعت" if eff.get('mode') == CHANNEL_CLOCK_ONLY else "کنار اسم کانال"}
+جای ساعت : {"قبل از اسم" if eff.get('position') == 'before' else "بعد از اسم"}
+جداکننده : {html.escape(repr(eff.get('name_separator') or '|'))}
+فاصله دو طرف جداکننده : {"فعال" if eff.get('separator_spaces', True) else "خاموش"}
+پیش‌نمایش : {html.escape(title)}"""
+    if page == "tz":
+        return head + f"""
+منطقه زمانی : {html.escape(str(eff.get('timezone') or 'UTC'))}
+شهر : {html.escape(str(eff.get('city') or eff.get('timezone') or 'UTC'))}
+زمان محلی : {local.strftime('%H:%M')}
+منبع تنظیم : {"تنظیم جدا" if entry and entry.get('custom_enabled') else "مرکز ساعت" if section.get('timezone') is None and scope is None else "ساعت کانال"}"""
+    if page == "fmt":
+        return head + f"""
+قالب : {"12 ساعته" if str(eff.get('format') or '').startswith('12') else "24 ساعته"}
+اعداد : {CLOCK_DIGIT_NAMES.get(str(eff.get('digits')), 'انگلیسی')}
+جداکننده ساعت و دقیقه : {html.escape(str(eff.get('separator') or ':'))}
+نمایش AM و PM : {"فعال" if eff.get('show_ampm', True) else "خاموش"}
+پیش‌نمایش : {html.escape(title)}
+
+ثانیه در عنوان کانال نمایش داده نمی‌شود، چون تغییر عنوان کانال محدودیت سخت دارد و بروزرسانی ثانیه‌ای محدودیت تلگرام می‌سازد."""
+    if page == "font":
+        return head + f"""
+فونت فعلی : {CLOCK_FONT_NAMES.get(str(eff.get('font')), 'ساده')}
+پیش‌نمایش : {html.escape(title)}
+
+همان فونت‌های موجود مرکز ساعت به کار می‌روند و فونت تازه‌ای ساخته نمی‌شود."""
+    if page == "app":
+        def on(key):
+            return "فعال" if eff.get(key) else "خاموش"
+        return head + f"""
+نمایش شهر : {on('show_city')}
+نمایش منطقه زمانی : {on('show_timezone')}
+نمایش تاریخ : {on('show_date')}
+نمایش روز هفته : {on('show_day')}
+نمایش AM و PM : {"فعال" if eff.get('show_ampm', True) else "خاموش"}
+پیش‌نمایش : {html.escape(title)}
+
+ترتیب نمایش ثابت است: ساعت، روز، تاریخ، شهر."""
+    if page == "tpl":
+        return head + f"""
+قالب کنار اسم : <code>{html.escape(str(eff.get('template_beside') or ''))}</code>
+قالب فقط ساعت : <code>{html.escape(str(eff.get('template_only') or ''))}</code>
+پیش‌نمایش : {html.escape(title)}
+
+متغیرهای مجاز: <code>{{BASE_NAME}}</code> <code>{{TIME}}</code> <code>{{HH}}</code> <code>{{MM}}</code> <code>{{DATE}}</code> <code>{{DAY}}</code> <code>{{CITY}}</code> <code>{{TZ}}</code> <code>{{UTC}}</code>"""
+    if page == "sched":
+        days = eff.get("schedule_days") or []
+        return head + f"""
+زمان‌بندی : {"فعال" if eff.get('schedule_enabled') else "همیشه فعال"}
+شروع : {html.escape(str(eff.get('schedule_start') or '00:00'))}
+پایان : {html.escape(str(eff.get('schedule_end') or '23:59'))}
+روزهای فعال : {html.escape('، '.join(CCH_DAY_NAMES[d] for d in days if 0 <= d <= 6) or 'هیچ روز')}
+
+بیرون از بازه، اسم اصلی کانال برمی‌گردد."""
+    if page == "eng":
+        return head + f"""
+فاصله بررسی عنوان : 60 ثانیه و فقط با عوض‌شدن دقیقه
+تشخیص عنوان تکراری : فعال
+تلاش مجدد : {"فعال" if section.get('retry', True) else "خاموش"}
+محافظ محدودیت تلگرام : فعال
+صف بروزرسانی چند کانال : {"فعال" if section.get('queue', True) else "خاموش"}
+
+فاصله کمتر از 60 ثانیه برای عنوان کانال انتخاب نمی‌شود، چون تلگرام تغییر عنوان را سخت محدود می‌کند."""
+    if page == "prev":
+        stats = channel_clock_normalize_stats(
+            (entry or {}).get("stats") if entry else section.get("stats"))
+        return head + f"""
+عنوان فعلی : {html.escape(str((entry or {}).get('last_title') or title))}
+عنوان همین لحظه : {html.escape(title)}
+عنوان دقیقه بعد : {html.escape(next_title)}
+اسم اصلی : {html.escape(str(sample.get('base_title') or '-'))}
+حالت : {"فقط ساعت" if eff.get('mode') == CHANNEL_CLOCK_ONLY else "کنار اسم کانال"}
+فونت : {CLOCK_FONT_NAMES.get(str(eff.get('font')), 'ساده')}
+منطقه زمانی : {html.escape(str(eff.get('timezone') or 'UTC'))}
+آخرین بروزرسانی موفق : {html.escape(stats['last_success'] or '-')}
+خطای آخر : {html.escape(stats['last_error'] or 'ندارد')}
+
+پیش‌نمایش هیچ تغییری روی کانال نمی‌دهد."""
+    if page == "stats":
+        stats = channel_clock_normalize_stats(
+            (entry or {}).get("stats") if entry else section.get("stats"))
+        return head + f"""
+بروزرسانی موفق : {stats['success']:,}
+بروزرسانی ناموفق : {stats['failed']:,}
+تلاش مجدد : {stats['retry']:,}
+صرف‌نظر به‌علت تکراری بودن عنوان : {stats['skipped']:,}
+محدودیت موقت تلگرام : {stats['flood']:,}
+آخرین بروزرسانی موفق : {html.escape(stats['last_success'] or '-')}
+آخرین خطا : {html.escape(stats['last_error'] or 'ندارد')}
+زمان آخرین خطا : {html.escape(stats['last_error_at'] or '-')}"""
+    if page == "prof":
+        profiles = section.get("profiles") or []
+        lines = [f"{i + 1}. {html.escape(str(p.get('name') or ''))}"
+                 for i, p in enumerate(profiles)] or \
+            ["هنوز پروفایلی ذخیره نشده است."]
+        return head + "\n" + "\n".join(lines) + \
+            "\n\nپروفایل، فهرست کانال‌ها و اسم اصلی کانال‌ها را ذخیره نمی‌کند."
+    if page == "adv":
+        return head + f"""
+ثبت گزارش : {"فعال" if section.get('logging', True) else "خاموش"}
+Debug : {"فعال" if section.get('debug') else "خاموش"}
+Cache : {"فعال" if section.get('cache', True) else "خاموش"}
+
+بازنشانی، فهرست کانال‌ها و اسم اصلی آن‌ها را پاک نمی‌کند."""
+    return cch_main_text(config)
+
+
+def cch_page_markup(page, scope, config):
+    section = clock_channel_section(config)
+    channels = clock_channels(config)
+    entry = _cch_scope_entry(config, scope)
+    eff = cch_effective(config, entry)
+    s = "g" if scope is None else str(int(scope))
+    back = "cch:home" if scope is None else f"cch:chan:{s}"
+    rows = []
+    if page == "list":
+        page_no = int(scope or 0)
+        start = page_no * 10
+        for idx, item in enumerate(channels[start:start + 10], start):
+            rows.append([_cch_btn(
+                f"› {_cch_channel_label(item, channels)[:32]}",
+                f"cch:chan:{idx}")])
+        nav = []
+        if page_no > 0:
+            nav.append(_cch_btn("‹ قبلی", f"cch:page:list:{page_no - 1}"))
+        if start + 10 < len(channels):
+            nav.append(_cch_btn("بعدی ›", f"cch:page:list:{page_no + 1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([_cch_btn("‹ بازگشت", "cch:home")])
+        return {"inline_keyboard": rows}
+    if page == "chan" and entry is not None:
+        rows = [
+            [_cch_btn("› خاموش‌کردن" if entry.get("enabled")
+                      else "› روشن‌کردن", f"cch:act:toggle:{s}")],
+            [_cch_btn("› حالت نمایش", f"cch:page:mode:{s}"),
+             _cch_btn("› جای ساعت", f"cch:page:mode:{s}")],
+            [_cch_btn("› تنظیم جدا : فعال" if entry.get("custom_enabled")
+                      else "› تنظیم جدا : خاموش",
+                      f"cch:act:custom_toggle:{s}")],
+            [_cch_btn("› منطقه زمانی", f"cch:page:tz:{s}"),
+             _cch_btn("› قالب ساعت", f"cch:page:fmt:{s}")],
+            [_cch_btn("› فونت ساعت", f"cch:page:font:{s}"),
+             _cch_btn("› ظاهر و فرمت", f"cch:page:app:{s}")],
+            [_cch_btn("› متن هوشمند", f"cch:page:tpl:{s}"),
+             _cch_btn("› زمان‌بندی", f"cch:page:sched:{s}")],
+            [_cch_btn("› ویرایش اسم اصلی", f"cch:act:base_edit:{s}")],
+            [_cch_btn("› پیش‌نمایش", f"cch:page:prev:{s}"),
+             _cch_btn("› اعمال فوری", f"cch:act:apply:{s}")],
+            [_cch_btn("› آمار این کانال", f"cch:page:stats:{s}"),
+             _cch_btn("› پروفایل‌ها", f"cch:page:prof:{s}")],
+        ]
+        if entry.get("external_title"):
+            rows.append([_cch_btn("اسم تازه، اسم اصلی شود",
+                                  f"cch:act:external_keep:{s}")])
+            rows.append([_cch_btn("اسم ذخیره‌شده برگردد",
+                                  f"cch:act:external_restore:{s}")])
+        rows.append([_cch_btn("حذف از ساعت کانال",
+                              f"cch:act:delete:{s}")])
+        rows.append([_cch_btn("‹ بازگشت", "cch:page:list:0")])
+        return {"inline_keyboard": rows}
+    if page == "mode":
+        rows = [
+            [_cch_btn("کنار اسم کانال", f"cch:act:mode_beside:{s}"),
+             _cch_btn("فقط ساعت", f"cch:act:mode_only:{s}")],
+            [_cch_btn("ساعت قبل از اسم", f"cch:act:pos_before:{s}"),
+             _cch_btn("ساعت بعد از اسم", f"cch:act:pos_after:{s}")],
+            [_cch_btn(f"جداکننده {sep if sep != ' ' else 'فاصله'}",
+                      f"cch:act:sep:{s}:{i}")
+             for i, sep in enumerate(("|", "-", "·"))],
+            [_cch_btn("جداکننده —", f"cch:act:sep:{s}:3"),
+             _cch_btn("جداکننده فاصله", f"cch:act:sep:{s}:4")],
+            [_cch_btn("فاصله دو طرف جداکننده : فعال"
+                      if eff.get("separator_spaces", True)
+                      else "فاصله دو طرف جداکننده : خاموش",
+                      f"cch:act:spaces:{s}")],
+        ]
+    elif page == "tz":
+        rows = [[_cch_btn(city, f"cch:act:tz:{s}:{i}")]
+                for i, (_tz, city) in enumerate(CLOCK_TIMEZONE_PRESETS)]
+        rows.append([_cch_btn("› ورود منطقه IANA",
+                              f"cch:act:tz_custom:{s}")])
+        rows.append([_cch_btn("استفاده از مرکز ساعت",
+                              f"cch:act:inherit:{s}:timezone")])
+    elif page == "fmt":
+        rows = [
+            [_cch_btn("24 ساعته", f"cch:act:fmt:{s}:24"),
+             _cch_btn("12 ساعته", f"cch:act:fmt:{s}:12")],
+            [_cch_btn("اعداد انگلیسی", f"cch:act:digits:{s}:latin"),
+             _cch_btn("اعداد فارسی", f"cch:act:digits:{s}:persian")],
+            [_cch_btn("اعداد عربی", f"cch:act:digits:{s}:arabic")],
+            [_cch_btn("جداکننده :", f"cch:act:tsep:{s}:colon"),
+             _cch_btn("جداکننده ·", f"cch:act:tsep:{s}:dot")],
+            [_cch_btn("جداکننده -", f"cch:act:tsep:{s}:dash"),
+             _cch_btn("جداکننده |", f"cch:act:tsep:{s}:pipe")],
+            [_cch_btn("AM و PM : فعال" if eff.get("show_ampm", True)
+                      else "AM و PM : خاموش", f"cch:act:ampm:{s}")],
+            [_cch_btn("استفاده از مرکز ساعت",
+                      f"cch:act:inherit:{s}:format")],
+        ]
+    elif page == "font":
+        keys = list(CLOCK_FONT_NAMES)
+        for i in range(0, len(keys), 2):
+            rows.append([_cch_btn(CLOCK_FONT_NAMES[k],
+                                  f"cch:act:font:{s}:{k}")
+                         for k in keys[i:i + 2]])
+        rows.append([_cch_btn("استفاده از مرکز ساعت",
+                              f"cch:act:inherit:{s}:font")])
+    elif page == "app":
+        for label, key in (("شهر", "show_city"),
+                           ("منطقه زمانی", "show_timezone"),
+                           ("تاریخ", "show_date"),
+                           ("روز هفته", "show_day")):
+            rows.append([_cch_btn(
+                f"{label} : {'فعال' if eff.get(key) else 'خاموش'}",
+                f"cch:act:show:{s}:{key}")])
+        rows.append([_cch_btn(
+            "AM و PM : فعال" if eff.get("show_ampm", True)
+            else "AM و PM : خاموش", f"cch:act:ampm:{s}")])
+    elif page == "tpl":
+        rows = [
+            [_cch_btn("› ویرایش قالب کنار اسم",
+                      f"cch:act:tpl_beside:{s}")],
+            [_cch_btn("› ویرایش قالب فقط ساعت",
+                      f"cch:act:tpl_only:{s}")],
+            [_cch_btn("بازنشانی قالب‌ها", f"cch:act:tpl_reset:{s}")],
+        ]
+    elif page == "sched":
+        days = set(eff.get("schedule_days") or [])
+        rows = [
+            [_cch_btn("زمان‌بندی : فعال" if eff.get("schedule_enabled")
+                      else "زمان‌بندی : همیشه فعال",
+                      f"cch:act:sched_toggle:{s}")],
+            [_cch_btn("› ویرایش زمان شروع",
+                      f"cch:act:sched_start:{s}"),
+             _cch_btn("› ویرایش زمان پایان",
+                      f"cch:act:sched_end:{s}")],
+            [_cch_btn(f"{name} {'✓' if i in days else ''}",
+                      f"cch:act:sched_day:{s}:{i}")
+             for i, name in enumerate(CCH_DAY_NAMES[:4])],
+            [_cch_btn(f"{name} {'✓' if i + 4 in days else ''}",
+                      f"cch:act:sched_day:{s}:{i + 4}")
+             for i, name in enumerate(CCH_DAY_NAMES[4:])],
+            [_cch_btn("همه روزها", f"cch:act:sched_all_days:{s}"),
+             _cch_btn("روزهای کاری", f"cch:act:sched_weekdays:{s}")],
+            [_cch_btn("فعالیت شبانه", f"cch:act:sched_night:{s}"),
+             _cch_btn("فعالیت کامل", f"cch:act:sched_all:{s}")],
+        ]
+    elif page == "eng":
+        rows = [
+            [_cch_btn("تلاش مجدد : فعال" if section.get("retry", True)
+                      else "تلاش مجدد : خاموش", "cch:act:eng_retry:g")],
+            [_cch_btn("صف بروزرسانی : فعال" if section.get("queue", True)
+                      else "صف بروزرسانی : خاموش", "cch:act:eng_queue:g")],
+            [_cch_btn("› اعمال فوری همه کانال‌های فعال",
+                      "cch:act:apply:g")],
+        ]
+    elif page == "prev":
+        rows = [[_cch_btn("› اعمال فوری", f"cch:act:apply:{s}")]]
+    elif page == "stats":
+        rows = [[_cch_btn("پاک‌کردن آمار", f"cch:act:stats_reset:{s}")]]
+    elif page == "prof":
+        rows = [[_cch_btn("› ذخیره تنظیم فعلی",
+                          f"cch:act:prof_save:{s}")]]
+        for i, profile in enumerate(section.get("profiles") or []):
+            name = str(profile.get("name") or f"پروفایل {i + 1}")[:24]
+            rows.append([_cch_btn(f"› فعال‌سازی {name}",
+                                  f"cch:act:prof_apply:{s}:{i}")])
+            rows.append([_cch_btn(f"حذف {name}",
+                                  f"cch:act:prof_delete:{s}:{i}")])
+    elif page == "adv":
+        rows = [
+            [_cch_btn("ثبت گزارش : فعال" if section.get("logging", True)
+                      else "ثبت گزارش : خاموش", "cch:act:adv_logging:g")],
+            [_cch_btn("Debug : فعال" if section.get("debug")
+                      else "Debug : خاموش", "cch:act:adv_debug:g")],
+            [_cch_btn("Cache : فعال" if section.get("cache", True)
+                      else "Cache : خاموش", "cch:act:adv_cache:g")],
+            [_cch_btn("› خروجی تنظیمات", "cch:act:adv_export:g")],
+            [_cch_btn("› ورود تنظیمات", "cch:act:adv_import:g")],
+            [_cch_btn("بازنشانی تنظیمات ساعت کانال",
+                      "cch:act:adv_reset:g")],
+        ]
+    elif page == "status":
+        rows = [[_cch_btn("› اعمال فوری همه", "cch:act:apply:g")]]
+    rows.append([_cch_btn("‹ بازگشت", back)])
+    return {"inline_keyboard": rows}
+
+
+def _cch_confirm(action, scope, param=""):
+    s = "g" if scope is None else str(int(scope))
+    texts = {
+        "delete": "کانال از ساعت کانال حذف شود؟ اول اسم اصلی کانال برمی‌گردد.",
+        "stats_reset": "آمار پاک شود؟ تنظیم کانال پاک نمی‌شود.",
+        "prof_delete": "این پروفایل حذف شود؟",
+        "adv_reset": "تنظیمات ساعت کانال بازنشانی شود؟ فهرست کانال‌ها و اسم اصلی آن‌ها پاک نمی‌شود.",
+        "adv_reset2": "تأیید نهایی بازنشانی ساعت کانال؟",
+    }
+    yes = f"cch:act:{action}_yes:{s}" + (f":{param}" if param else "")
+    back_page = {"delete": f"cch:chan:{s}",
+                 "stats_reset": f"cch:page:stats:{s}",
+                 "prof_delete": f"cch:page:prof:{s}",
+                 "adv_reset": "cch:page:adv:g",
+                 "adv_reset2": "cch:page:adv:g"}[action]
+    return (f"<b>Sᴀʟғ1 · ساعت کانال</b>\n\n{texts[action]}",
+            {"inline_keyboard": [
+                [_cch_btn("بله، انجام شود", yes)],
+                [_cch_btn("‹ لغو", back_page)],
+            ]})
+
+
+async def _cch_show(chat_id, message_id, user_id, page, scope):
+    config = await clock_get_settings(user_id)
+    if page == "home":
+        await bot_edit(chat_id, message_id, cch_main_text(config),
+                       cch_main_markup(config))
+    elif page == "chan":
+        await bot_edit(chat_id, message_id,
+                       await cch_page_text(user_id, "chan", scope),
+                       cch_page_markup("chan", scope, config))
+    else:
+        await bot_edit(chat_id, message_id,
+                       await cch_page_text(user_id, page, scope),
+                       cch_page_markup(page, scope, config))
+
+
+async def handle_cch_callback(data, user_id, chat_id, message_id):
+    """All «cch:...» callbacks. Buttons save first, edits run behind."""
+    parts = str(data).split(":")
+    if len(parts) < 2:
+        return
+    config = await clock_get_settings(user_id)
+    section = clock_channel_section(config)
+    channels = clock_channels(config)
+
+    if parts[1] == "close":
+        await bot_edit(chat_id, message_id,
+                       "<b>Sᴀʟғ1 · ساعت کانال</b>\n\nپنل بسته شد.")
+        return
+    if parts[1] == "home":
+        await _cch_show(chat_id, message_id, user_id, "home", None)
+        return
+    if parts[1] == "chan" and len(parts) >= 3:
+        await _cch_show(chat_id, message_id, user_id, "chan",
+                        int(parts[2]))
+        return
+    if parts[1] == "page" and len(parts) >= 4:
+        page, scope_text = parts[2], parts[3]
+        scope = None if scope_text == "g" else int(scope_text)
+        await _cch_show(chat_id, message_id, user_id, page, scope)
+        return
+    if parts[1] != "act" or len(parts) < 4:
+        return
+    action, scope_text = parts[2], parts[3]
+    param = parts[4] if len(parts) > 4 else ""
+    scope = None if scope_text == "g" else int(scope_text)
+    entry = _cch_scope_entry(config, scope)
+    page_after = "home"
+    scope_after = scope
+    note = ""
+
+    def target(create_custom=True):
+        return _cch_target(config, scope, create_custom=create_custom)
+
+    if action in ("delete", "stats_reset", "prof_delete", "adv_reset"):
+        text, markup = _cch_confirm(action, scope, param)
+        await bot_edit(chat_id, message_id, text, markup)
+        return
+    if action == "adv_reset_yes":
+        text, markup = _cch_confirm("adv_reset2", scope)
+        await bot_edit(chat_id, message_id, text, markup)
+        return
+
+    if action == "toggle_all":
+        turning_on = not any(c.get("enabled") for c in channels)
+        for item in channels:
+            item["enabled"] = turning_on
+            item["pending_restore"] = (not turning_on
+                                       and bool(item.get("base_title")))
+        _cch_save_channels(config, channels)
+        await _cch_persist(user_id, config)
+    elif action == "toggle" and entry is not None:
+        entry["enabled"] = not bool(entry.get("enabled"))
+        entry["pending_restore"] = (not entry["enabled"]
+                                    and bool(entry.get("base_title")))
+        channels[scope] = entry
+        _cch_save_channels(config, channels)
+        await _cch_persist(user_id, config)
+        page_after = "chan"
+    elif action in ("mode_beside", "mode_only", "pos_before", "pos_after",
+                    "sep", "spaces"):
+        mode = CHANNEL_CLOCK_ONLY if action == "mode_only" else \
+            CHANNEL_CLOCK_BESIDE if action == "mode_beside" else None
+        if scope is None:
+            if mode:
+                section["mode"] = mode
+            if action in ("pos_before", "pos_after"):
+                section["position"] = action.removeprefix("pos_")
+            if action == "sep":
+                section["name_separator"] = \
+                    ("|", "-", "·", "—", " ")[int(param)]
+            if action == "spaces":
+                section["separator_spaces"] = \
+                    not bool(section.get("separator_spaces", True))
+            config["channel_clock"] = section
+            for item in channels:
+                if mode:
+                    item["mode"] = mode
+                if action in ("pos_before", "pos_after"):
+                    item["position"] = action.removeprefix("pos_")
+                if action == "sep":
+                    item["name_separator"] = section["name_separator"]
+                if action == "spaces":
+                    item["separator_spaces"] = section["separator_spaces"]
+            _cch_save_channels(config, channels)
+        elif entry is not None:
+            if mode:
+                entry["mode"] = mode
+            if action in ("pos_before", "pos_after"):
+                entry["position"] = action.removeprefix("pos_")
+            if action == "sep":
+                entry["name_separator"] = ("|", "-", "·", "—", " ")[int(param)]
+            if action == "spaces":
+                entry["separator_spaces"] = \
+                    not bool(entry.get("separator_spaces", True))
+            channels[scope] = entry
+            _cch_save_channels(config, channels)
+        await _cch_persist(user_id, config)
+        page_after = "mode"
+    elif action == "custom_toggle" and entry is not None:
+        entry["custom_enabled"] = not bool(entry.get("custom_enabled"))
+        channels[scope] = entry
+        _cch_save_channels(config, channels)
+        await _cch_persist(user_id, config)
+        page_after = "chan"
+    elif action in ("tz", "tz_custom", "fmt", "digits", "tsep", "font",
+                    "show", "ampm", "inherit", "tpl_beside", "tpl_only",
+                    "tpl_reset", "sched_toggle", "sched_start", "sched_end",
+                    "sched_day", "sched_all_days", "sched_weekdays",
+                    "sched_night", "sched_all", "base_edit", "prof_save"):
+        input_kinds = {"tz_custom": "tz", "tpl_beside": "tpl_beside",
+                       "tpl_only": "tpl_only",
+                       "sched_start": "sched_start",
+                       "sched_end": "sched_end",
+                       "base_edit": "base_title",
+                       "prof_save": "prof_name"}
+        if action in input_kinds:
+            bot_states[user_id] = {"state": "cch_input",
+                                   "kind": input_kinds[action],
+                                   "scope": scope}
+            prompts = {
+                "tz": "منطقه زمانی IANA را ارسال کنید. نمونه: <code>Asia/Tehran</code>",
+                "tpl_beside": "قالب کنار اسم را ارسال کنید. نمونه: <code>{BASE_NAME} | {TIME}</code>",
+                "tpl_only": "قالب فقط ساعت را ارسال کنید. نمونه: <code>{TIME}</code>",
+                "sched_start": "زمان شروع را با فرمت <code>HH:MM</code> ارسال کنید.",
+                "sched_end": "زمان پایان را با فرمت <code>HH:MM</code> ارسال کنید.",
+                "base_title": "اسم اصلی کانال را ارسال کنید.",
+                "prof_name": "نام پروفایل را ارسال کنید.",
+            }
+            back = "cch:home" if scope is None else f"cch:chan:{scope}"
+            await bot_edit(
+                chat_id, message_id,
+                "<b>Sᴀʟғ1 · ساعت کانال</b>\n\n"
+                + prompts[input_kinds[action]],
+                {"inline_keyboard": [[_cch_btn("‹ لغو", back)]]})
+            return
+        store = target()
+        if store is None:
+            return
+        if action == "tz":
+            tz_name, city = CLOCK_TIMEZONE_PRESETS[int(param)]
+            store["timezone"] = tz_name
+            store["city"] = city
+            page_after = "tz"
+        elif action == "fmt":
+            store["format"] = param
+            page_after = "fmt"
+        elif action == "digits":
+            store["digits"] = param
+            page_after = "fmt"
+        elif action == "tsep":
+            store["separator"] = {"colon": ":", "dot": "·",
+                                  "dash": "-", "pipe": "|"}[param]
+            page_after = "fmt"
+        elif action == "font":
+            store["font"] = param
+            page_after = "font"
+        elif action == "show":
+            eff = cch_effective(config, entry)
+            store[param] = not bool(eff.get(param))
+            page_after = "app"
+        elif action == "ampm":
+            eff = cch_effective(config, entry)
+            store["show_ampm"] = not bool(eff.get("show_ampm", True))
+            page_after = "app"
+        elif action == "inherit":
+            store[param] = None
+            if param == "timezone":
+                store["city"] = None
+            page_after = {"timezone": "tz", "format": "fmt",
+                          "font": "font"}.get(param, "home")
+        elif action == "tpl_reset":
+            store["template_beside"] = "{BASE_NAME} | {TIME}"
+            store["template_only"] = "{TIME}"
+            store["template_custom"] = False
+            page_after = "tpl"
+        elif action.startswith("sched_"):
+            eff = cch_effective(config, entry)
+            if action == "sched_toggle":
+                store["schedule_enabled"] = \
+                    not bool(eff.get("schedule_enabled"))
+            elif action == "sched_day":
+                days = set(eff.get("schedule_days") or [])
+                day = int(param)
+                days.discard(day) if day in days else days.add(day)
+                store["schedule_days"] = sorted(days)
+                store["schedule_enabled"] = True
+            elif action == "sched_all_days":
+                store["schedule_days"] = [0, 1, 2, 3, 4, 5, 6]
+                store["schedule_enabled"] = True
+            elif action == "sched_weekdays":
+                store["schedule_days"] = [0, 1, 2, 3, 4]
+                store["schedule_enabled"] = True
+            elif action == "sched_night":
+                store["schedule_enabled"] = True
+                store["schedule_start"] = "18:00"
+                store["schedule_end"] = "00:00"
+            elif action == "sched_all":
+                store["schedule_enabled"] = False
+                store["schedule_start"] = "00:00"
+                store["schedule_end"] = "23:59"
+                store["schedule_days"] = [0, 1, 2, 3, 4, 5, 6]
+            page_after = "sched"
+        if scope is None:
+            config["channel_clock"] = section
+        await _cch_persist(user_id, config)
+    elif action == "apply":
+        only = int(entry["id"]) if entry is not None else None
+        _spawn_callback_task(clock_channels_apply(
+            user_id, force=True, only_id=only))
+        page_after = "prev"
+        note = "\n\nاعمال فوری شروع شد."
+    elif action == "external_keep" and entry is not None:
+        entry["base_title"] = strip_clock_suffix(
+            entry.get("external_title") or "") or entry.get("base_title")
+        entry["external_title"] = ""
+        entry["last_title"] = ""
+        entry["last_error"] = ""
+        channels[scope] = entry
+        _cch_save_channels(config, channels)
+        await _cch_persist(user_id, config)
+        page_after = "chan"
+    elif action == "external_restore" and entry is not None:
+        entry["external_title"] = ""
+        entry["last_title"] = ""
+        entry["last_error"] = ""
+        channels[scope] = entry
+        _cch_save_channels(config, channels)
+        await _cch_persist(user_id, config)
+        page_after = "chan"
+    elif action == "delete_yes" and entry is not None:
+        entry["enabled"] = False
+        entry["delete_requested"] = False
+        entry["pending_delete"] = True
+        entry["pending_restore"] = bool(entry.get("base_title"))
+        channels[scope] = entry
+        _cch_save_channels(config, channels)
+        await _cch_persist(user_id, config)
+        page_after, scope_after = "list", 0
+    elif action == "stats_reset_yes":
+        if entry is not None:
+            entry["stats"] = channel_clock_empty_stats()
+            channels[scope] = entry
+            _cch_save_channels(config, channels)
+        else:
+            section["stats"] = channel_clock_empty_stats()
+            config["channel_clock"] = section
+        await _cch_persist(user_id, config, apply=False)
+        page_after = "stats"
+    elif action == "prof_apply":
+        profiles = section.get("profiles") or []
+        idx = int(param)
+        if 0 <= idx < len(profiles):
+            snapshot = channel_clock_clean_settings(
+                profiles[idx].get("config"))
+            if entry is not None:
+                custom = dict(entry.get("custom") or {})
+                custom.update(snapshot)
+                entry["custom"] = custom
+                entry["custom_enabled"] = True
+                if snapshot.get("mode"):
+                    entry["mode"] = snapshot["mode"]
+                if snapshot.get("position"):
+                    entry["position"] = snapshot["position"]
+                channels[scope] = entry
+                _cch_save_channels(config, channels)
+            else:
+                section.update(snapshot)
+                config["channel_clock"] = section
+                for item in channels:
+                    if snapshot.get("mode"):
+                        item["mode"] = snapshot["mode"]
+                    if snapshot.get("position"):
+                        item["position"] = snapshot["position"]
+                _cch_save_channels(config, channels)
+            await _cch_persist(user_id, config)
+        page_after = "prof"
+    elif action == "prof_delete_yes":
+        profiles = list(section.get("profiles") or [])
+        idx = int(param)
+        if 0 <= idx < len(profiles):
+            profiles.pop(idx)
+            section["profiles"] = profiles
+            config["channel_clock"] = section
+            await _cch_persist(user_id, config, apply=False)
+        page_after = "prof"
+    elif action in ("eng_retry", "eng_queue", "adv_logging", "adv_debug",
+                    "adv_cache"):
+        key = {"eng_retry": "retry", "eng_queue": "queue",
+               "adv_logging": "logging", "adv_debug": "debug",
+               "adv_cache": "cache"}[action]
+        section[key] = not bool(section.get(key, True))
+        config["channel_clock"] = section
+        await _cch_persist(user_id, config, apply=False)
+        page_after = "eng" if action.startswith("eng_") else "adv"
+        scope_after = None
+    elif action == "adv_export":
+        data = channel_clock_export(section, channels)
+        await bot_send(chat_id, "<b>Sᴀʟғ1 · خروجی ساعت کانال</b>\n\n<code>"
+                       + html.escape(json.dumps(data, ensure_ascii=False))
+                       + "</code>")
+        page_after = "adv"
+        scope_after = None
+    elif action == "adv_import":
+        bot_states[user_id] = {"state": "cch_input", "kind": "import",
+                               "scope": None}
+        await bot_edit(chat_id, message_id,
+                       "<b>Sᴀʟғ1 · ساعت کانال</b>\n\n"
+                       "خروجی تنظیمات را در پیام بعدی ارسال کنید.",
+                       {"inline_keyboard": [[_cch_btn(
+                           "‹ لغو", "cch:page:adv:g")]]})
+        return
+    elif action == "adv_reset2_yes":
+        for item in channels:
+            item["enabled"] = False
+            item["pending_restore"] = bool(item.get("base_title"))
+            item["custom"] = {}
+            item["custom_enabled"] = False
+        _cch_save_channels(config, channels)
+        keep_profiles = section.get("profiles") or []
+        config["channel_clock"] = channel_clock_default_section()
+        config["channel_clock"]["profiles"] = keep_profiles
+        await _cch_persist(user_id, config)
+        page_after, scope_after = "home", None
+    else:
+        return
+    config = await clock_get_settings(user_id)
+    if page_after == "home":
+        await bot_edit(chat_id, message_id, cch_main_text(config) + note,
+                       cch_main_markup(config))
+    elif page_after == "chan":
+        await bot_edit(chat_id, message_id,
+                       await cch_page_text(user_id, "chan", scope_after)
+                       + note,
+                       cch_page_markup("chan", scope_after, config))
+    elif page_after == "list":
+        await bot_edit(chat_id, message_id,
+                       await cch_page_text(user_id, "list", scope_after)
+                       + note,
+                       cch_page_markup("list", scope_after, config))
+    else:
+        await bot_edit(chat_id, message_id,
+                       await cch_page_text(user_id, page_after, scope_after)
+                       + note,
+                       cch_page_markup(page_after, scope_after, config))
+
+
+async def handle_cch_input(user_id, state, text):
+    """Text input for channel-clock pages. Returns (text, markup)."""
+    kind = str(state.get("kind") or "")
+    scope = state.get("scope")
+    config = await clock_get_settings(user_id)
+    section = clock_channel_section(config)
+    channels = clock_channels(config)
+    entry = _cch_scope_entry(config, scope)
+    value = str(text or "").strip()
+    error = ""
+    page = "home"
+    if kind == "import":
+        try:
+            data = json.loads(value)
+        except Exception:
+            data = None
+        imported = channel_clock_import(data) if data else None
+        if imported is None:
+            error = "خروجی تنظیمات معتبر نیست."
+        else:
+            keep_profiles = imported.get("profiles") or []
+            config["channel_clock"] = imported
+            config["channel_clock"]["profiles"] = keep_profiles
+            await _cch_persist(user_id, config)
+            page = "adv"
+            scope = None
+    elif kind == "prof_name":
+        if not value:
+            error = "نام پروفایل را ارسال کنید."
+        else:
+            profiles = list(section.get("profiles") or [])
+            snapshot = channel_clock_profile_snapshot(
+                section if scope is None else
+                {**section, **(entry.get("custom") or {})}
+                if entry else section)
+            profiles.append({"name": value[:60], "config": snapshot})
+            section["profiles"] = profiles[-10:]
+            config["channel_clock"] = section
+            await _cch_persist(user_id, config, apply=False)
+            page = "prof"
+    elif kind == "base_title" and entry is not None:
+        if not value:
+            error = "اسم اصلی کانال خالی است."
+        else:
+            entry["base_title"] = value[:255]
+            entry["last_title"] = ""
+            channels[scope] = entry
+            _cch_save_channels(config, channels)
+            await _cch_persist(user_id, config)
+            page = "chan"
+    else:
+        store = _cch_target(config, scope, create_custom=True)
+        if store is None:
+            error = "کانال پیدا نشد."
+        elif kind == "tz":
+            try:
+                ZoneInfo(value)
+            except Exception:
+                error = "منطقه IANA معتبر نیست. نمونه: Asia/Tehran"
+            else:
+                store["timezone"] = value
+                store["city"] = value.split("/")[-1].replace("_", " ")
+                page = "tz"
+        elif kind in ("tpl_beside", "tpl_only"):
+            mode = CHANNEL_CLOCK_BESIDE if kind == "tpl_beside" \
+                else CHANNEL_CLOCK_ONLY
+            ok, error = channel_clock_validate_template(value, mode)
+            if ok:
+                store["template_beside" if kind == "tpl_beside"
+                      else "template_only"] = value
+                store["template_custom"] = True
+                page = "tpl"
+        elif kind in ("sched_start", "sched_end"):
+            eff = cch_effective(config, entry)
+            start = value if kind == "sched_start" else \
+                str(eff.get("schedule_start") or "00:00")
+            end = value if kind == "sched_end" else \
+                str(eff.get("schedule_end") or "23:59")
+            ok, error = channel_clock_validate_schedule(start, end)
+            if ok:
+                store["schedule_start"] = start
+                store["schedule_end"] = end
+                store["schedule_enabled"] = True
+                page = "sched"
+        else:
+            error = "ورودی شناخته نشد."
+        if not error:
+            if scope is None:
+                config["channel_clock"] = section
+            await _cch_persist(user_id, config)
+    if error:
+        return (f"<b>Sᴀʟғ1 · ساعت کانال</b>\n\n{html.escape(error)}",
+                {"inline_keyboard": [[_cch_btn(
+                    "‹ بازگشت", "cch:home" if scope is None
+                    else f"cch:chan:{scope}")]]})
+    config = await clock_get_settings(user_id)
+    if page == "home":
+        return cch_main_text(config), cch_main_markup(config)
+    if page == "chan":
+        return (await cch_page_text(user_id, "chan", scope),
+                cch_page_markup("chan", scope, config))
+    return (await cch_page_text(user_id, page, scope),
+            cch_page_markup(page, scope, config))
+
 
 
 # SALF1 Presence Status v2
@@ -10784,41 +11999,7 @@ Cache : {"فعال" if config.get("cache") else "خاموش"}
 
 گزینه‌های پیشرفته را فقط برای تغییر رفتار موتور استفاده کنید. Debug را هنگام بررسی خطا روشن و پس از پایان بررسی خاموش کنید."""
     if page == "channel":
-        channels = clock_channels(config)
-        if channels:
-            lines = []
-            for item in channels:
-                mode = "فقط ساعت" if item.get("mode") == CHANNEL_CLOCK_ONLY else "کنار اسم کانال"
-                state = "فعال" if item.get("enabled") else "خاموش"
-                line = f"{html.escape(str(item.get('base_title') or 'کانال'))} : {state} · {mode}"
-                if item.get("last_error"):
-                    line += f" · {html.escape(str(item['last_error']))}"
-                lines.append(line)
-            channel_text = "\n".join(lines)
-        else:
-            channel_text = "هنوز کانالی ثبت نشده است."
-        return f"""<b>Sᴀʟғ1 · ساعت کانال</b>
-
-<b>کانال‌های ثبت‌شده</b>
-
-{channel_text}
-
-<b>تنظیم فعلی ساعت</b>
-
-فونت : {CLOCK_FONT_NAMES.get(str(config.get("font")), "ساده")}
-منطقه زمانی : {html.escape(tz_name)}
-زمان محلی : {html.escape(time_text)}
-
-راهنما
-
-داخل کانال خودتان یکی از این دستورها را بنویسید.
-
-ساعت کانال کنار اسم
-ساعت کانال فقط ساعت
-ساعت کانال خاموش
-ساعت کانال وضعیت
-
-ساعت کانال با همان فونت و قالب مرکز ساعت است و مستقل از ساعت پروفایل کار می‌کند. عنوان کانال حداکثر هر 60 ثانیه و فقط با عوض‌شدن دقیقه به‌روز می‌شود، پس ممکن است کمتر از یک دقیقه از دقیقه واقعی عقب باشد. برای فعال‌سازی باید سازنده کانال باشید یا دسترسی «تغییر اطلاعات کانال» داشته باشید."""
+        return cch_main_text(config)
     if page == "profiles":
         profiles = config.get("profiles") or []
         profile_text = "هنوز پروفایلی ذخیره نشده است." if not profiles else "\n".join(
@@ -10912,11 +12093,7 @@ def clock_page_markup(page: str, config: dict):
             rows.append([{"text":f"› فعال‌سازی {name}","callback_data":f"clock_profile_apply_{idx}"}])
             rows.append([{"text":f"حذف {name}","callback_data":f"clock_profile_delete_{idx}"}])
     elif page == "channel":
-        rows = []
-        for idx, item in enumerate(clock_channels(config)[:10]):
-            name = str(item.get("base_title") or "کانال")[:24]
-            rows.append([{"text":f"{name} : {'خاموش‌کردن' if item.get('enabled') else 'روشن‌کردن'}","callback_data":f"clock_ch_toggle_{idx}"}])
-            rows.append([{"text":f"{name} : {'کنار اسم کانال' if item.get('mode') == CHANNEL_CLOCK_ONLY else 'فقط ساعت'}","callback_data":f"clock_ch_mode_{idx}"}])
+        return cch_main_markup(config)
     elif page == "preview":
         rows = [[{"text":"› اعمال آزمایشی","callback_data":"clock_force_sync"}]]
     rows.append([{"text":"‹ بازگشت","callback_data":"clock"}])
@@ -10942,6 +12119,7 @@ async def clock_save_profile(user_id: int):
     snapshot = dict(config)
     snapshot.pop("profiles", None)
     snapshot.pop("channels", None)
+    snapshot.pop("channel_clock", None)
     profiles.append({"name": f"پروفایل {len(profiles) + 1:02d}", "config": snapshot})
     config["profiles"] = profiles[-10:]
     await clock_save_settings(user_id, config)
@@ -12935,6 +14113,12 @@ PV یا گروه را در پیام بعدی ارسال کنید.
         )
         return
 
+    if data == "clock_channel" or data.startswith("cch:"):
+        await handle_cch_callback(
+            "cch:home" if data == "clock_channel" else data,
+            user_id, chat_id, message_id)
+        return
+
     clock_pages = {
         "clock_destinations":"destinations",
         "clock_timezone":"timezone",
@@ -13392,10 +14576,12 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             snapshot = profiles[idx].get("config") or {}
             keep_profiles = profiles
             keep_channels = clock_channels(config)
+            keep_section = clock_channel_section(config)
             config = clock_default_config()
             config.update(snapshot)
             config["profiles"] = keep_profiles
             config["channels"] = keep_channels
+            config["channel_clock"] = keep_section
             await clock_save_settings(user_id, config)
             clock_last_outputs.pop(str(user_id),None)
             if config.get("enabled"):
@@ -13416,9 +14602,12 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
     if data == "clock_reset":
         # Keep channel opt-ins so no channel title is left ownerless.
-        keep_channels = clock_channels(await clock_get_settings(user_id))
+        _old = await clock_get_settings(user_id)
+        keep_channels = clock_channels(_old)
+        keep_section = clock_channel_section(_old)
         config = clock_default_config()
         config["channels"] = keep_channels
+        config["channel_clock"] = keep_section
         await clock_save_settings(user_id, config)
         clock_last_outputs.pop(str(user_id),None)
         await clock_apply_now(user_id,force=True)

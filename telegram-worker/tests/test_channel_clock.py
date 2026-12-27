@@ -159,3 +159,95 @@ class StoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FullSettingsTests(unittest.TestCase):
+    def test_new_commands(self):
+        from channel_clock import parse_command as pc
+        self.assertEqual(pc("ساعت کانال قبل از اسم"), "before")
+        self.assertEqual(pc("ساعت کانال بعد از اسم"), "after")
+        self.assertEqual(pc("ساعت کانال پیش‌نمایش"), "preview")
+        self.assertEqual(pc("ساعت کانال اعمال فوری"), "apply")
+        self.assertEqual(pc("ساعت کانال حذف"), "delete")
+
+    def test_position_and_separator_render(self):
+        self.assertEqual(
+            render_channel_title("فروهر", "23:59", "beside",
+                                 position="before"),
+            "23:59 | فروهر")
+        self.assertEqual(
+            render_channel_title("فروهر", "23:59", "beside",
+                                 separator="·", spaces=False),
+            "فروهر·23:59")
+        self.assertEqual(strip_clock_suffix("23:59 | فروهر"), "فروهر")
+
+    def test_inherit_section_and_custom(self):
+        from channel_clock import resolve_settings
+        clock = {"timezone": "Asia/Tehran", "city": "Tehran",
+                 "format": "24_seconds", "digits": "latin",
+                 "separator": ":", "font": "bold",
+                 "channel_clock": {"font": "digital"}}
+        eff = resolve_settings(clock, {"mode": "only"})
+        self.assertEqual(eff["timezone"], "Asia/Tehran")
+        self.assertEqual(eff["font"], "digital")
+        self.assertEqual(eff["mode"], "only")
+        entry = {"mode": "beside", "custom_enabled": True,
+                 "custom": {"font": "minimal", "timezone": "Europe/London"}}
+        eff = resolve_settings(clock, entry)
+        self.assertEqual(eff["font"], "minimal")
+        self.assertEqual(eff["timezone"], "Europe/London")
+        entry["custom_enabled"] = False
+        eff = resolve_settings(clock, entry)
+        self.assertEqual(eff["font"], "digital")
+        self.assertEqual(entry["custom"]["font"], "minimal")
+
+    def test_template_validation_and_render(self):
+        from channel_clock import render_template, validate_template
+        self.assertFalse(validate_template("", "beside")[0])
+        self.assertFalse(validate_template("{TIME} {NOPE}", "only")[0])
+        self.assertFalse(validate_template("{TIME}", "beside")[0])
+        self.assertFalse(validate_template("{BASE_NAME} {TIME}", "only")[0])
+        self.assertTrue(validate_template("{BASE_NAME} | {TIME}", "beside")[0])
+        title = render_template(
+            "{BASE_NAME} | {TIME} {CITY}",
+            {"{TIME}": "23:59", "{CITY}": "Tehran"}, "ا" * 300)
+        self.assertLessEqual(len(title), 255)
+        self.assertTrue(title.endswith("| 23:59 Tehran"))
+
+    def test_schedule_overnight_and_days(self):
+        from datetime import datetime
+        from channel_clock import schedule_active, validate_schedule
+        cfg = {"schedule_enabled": True, "schedule_start": "18:00",
+               "schedule_end": "00:00", "schedule_days": [0]}
+        # 2026-12-28 is a Monday.
+        self.assertTrue(schedule_active(cfg, datetime(2026, 12, 28, 23, 0)))
+        self.assertTrue(schedule_active(cfg, datetime(2026, 12, 29, 0, 0)))
+        self.assertFalse(schedule_active(cfg, datetime(2026, 12, 28, 12, 0)))
+        self.assertFalse(schedule_active(cfg, datetime(2026, 12, 29, 23, 0)))
+        self.assertFalse(validate_schedule("08:00", "08:00")[0])
+        self.assertTrue(validate_schedule("18:00", "00:00")[0])
+
+    def test_normalize_preserves_custom_stats_and_flags(self):
+        entries = normalize_channels([{
+            "id": 7, "base_title": "الف", "enabled": True,
+            "position": "before", "custom_enabled": True,
+            "custom": {"font": "bold", "junk": 1},
+            "stats": {"success": 3}, "pending_delete": True,
+            "last_title": "23:59 | الف"}])
+        self.assertEqual(entries[0]["position"], "before")
+        self.assertEqual(entries[0]["custom"], {"font": "bold"})
+        self.assertEqual(entries[0]["stats"]["success"], 3)
+        self.assertTrue(entries[0]["pending_delete"])
+
+    def test_profile_export_import_no_channels_in_profile(self):
+        from channel_clock import (export_settings, import_settings,
+                                   profile_snapshot)
+        snap = profile_snapshot({"font": "bold", "profiles": [{"name": "x"}]})
+        self.assertNotIn("profiles", snap)
+        self.assertNotIn("channels", snap)
+        data = export_settings({"font": "bold"},
+                               [{"id": 5, "base_title": "الف"}])
+        self.assertEqual(data["channels"][0]["id"], 5)
+        imported = import_settings(data)
+        self.assertEqual(imported["font"], "bold")
+        self.assertIsNone(import_settings("junk"))
