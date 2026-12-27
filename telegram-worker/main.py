@@ -182,6 +182,21 @@ from runtime_guards import (
     apply_clock_font,
     is_message_not_modified,
 )
+from channel_clock import (
+    MODE_BESIDE as CHANNEL_CLOCK_BESIDE,
+    MODE_ONLY as CHANNEL_CLOCK_ONLY,
+    apply_title as channel_clock_apply_title,
+    can_edit_channel,
+    due as channel_clock_due,
+    find_channel as channel_clock_find,
+    is_broadcast_channel,
+    minute_config as channel_clock_minute_config,
+    normalize_channels as channel_clock_normalize,
+    parse_command as parse_channel_clock_command,
+    render_channel_title,
+    strip_clock_suffix,
+    upsert_channel as channel_clock_upsert,
+)
 from telethon.errors import (
     ApiIdInvalidError,
     PasswordHashInvalidError,
@@ -582,6 +597,11 @@ bot_supports_inline = None
 web_login_tokens: dict[str, dict] = {}
 clock_last_outputs: dict[str, dict] = {}
 clock_next_allowed: dict[str, float] = {}
+# Channel clock runtime state: "<user>:<channel>" -> last title/time,
+# plus the FloodWait horizon per channel. Titles edit at most once a
+# minute and only when the rendered minute changed (channel_clock.py).
+clock_channel_last: dict[str, dict] = {}
+clock_channel_next: dict[str, float] = {}
 # وضعیت اجرای موتور جدید «وضعیت حضور»
 presence_next_online: dict[str, float] = {}
 presence_last_online_state: dict[str, bool] = {}
@@ -6528,6 +6548,9 @@ async def message_event(event, customer_id: str):
     if await handle_tag_command(event, customer_id, text):
         return
 
+    if await handle_channel_clock_command(event, customer_id, text):
+        return
+
     if await handle_timed_media_command(event, customer_id, text):
         return
 
@@ -7077,6 +7100,9 @@ CLOCK_DEFAULTS = {
     "cache": True,
     "custom_template": "",
     "profiles": [],
+    # Channel clock opt-ins, one entry per channel the owner enabled
+    # inside that channel. Default empty: no channel is ever auto-added.
+    "channels": [],
 }
 
 CLOCK_FONT_NAMES = {
@@ -7463,7 +7489,18 @@ async def clock_loop():
                     from salf1_clock_settings c
                     join salf1_bot_users u
                       on u.telegram_user_id = c.customer_id
-                    where coalesce((c.config->>'enabled')::boolean, false) = true
+                    where (
+                        coalesce((c.config->>'enabled')::boolean, false) = true
+                        or exists (
+                            select 1
+                            from jsonb_array_elements(
+                                case when jsonb_typeof(c.config->'channels') = 'array'
+                                     then c.config->'channels' else '[]'::jsonb end
+                            ) ch
+                            where coalesce((ch->>'enabled')::boolean, false) = true
+                               or coalesce((ch->>'pending_restore')::boolean, false) = true
+                        )
+                      )
                       and u.account_connected = true
                       and u.salf_enabled = true
                     """
@@ -7473,7 +7510,7 @@ async def clock_loop():
                 # account/network response cannot shift all other clocks.
                 if rows:
                     results = await asyncio.gather(
-                        *(clock_apply_now(int(row["customer_id"])) for row in rows),
+                        *(clock_cycle(int(row["customer_id"])) for row in rows),
                         return_exceptions=True,
                     )
                     for result in results:
@@ -7495,6 +7532,232 @@ async def clock_loop():
             delay = 0.01
         await asyncio.sleep(delay)
 
+# ---------------------------------------------------------------------------
+# Channel clock: the existing clock (same font/format/timezone/digits via
+# clock_format_time) in a broadcast channel title, beside the base title
+# or as the whole title. Opt-in per channel from inside that channel;
+# pure logic in channel_clock.py. Title edits: at most once per 60s and
+# only when the rendered minute changed; FloodWait is respected.
+# ---------------------------------------------------------------------------
+
+def clock_channels(config: dict) -> list[dict]:
+    return channel_clock_normalize((config or {}).get("channels"))
+
+
+def _channel_peer(entry: dict):
+    if entry.get("access_hash") is not None:
+        return tl_types.InputPeerChannel(
+            int(entry["id"]), int(entry["access_hash"]))
+    return tl_types.PeerChannel(int(entry["id"]))
+
+
+async def _channel_entity(client, entry: dict):
+    return await client.get_entity(_channel_peer(entry))
+
+
+async def clock_channel_edit(user_id: int, client, entry: dict,
+                             title: str, force: bool = False) -> dict:
+    """One cadence/FloodWait-guarded channel title edit."""
+    key = f"{int(user_id)}:{int(entry['id'])}"
+    state = clock_channel_last.get(key) or {}
+    verdict = channel_clock_due(
+        state.get("title"), state.get("at"),
+        clock_channel_next.get(key, 0.0), title, time.monotonic(),
+        force=force)
+    if verdict != "apply":
+        return {"ok": True, "changed": False, "reason": verdict}
+
+    async def _edit(new_title: str):
+        entity = await _channel_entity(client, entry)
+        if str(getattr(entity, "title", "") or "") == new_title:
+            return
+        if not can_edit_channel(entity):
+            raise PermissionError("channel_admin_required")
+        await client(functions.channels.EditTitleRequest(
+            channel=entity, title=new_title))
+
+    result = await channel_clock_apply_title(_edit, title)
+    now_mono = time.monotonic()
+    if result.get("ok"):
+        clock_channel_last[key] = {"title": title, "at": now_mono}
+        clock_channel_next.pop(key, None)
+    elif result.get("reason") == "flood_wait":
+        clock_channel_next[key] = now_mono + int(result.get("seconds") or 60)
+        print(f"Channel clock FloodWait for {customer_key(str(user_id))}: "
+              f"{int(result.get('seconds') or 0)}s", flush=True)
+    else:
+        clock_channel_next[key] = now_mono + 60
+        print(f"Channel clock edit failed for {customer_key(str(user_id))}: "
+              f"{result.get('error')}", flush=True)
+    return result
+
+
+async def clock_channels_apply(user_id: int, force: bool = False) -> dict:
+    """Apply enabled channel clocks + pending base-title restores."""
+    config = await clock_get_settings(user_id)
+    entries = [e for e in clock_channels(config)
+               if e.get("enabled") or e.get("pending_restore")]
+    if not entries:
+        return {"ok": True, "changed": False}
+    client = clients.get(str(user_id))
+    if client is None or not client.is_connected():
+        return {"ok": False, "reason": "client_offline"}
+    # Same render as the profile clock (font/format/timezone/digits/
+    # separator), seconds forced off so titles change per minute only.
+    time_text, _ = clock_format_time(
+        datetime.now(timezone.utc), channel_clock_minute_config(config))
+    changed = False
+    dirty = False
+    for entry in entries:
+        try:
+            if entry.get("pending_restore") and not entry.get("enabled"):
+                title = str(entry.get("base_title") or "")
+                if not title:
+                    entry["pending_restore"] = False
+                    dirty = True
+                    continue
+            else:
+                title = render_channel_title(
+                    entry.get("base_title") or "", time_text,
+                    entry.get("mode") or CHANNEL_CLOCK_BESIDE)
+            result = await clock_channel_edit(
+                user_id, client, entry, title, force=force)
+        except Exception as exc:
+            print(f"Channel clock error for {customer_key(str(user_id))}: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+            continue
+        if result.get("changed"):
+            changed = True
+            if entry.get("pending_restore") and not entry.get("enabled"):
+                entry["pending_restore"] = False
+                dirty = True
+            if entry.get("last_error"):
+                entry["last_error"] = ""
+                dirty = True
+        elif not result.get("ok"):
+            error = ("محدودیت موقت تلگرام" if result.get("reason") == "flood_wait"
+                     else "تلگرام تغییر عنوان را نپذیرفت")
+            if entry.get("last_error") != error:
+                entry["last_error"] = error
+                dirty = True
+    if dirty:
+        config["channels"] = channel_clock_normalize(entries) + [
+            e for e in clock_channels(config)
+            if e["id"] not in {x["id"] for x in entries}]
+        await clock_save_settings(user_id, config)
+    return {"ok": True, "changed": changed}
+
+
+async def clock_cycle(user_id: int):
+    """One clock-loop cycle: profile clock and/or channel clock."""
+    config = await clock_get_settings(user_id)
+    if config.get("enabled"):
+        await clock_apply_now(user_id)
+    if any(e.get("enabled") or e.get("pending_restore")
+           for e in clock_channels(config)):
+        await clock_channels_apply(user_id)
+
+
+async def clock_channel_set(user_id: int, entity, action: str) -> str:
+    """Enable/mode/off/status for one channel. Returns honest text.
+
+    Setting is saved synchronously; the title edit itself runs in the
+    background so panel buttons and commands never lock on Telegram.
+    """
+    if not is_broadcast_channel(entity):
+        return "ساعت کانال فقط داخل کانال پخش انجام می‌شود."
+    channel_id = int(getattr(entity, "id", 0) or 0)
+    config = await clock_get_settings(user_id)
+    channels = clock_channels(config)
+    entry = channel_clock_find(channels, channel_id)
+    mode_name = {CHANNEL_CLOCK_BESIDE: "کنار اسم کانال",
+                 CHANNEL_CLOCK_ONLY: "فقط ساعت"}
+
+    if action == "status":
+        if entry is None or not entry.get("enabled"):
+            return "ساعت این کانال خاموش است."
+        text = (f"ساعت این کانال فعال است.\n"
+                f"حالت : {mode_name.get(entry.get('mode'), '')}\n"
+                f"اسم اصلی کانال : {entry.get('base_title') or '-'}")
+        if entry.get("last_error"):
+            text += f"\nآخرین خطا : {entry['last_error']}"
+        return text
+
+    if action == "off":
+        if entry is None or not entry.get("enabled"):
+            return "ساعت این کانال از قبل خاموش است."
+        entry["enabled"] = False
+        entry["pending_restore"] = bool(entry.get("base_title"))
+        config["channels"] = channel_clock_upsert(channels, entry)
+        await clock_save_settings(user_id, config)
+        if entry["pending_restore"]:
+            _spawn_callback_task(clock_channels_apply(user_id, force=True))
+            return "ساعت کانال خاموش شد و اسم اصلی کانال برمی‌گردد."
+        return ("ساعت کانال خاموش شد. اسم اصلی کانال ذخیره نشده بود، "
+                "پس عنوان فعلی دست نخورد.")
+
+    # Enable or switch mode: creator or change-info admin only.
+    if not can_edit_channel(entity):
+        return ("ساعت کانال فعال نشد. برای تغییر عنوان کانال باید "
+                "سازنده کانال باشید یا دسترسی «تغییر اطلاعات کانال» "
+                "داشته باشید.")
+    if entry is None:
+        entry = {"id": channel_id, "base_title": "", "mode": action,
+                 "enabled": False, "pending_restore": False, "last_error": ""}
+    if not entry.get("base_title"):
+        entry["base_title"] = strip_clock_suffix(
+            str(getattr(entity, "title", "") or ""))
+    access_hash = getattr(entity, "access_hash", None)
+    if access_hash is not None:
+        entry["access_hash"] = int(access_hash)
+    entry["mode"] = action
+    entry["enabled"] = True
+    entry["pending_restore"] = False
+    entry["last_error"] = ""
+    config["channels"] = channel_clock_upsert(channels, entry)
+    await clock_save_settings(user_id, config)
+    _spawn_callback_task(clock_channels_apply(user_id, force=True))
+    return (f"ساعت کانال فعال شد.\nحالت : {mode_name[action]}\n"
+            "عنوان کانال حداکثر هر 60 ثانیه با دقیقه جدید به‌روز می‌شود.")
+
+
+async def handle_channel_clock_command(event, customer_id: str,
+                                       text: str) -> bool:
+    """Owner-only «ساعت کانال ...» inside the channel itself."""
+    if not getattr(event, "out", False):
+        return False
+    action = parse_channel_clock_command(text)
+    if action is None:
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    if sender_id is not None and int(sender_id) != int(customer_id):
+        return False
+    client = getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None:
+        return True
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    command_id = int(getattr(getattr(event, "message", None), "id", 0) or 0)
+    entity = getattr(event, "chat", None)
+    if entity is None:
+        try:
+            entity = await client.get_entity(chat_id)
+        except Exception:
+            entity = None
+    if entity is None or not is_broadcast_channel(entity):
+        note = "ساعت کانال فقط داخل کانال پخش انجام می‌شود."
+    else:
+        try:
+            note = await clock_channel_set(int(customer_id), entity, action)
+        except Exception as exc:
+            print(f"Channel clock command failed for "
+                  f"{customer_key(customer_id)}: {type(exc).__name__}: {exc}",
+                  flush=True)
+            note = "ساعت کانال انجام نشد. وضعیت اتصال سلف را بررسی کنید."
+    try:
+        await client.edit_message(entity or chat_id, command_id, note)
+    except Exception:
+        pass
+    return True
 
 
 # SALF1 Presence Status v2
@@ -10520,6 +10783,42 @@ Cache : {"فعال" if config.get("cache") else "خاموش"}
 راهنما
 
 گزینه‌های پیشرفته را فقط برای تغییر رفتار موتور استفاده کنید. Debug را هنگام بررسی خطا روشن و پس از پایان بررسی خاموش کنید."""
+    if page == "channel":
+        channels = clock_channels(config)
+        if channels:
+            lines = []
+            for item in channels:
+                mode = "فقط ساعت" if item.get("mode") == CHANNEL_CLOCK_ONLY else "کنار اسم کانال"
+                state = "فعال" if item.get("enabled") else "خاموش"
+                line = f"{html.escape(str(item.get('base_title') or 'کانال'))} : {state} · {mode}"
+                if item.get("last_error"):
+                    line += f" · {html.escape(str(item['last_error']))}"
+                lines.append(line)
+            channel_text = "\n".join(lines)
+        else:
+            channel_text = "هنوز کانالی ثبت نشده است."
+        return f"""<b>Sᴀʟғ1 · ساعت کانال</b>
+
+<b>کانال‌های ثبت‌شده</b>
+
+{channel_text}
+
+<b>تنظیم فعلی ساعت</b>
+
+فونت : {CLOCK_FONT_NAMES.get(str(config.get("font")), "ساده")}
+منطقه زمانی : {html.escape(tz_name)}
+زمان محلی : {html.escape(time_text)}
+
+راهنما
+
+داخل کانال خودتان یکی از این دستورها را بنویسید.
+
+ساعت کانال کنار اسم
+ساعت کانال فقط ساعت
+ساعت کانال خاموش
+ساعت کانال وضعیت
+
+ساعت کانال با همان فونت و قالب مرکز ساعت است و مستقل از ساعت پروفایل کار می‌کند. عنوان کانال حداکثر هر 60 ثانیه و فقط با عوض‌شدن دقیقه به‌روز می‌شود، پس ممکن است کمتر از یک دقیقه از دقیقه واقعی عقب باشد. برای فعال‌سازی باید سازنده کانال باشید یا دسترسی «تغییر اطلاعات کانال» داشته باشید."""
     if page == "profiles":
         profiles = config.get("profiles") or []
         profile_text = "هنوز پروفایلی ذخیره نشده است." if not profiles else "\n".join(
@@ -10612,6 +10911,12 @@ def clock_page_markup(page: str, config: dict):
             name = str(item.get("name") or f"پروفایل {idx + 1:02d}")
             rows.append([{"text":f"› فعال‌سازی {name}","callback_data":f"clock_profile_apply_{idx}"}])
             rows.append([{"text":f"حذف {name}","callback_data":f"clock_profile_delete_{idx}"}])
+    elif page == "channel":
+        rows = []
+        for idx, item in enumerate(clock_channels(config)[:10]):
+            name = str(item.get("base_title") or "کانال")[:24]
+            rows.append([{"text":f"{name} : {'خاموش‌کردن' if item.get('enabled') else 'روشن‌کردن'}","callback_data":f"clock_ch_toggle_{idx}"}])
+            rows.append([{"text":f"{name} : {'کنار اسم کانال' if item.get('mode') == CHANNEL_CLOCK_ONLY else 'فقط ساعت'}","callback_data":f"clock_ch_mode_{idx}"}])
     elif page == "preview":
         rows = [[{"text":"› اعمال آزمایشی","callback_data":"clock_force_sync"}]]
     rows.append([{"text":"‹ بازگشت","callback_data":"clock"}])
@@ -10626,7 +10931,7 @@ async def clock_main_markup_async(user_id: int):
         [{"text":"› متن هوشمند","callback_data":"clock_template"},{"text":"› زمان‌بندی","callback_data":"clock_schedule"}],
         [{"text":"› موتور بروزرسانی","callback_data":"clock_engine"},{"text":"› پیش‌نمایش","callback_data":"clock_preview"}],
         [{"text":"› آمار و گزارش","callback_data":"clock_stats"},{"text":"› پروفایل‌های ساعت","callback_data":"clock_profiles"}],
-        [{"text":"› تنظیمات پیشرفته","callback_data":"clock_advanced"}],
+        [{"text":"› ساعت کانال","callback_data":"clock_channel"},{"text":"› تنظیمات پیشرفته","callback_data":"clock_advanced"}],
         [{"text":"› خاموش‌کردن ساعت" if config.get("enabled") else "› فعال‌سازی ساعت","callback_data":"clock_toggle"}],
         [{"text":"‹ بازگشت","callback_data":"self_features"}],
     ]}
@@ -10636,6 +10941,7 @@ async def clock_save_profile(user_id: int):
     profiles = list(config.get("profiles") or [])
     snapshot = dict(config)
     snapshot.pop("profiles", None)
+    snapshot.pop("channels", None)
     profiles.append({"name": f"پروفایل {len(profiles) + 1:02d}", "config": snapshot})
     config["profiles"] = profiles[-10:]
     await clock_save_settings(user_id, config)
@@ -12642,6 +12948,7 @@ PV یا گروه را در پیام بعدی ارسال کنید.
         "clock_stats":"stats",
         "clock_advanced":"advanced",
         "clock_profiles":"profiles",
+        "clock_channel":"channel",
     }
     if data in clock_pages:
         page = clock_pages[data]
@@ -12882,6 +13189,41 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             await bot_edit(chat_id,message_id,await clock_page_text(user_id,"engine"),clock_page_markup("engine",config))
         return
 
+    if data.startswith(("clock_ch_toggle_", "clock_ch_mode_")):
+        # Save first, title edit in background: the button never locks.
+        try:
+            idx = int(data.rsplit("_", 1)[1])
+        except ValueError:
+            idx = -1
+        config = await clock_get_settings(user_id)
+        channels = clock_channels(config)
+        note = ""
+        if 0 <= idx < len(channels):
+            entry = channels[idx]
+            if data.startswith("clock_ch_toggle_"):
+                action = "off" if entry.get("enabled") else (
+                    entry.get("mode") or CHANNEL_CLOCK_BESIDE)
+            else:
+                action = (CHANNEL_CLOCK_BESIDE
+                          if entry.get("mode") == CHANNEL_CLOCK_ONLY
+                          else CHANNEL_CLOCK_ONLY)
+            client = clients.get(str(user_id))
+            entity = None
+            if client is not None and client.is_connected():
+                try:
+                    entity = await _channel_entity(client, entry)
+                except Exception:
+                    entity = None
+            if entity is None:
+                note = "\n\nکانال در دسترس نیست. اتصال سلف را بررسی کنید."
+            else:
+                note = "\n\n" + await clock_channel_set(user_id, entity, action)
+        config = await clock_get_settings(user_id)
+        await bot_edit(chat_id, message_id,
+                       await clock_page_text(user_id, "channel") + note,
+                       clock_page_markup("channel", config))
+        return
+
     if data == "clock_force_sync":
         result = await clock_apply_now(user_id, force=True)
         config = await clock_get_settings(user_id)
@@ -13049,9 +13391,11 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         if 0 <= idx < len(profiles):
             snapshot = profiles[idx].get("config") or {}
             keep_profiles = profiles
+            keep_channels = clock_channels(config)
             config = clock_default_config()
             config.update(snapshot)
             config["profiles"] = keep_profiles
+            config["channels"] = keep_channels
             await clock_save_settings(user_id, config)
             clock_last_outputs.pop(str(user_id),None)
             if config.get("enabled"):
@@ -13071,14 +13415,17 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         return
 
     if data == "clock_reset":
+        # Keep channel opt-ins so no channel title is left ownerless.
+        keep_channels = clock_channels(await clock_get_settings(user_id))
         config = clock_default_config()
+        config["channels"] = keep_channels
         await clock_save_settings(user_id, config)
         clock_last_outputs.pop(str(user_id),None)
         await clock_apply_now(user_id,force=True)
         await bot_edit(chat_id,message_id,await clock_settings_text(user_id),await clock_main_markup_async(user_id))
         return
 
-    if data in {"clock_font","clock_timezone","clock_destinations","clock_format","clock_appearance","clock_template","clock_schedule","clock_engine","clock_preview","clock_stats","clock_advanced","clock_profiles"}:
+    if data in {"clock_font","clock_timezone","clock_destinations","clock_format","clock_appearance","clock_template","clock_schedule","clock_engine","clock_preview","clock_stats","clock_advanced","clock_profiles","clock_channel"}:
         config = await clock_get_settings(user_id)
         page = clock_pages.get(data)
         if page:
