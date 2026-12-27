@@ -584,6 +584,46 @@ def due(last_title, last_at, next_allowed, title, now_mono, force=False) -> str:
     return "apply"
 
 
+def rename_service_message_ids(updates, new_title: str | None = None) -> list[int]:
+    """Ids of «channel name changed» service messages in an Updates blob.
+
+    Every clock title edit makes Telegram post a service message
+    («نام کانال به ... تغییر کرد») in the channel; Jawati wants that
+    text gone. The EditTitleRequest result carries it as an
+    UpdateNewChannelMessage whose message action is
+    MessageActionChatEditTitle. Duck-typed so tests need no Telethon.
+    Only messages whose action title matches the title we just set
+    (when given) are returned, so a manual rename is never deleted.
+    """
+    ids: list[int] = []
+    seen = set()
+
+    def visit(node, depth=0):
+        if node is None or depth > 6:
+            return
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                visit(item, depth + 1)
+            return
+        action = getattr(node, "action", None)
+        if action is not None and type(action).__name__ == \
+                "MessageActionChatEditTitle":
+            if new_title is None or \
+                    str(getattr(action, "title", "") or "") == new_title:
+                msg_id = getattr(node, "id", None)
+                if isinstance(msg_id, int) and msg_id not in seen:
+                    seen.add(msg_id)
+                    ids.append(msg_id)
+            return
+        for attr in ("updates", "message"):
+            child = getattr(node, attr, None)
+            if child is not None and child is not node:
+                visit(child, depth + 1)
+
+    visit(updates)
+    return ids
+
+
 async def apply_title(edit_title, title: str) -> dict:
     """Run one injected title edit; FloodWait-like errors stay honest.
 

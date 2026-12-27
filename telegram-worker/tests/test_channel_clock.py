@@ -282,6 +282,32 @@ class DetectionTests(unittest.TestCase):
         self.assertFalse(own_command_sender_ok(
             -100999, -1001234567890, 9286109307))
 
+    def test_rename_service_message_ids_only_our_title(self):
+        from channel_clock import rename_service_message_ids
+
+        class MessageActionChatEditTitle:
+            def __init__(self, title):
+                self.title = title
+
+        def service(msg_id, title):
+            return SimpleNamespace(
+                id=msg_id, action=MessageActionChatEditTitle(title))
+
+        updates = SimpleNamespace(updates=[
+            SimpleNamespace(message=service(10, "فروهر | 00:18")),
+            SimpleNamespace(message=service(11, "اسم دستی")),
+            SimpleNamespace(message=SimpleNamespace(id=12, action=None)),
+        ])
+        # Only the clock rename we just made is deleted.
+        self.assertEqual(
+            rename_service_message_ids(updates, "فروهر | 00:18"), [10])
+        self.assertEqual(rename_service_message_ids(updates), [10, 11])
+        self.assertEqual(rename_service_message_ids(None, "x"), [])
+        # Fallback scan shape: plain list of recent messages.
+        self.assertEqual(
+            rename_service_message_ids(
+                [service(20, "فروهر | 00:19")], "فروهر | 00:19"), [20])
+
     def test_discovery_only_editable_broadcast_disabled(self):
         from channel_clock import discovered_channel_entry
         entry = discovered_channel_entry(self.channel(title="فروهر | 16:22"))

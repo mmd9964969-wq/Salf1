@@ -206,6 +206,7 @@ from channel_clock import (
     normalize_stats as channel_clock_normalize_stats,
     parse_command as parse_channel_clock_command,
     profile_snapshot as channel_clock_profile_snapshot,
+    rename_service_message_ids as channel_clock_rename_service_ids,
     render_channel_title,
     render_template as channel_clock_render_template,
     resolve_settings as channel_clock_resolve,
@@ -7698,8 +7699,26 @@ async def clock_channel_edit(user_id: int, client, entry: dict,
                 and strip_clock_suffix(current) != base):
             external["title"] = current
             raise RuntimeError("external_title_change")
-        await client(functions.channels.EditTitleRequest(
+        updates = await client(functions.channels.EditTitleRequest(
             channel=entity, title=new_title))
+        # Telegram posts a «channel name changed» service message for
+        # every clock edit; delete it so the channel stays clean.
+        # Only the rename we just made (matching title) is removed,
+        # and a delete failure never breaks the clock itself.
+        service_ids = channel_clock_rename_service_ids(updates, new_title)
+        if not service_ids:
+            try:
+                recent = await client.get_messages(entity, limit=3)
+                service_ids = channel_clock_rename_service_ids(
+                    list(recent or []), new_title)
+            except Exception:
+                service_ids = []
+        if service_ids:
+            try:
+                await client.delete_messages(entity, service_ids)
+            except Exception as exc:
+                print(f"Channel clock rename-message delete failed: "
+                      f"{type(exc).__name__}: {exc}", flush=True)
 
     result = await channel_clock_apply_title(_edit, title)
     now_mono = time.monotonic()
