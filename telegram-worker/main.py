@@ -150,6 +150,12 @@ from delete_reply import (
     execute as delete_reply_execute,
     parse_command as parse_delete_reply_command,
 )
+from copy_reply import (
+    claim_copy_job, claim_due_copy_jobs, copy_message as copy_reply_copy,
+    enqueue_copy_job, error_text as copy_error_text,
+    init_copy_tables, is_copy_command, mark_copy_retry, mark_copy_sent,
+    parse_post_link,
+)
 from tag_members import (
     ADMINS as TAG_ADMINS,
     ALL as TAG_ALL,
@@ -6139,6 +6145,152 @@ async def handle_tag_command(event, customer_id: str, text: str) -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# Copy reply: reply «کپی» to a message or a post-link message. The copy
+# goes to Saved Messages and the command is deleted. Logic in copy_reply.py.
+# ---------------------------------------------------------------------------
+_copy_wakeup = asyncio.Event()
+_copy_seen: set[tuple[str,int,int]] = set()
+
+async def _copy_process_job(job):
+    customer_id=str(job["customer_id"])
+    client=clients.get(customer_id)
+    sent_id=0
+    try:
+        if client is None or not client.is_connected():
+            raise ConnectionError("client_disconnected")
+        link_url=str(job.get("link_url") or "")
+        if link_url:
+            parsed=parse_post_link(link_url)
+            if not parsed:
+                raise LookupError("copy_bad_link")
+            entity=await client.get_entity(parsed["chat"])
+            message=await client.get_messages(entity, ids=parsed["message_id"])
+        else:
+            entity=await client.get_entity(int(job["target_chat_id"]))
+            message=await client.get_messages(entity, ids=int(job["target_id"]))
+        if message is None:
+            raise LookupError("copy_unavailable")
+        sent_id=await copy_reply_copy(client, entity, message, chat=entity,
+                                      link_url=link_url)
+        await mark_copy_sent(db_pool, job, sent_id)
+        print({"type":"copy.sent","customer":customer_key(customer_id)}, flush=True)
+    except FloodWaitError as exc:
+        if sent_id:
+            await mark_copy_sent(db_pool, job, sent_id); return
+        delay=max(1,int(getattr(exc,"seconds",30) or 30))
+        await mark_copy_retry(db_pool, job, "flood_wait", delay)
+        _copy_wakeup.set()
+    except Exception as exc:
+        if sent_id:
+            await mark_copy_sent(db_pool, job, sent_id); return
+        permanent=isinstance(exc, LookupError)
+        delay=min(300, 2 ** min(int(job.get("attempts") or 1), 8))
+        status=await mark_copy_retry(db_pool, job, type(exc).__name__, delay,
+                                     max_attempts=1 if permanent else 5)
+        print({"type":"copy.failed","customer":customer_key(customer_id),
+               "error":type(exc).__name__,"status":status}, flush=True)
+        if status=="failed" and client is not None and client.is_connected():
+            try:
+                await client.send_message("me", copy_error_text(),
+                                          parse_mode="html", link_preview=False)
+            except Exception:
+                pass
+        else:
+            _copy_wakeup.set()
+
+async def copy_loop():
+    while True:
+        try:
+            if db_pool is not None:
+                rows=await claim_due_copy_jobs(db_pool, 10)
+                # Only run jobs whose account client is loaded.
+                ready=[r for r in rows if str(r["customer_id"]) in clients]
+                if ready:
+                    await asyncio.gather(*(_copy_process_job(r) for r in ready))
+                    continue
+                if rows:
+                    await asyncio.sleep(5); continue
+        except Exception as exc:
+            print(f"Copy loop error: {type(exc).__name__}", flush=True)
+        try:
+            await asyncio.wait_for(_copy_wakeup.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+        _copy_wakeup.clear()
+
+async def handle_copy_command(event, customer_id: str, text: str) -> bool:
+    if not getattr(event, "out", False) or not is_copy_command(text):
+        return False
+    sender_id=getattr(event, "sender_id", None)
+    if sender_id is not None and int(sender_id) != int(customer_id):
+        return False
+    message=getattr(event, "message", None)
+    reply_to=getattr(message, "reply_to", None)
+    target_id=int(getattr(reply_to, "reply_to_msg_id", 0) or
+                  getattr(message, "reply_to_msg_id", 0) or 0)
+    if not target_id:
+        return False
+    client=getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None:
+        return True
+    chat_id=int(getattr(event, "chat_id", 0) or 0)
+    command_id=int(getattr(message, "id", 0) or 0)
+    entity=getattr(event, "chat", None) or chat_id
+    # Delete the command first, for everyone, retry once.
+    for revoke in (True, False):
+        try:
+            await client.delete_messages(entity, [command_id], revoke=revoke)
+            break
+        except Exception:
+            continue
+    # Saved Messages: never duplicate a copy already there.
+    if chat_id == int(customer_id):
+        return True
+    target_chat_id=chat_id
+    reply_peer=getattr(reply_to, "reply_to_peer_id", None)
+    if reply_peer is not None:
+        try:
+            resolved=await client.get_entity(reply_peer)
+            rid=int(getattr(resolved, "id", 0) or 0)
+            if type(resolved).__name__ == "Channel":
+                target_chat_id=-1000000000000-rid
+            elif type(resolved).__name__ == "Chat":
+                target_chat_id=-rid
+            elif rid:
+                target_chat_id=rid
+        except Exception:
+            pass
+    # If the replied message is a post link, copy the linked post.
+    link_url=""
+    try:
+        target_msg=await client.get_messages(entity, ids=target_id)
+        parsed=parse_post_link(str(getattr(target_msg, "message", "") or ""))
+        if parsed:
+            link_url=parsed["url"]
+    except Exception:
+        pass
+    job={"customer_id":int(customer_id), "command_chat_id":chat_id,
+         "command_id":command_id, "target_chat_id":target_chat_id,
+         "target_id":target_id, "link_url":link_url or None}
+    key=(str(customer_id), chat_id, command_id)
+    if key in _copy_seen:
+        return True
+    _copy_seen.add(key)
+    try:
+        queued=await enqueue_copy_job(db_pool, job)
+    except Exception:
+        queued=True
+    if not queued:
+        return True
+    claimed=await claim_copy_job(db_pool, job)
+    if claimed is not None:
+        _spawn_callback_task(_copy_process_job(claimed))
+    else:
+        _copy_wakeup.set()
+    return True
+
+
 async def message_event(event, customer_id: str):
     # Private auto reply starts the instant the message lands and runs
     # concurrently: it must never wait behind timed-media handling.
@@ -6171,6 +6323,9 @@ async def message_event(event, customer_id: str):
     if timed_handled:
         return
     if not text:
+        return
+
+    if await handle_copy_command(event, customer_id, text):
         return
 
     if await handle_delete_reply_command(event, customer_id, text):
@@ -13553,6 +13708,14 @@ async def main():
                     f"{type(exc).__name__}: {exc}"
                 )
             try:
+                await init_copy_tables(db_pool)
+                print("Salf1 copy schema ready.")
+            except Exception as exc:
+                print(
+                    f"WARNING: copy feature unavailable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            try:
                 await init_private_auto_reply_tables(db_pool)
                 print("Salf1 private auto reply schema ready.")
             except Exception as exc:
@@ -13628,6 +13791,7 @@ async def main():
             tasks.append(asyncio.create_task(member_automation_outbox_loop()))
             tasks.append(asyncio.create_task(member_automation_reconcile_loop()))
             tasks.append(asyncio.create_task(timed_media_loop()))
+            tasks.append(asyncio.create_task(copy_loop()))
             tasks.append(asyncio.create_task(bot_presence_loop()))
             if call_presence_controller is not None:
                 tasks.append(asyncio.create_task(call_presence_controller.run_forever()))

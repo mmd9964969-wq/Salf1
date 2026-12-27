@@ -1,0 +1,390 @@
+"""«کپی» command for FarvahrSelf.
+
+Owner replies «کپی» to any message, or to a message containing a
+Telegram post link. A full copy goes to the owner's Saved Messages
+and the command message is deleted for everyone. Protected content
+is downloaded and re-sent. Nothing is sent to the source chat.
+"""
+from __future__ import annotations
+
+import html
+import os
+import re
+import shutil
+import tempfile
+from datetime import timezone
+from typing import Any
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+COMMAND = "کپی"
+_LINK_RE = re.compile(
+    r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>()\[\]{}|\"']+",
+    re.IGNORECASE,
+)
+
+
+def normalize_command(text: str) -> str:
+    value = str(text or "").strip().replace("\u200c", "").replace("\u0640", "")
+    value = value.replace("ي", "ی").replace("ك", "ک")
+    return " ".join(value.split())
+
+
+def is_copy_command(text: str) -> bool:
+    return normalize_command(text) == COMMAND
+
+
+def parse_post_link(text: str) -> dict[str, Any] | None:
+    """Parse a t.me post link to {chat, message_id, url} or None.
+
+    Supports t.me/<username>/<id> and t.me/c/<internal>/<id>, with
+    optional thread segment t.me/c/<internal>/<thread>/<id>.
+    """
+    match = _LINK_RE.search(str(text or ""))
+    if not match:
+        return None
+    raw = match.group(0).rstrip(".,;:!?؟،؛")
+    url = raw if raw.lower().startswith("http") else "https://" + raw
+    try:
+        parts = [p for p in urlparse(url).path.split("/") if p]
+    except Exception:
+        return None
+    if len(parts) < 2 or not parts[-1].isdigit():
+        return None
+    message_id = int(parts[-1])
+    if message_id <= 0:
+        return None
+    if parts[0].lower() == "c":
+        if len(parts) < 3 or not parts[1].isdigit():
+            return None
+        return {"chat": -1000000000000 - int(parts[1]),
+                "message_id": message_id, "url": url, "internal": True}
+    username = parts[0].lstrip("@")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", username):
+        return None
+    if username.lower() in {"joinchat", "addstickers", "addemoji", "share", "proxy", "socks"}:
+        return None
+    return {"chat": username, "message_id": message_id, "url": url,
+            "internal": False}
+
+
+def _attr(obj, key, default=None):
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def sender_html(sender) -> str:
+    username = str(_attr(sender, "username", "") or "").strip().lstrip("@")
+    if username:
+        return html.escape("@" + username)
+    first = str(_attr(sender, "first_name", "") or "").strip()
+    last = str(_attr(sender, "last_name", "") or "").strip()
+    title = str(_attr(sender, "title", "") or "").strip()
+    display = " ".join(p for p in (first, last) if p) or title
+    sender_id = _attr(sender, "id")
+    if not display:
+        display = str(sender_id or "فرستنده")
+    if sender_id and str(sender_id).isdigit() and int(sender_id) > 0:
+        return f'<a href="tg://user?id={int(sender_id)}">{html.escape(display)}</a>'
+    return html.escape(display)
+
+
+def chat_title(chat) -> str:
+    title = str(_attr(chat, "title", "") or "").strip()
+    if title:
+        return title
+    first = str(_attr(chat, "first_name", "") or "").strip()
+    last = str(_attr(chat, "last_name", "") or "").strip()
+    name = " ".join(p for p in (first, last) if p)
+    if name:
+        return name
+    username = str(_attr(chat, "username", "") or "").strip().lstrip("@")
+    return "@" + username if username else ""
+
+
+def message_time(message) -> str:
+    date = _attr(message, "date")
+    if date is None:
+        return ""
+    try:
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return date.astimezone(ZoneInfo("Asia/Tehran")).strftime("%H:%M")
+    except Exception:
+        return ""
+
+
+def build_metadata(*, chat=None, sender=None, message=None,
+                   link_url: str = "") -> str:
+    lines = ["کپی ذخیره شد."]
+    title = chat_title(chat)
+    if title:
+        lines.append(f"مبدأ | {html.escape(title)}")
+    if link_url:
+        lines.append(f"لینک پست | {html.escape(link_url)}")
+    elif sender is not None:
+        lines.append(f"فرستنده | {sender_html(sender)}")
+    when = message_time(message)
+    if when:
+        label = "زمان پست" if link_url else "زمان پیام"
+        lines.append(f"{label} | {when}")
+    return "\n".join(lines)
+
+
+def error_text() -> str:
+    return ("<b>کپی انجام نشد.</b>\n\n"
+            "پیام یا پست در دسترس نیست. نسخه‌ای ساخته نشد.")
+
+
+# --- durable queue -------------------------------------------------------
+
+async def init_copy_tables(pool) -> None:
+    if pool is None:
+        return
+    await pool.execute("""
+        create table if not exists salf1_copy_jobs (
+            customer_id bigint not null,
+            command_chat_id bigint not null,
+            command_id bigint not null,
+            target_chat_id bigint not null,
+            target_id bigint not null,
+            link_url text,
+            status text not null default 'pending'
+                check (status in ('pending','processing','sent','failed')),
+            attempts integer not null default 0,
+            next_attempt_at timestamptz not null default now(),
+            sent_message_id bigint,
+            last_error text,
+            created_at timestamptz not null default now(),
+            updated_at timestamptz not null default now(),
+            primary key (customer_id, command_chat_id, command_id)
+        );
+        create index if not exists idx_salf1_copy_due
+            on salf1_copy_jobs (status, next_attempt_at);
+    """)
+    await pool.execute(
+        "delete from salf1_copy_jobs where status in ('sent','failed') "
+        "and updated_at < now() - interval '30 days'")
+
+
+async def enqueue_copy_job(pool, job: dict) -> bool:
+    if pool is None:
+        return True
+    row = await pool.fetchval("""
+        insert into salf1_copy_jobs
+            (customer_id, command_chat_id, command_id, target_chat_id,
+             target_id, link_url)
+        values ($1,$2,$3,$4,$5,$6)
+        on conflict do nothing returning true
+    """, int(job["customer_id"]), int(job["command_chat_id"]),
+        int(job["command_id"]), int(job["target_chat_id"]),
+        int(job["target_id"]), job.get("link_url"))
+    return bool(row)
+
+
+async def claim_copy_job(pool, job: dict):
+    if pool is None:
+        return dict(job, attempts=1)
+    row = await pool.fetchrow("""
+        update salf1_copy_jobs
+        set status='processing', attempts=attempts+1, updated_at=now()
+        where customer_id=$1 and command_chat_id=$2 and command_id=$3
+          and (status='pending'
+               or (status='processing' and updated_at < now() - interval '3 minutes'))
+        returning *
+    """, int(job["customer_id"]), int(job["command_chat_id"]),
+        int(job["command_id"]))
+    return dict(row) if row else None
+
+
+async def claim_due_copy_jobs(pool, limit: int = 10) -> list[dict]:
+    if pool is None:
+        return []
+    rows = await pool.fetch("""
+        update salf1_copy_jobs j
+        set status='processing', attempts=j.attempts+1, updated_at=now()
+        where (j.customer_id, j.command_chat_id, j.command_id) in (
+            select customer_id, command_chat_id, command_id
+            from salf1_copy_jobs
+            where (status='pending' and next_attempt_at <= now())
+               or (status='processing' and updated_at < now() - interval '3 minutes')
+            order by next_attempt_at, created_at limit $1
+            for update skip locked)
+        returning j.*
+    """, int(limit))
+    return [dict(r) for r in rows]
+
+
+async def mark_copy_sent(pool, job: dict, sent_id: int) -> None:
+    if pool is None:
+        return
+    await pool.execute("""
+        update salf1_copy_jobs set status='sent', sent_message_id=$4,
+            last_error=null, updated_at=now()
+        where customer_id=$1 and command_chat_id=$2 and command_id=$3
+    """, int(job["customer_id"]), int(job["command_chat_id"]),
+        int(job["command_id"]), int(sent_id or 0) or None)
+
+
+async def mark_copy_retry(pool, job: dict, error: str, delay: int,
+                          max_attempts: int = 5) -> str:
+    if pool is None:
+        return "failed"
+    status = "failed" if int(job.get("attempts") or 0) >= max_attempts else "pending"
+    await pool.execute("""
+        update salf1_copy_jobs set status=$4, last_error=$5,
+            next_attempt_at=now() + ($6 * interval '1 second'), updated_at=now()
+        where customer_id=$1 and command_chat_id=$2 and command_id=$3
+          and status <> 'sent'
+    """, int(job["customer_id"]), int(job["command_chat_id"]),
+        int(job["command_id"]), status, str(error)[:500], max(1, int(delay)))
+    return status
+
+
+# --- copying -------------------------------------------------------------
+
+def _media_kind(message) -> str:
+    if _attr(message, "photo") is not None:
+        return "photo"
+    if _attr(message, "voice") is not None:
+        return "voice"
+    if _attr(message, "video_note") is not None:
+        return "video_note"
+    if _attr(message, "video") is not None:
+        return "video"
+    if _attr(message, "sticker") is not None:
+        return "sticker"
+    if _attr(message, "gif") is not None:
+        return "video"
+    if _attr(message, "audio") is not None:
+        return "audio"
+    if _attr(message, "document") is not None or _attr(message, "media") is not None:
+        return "document"
+    return "text"
+
+
+def _special_text(message) -> str | None:
+    poll = _attr(message, "poll")
+    if poll is not None:
+        question = str(_attr(_attr(poll, "poll", poll), "question", "") or "")
+        answers = []
+        for ans in _attr(_attr(poll, "poll", poll), "answers", None) or []:
+            text = _attr(ans, "text")
+            answers.append(str(_attr(text, "text", text) or ""))
+        lines = ["نظرسنجی.", question] + [a for a in answers if a]
+        return "\n".join(x for x in lines if x)
+    contact = _attr(message, "contact")
+    if contact is not None:
+        name = " ".join(p for p in (str(_attr(contact, "first_name", "") or ""),
+                                    str(_attr(contact, "last_name", "") or "")) if p)
+        phone = str(_attr(contact, "phone_number", "") or "")
+        return "\n".join(x for x in ("مخاطب.", name, phone) if x)
+    geo = _attr(message, "geo") or _attr(message, "venue")
+    if geo is not None:
+        point = _attr(geo, "geo", geo)
+        lat, lon = _attr(point, "lat"), _attr(point, "long")
+        title = str(_attr(geo, "title", "") or "")
+        address = str(_attr(geo, "address", "") or "")
+        lines = ["موقعیت.", title, address]
+        if lat is not None and lon is not None:
+            lines.append(f"{lat} | {lon}")
+        return "\n".join(x for x in lines if x)
+    if _attr(message, "action") is not None:
+        return None
+    return None
+
+
+async def _album_messages(client, entity, message) -> list:
+    grouped = _attr(message, "grouped_id")
+    if not grouped:
+        return [message]
+    mid = int(_attr(message, "id", 0) or 0)
+    try:
+        nearby = await client.get_messages(
+            entity, ids=list(range(max(1, mid - 10), mid + 11)))
+    except Exception:
+        return [message]
+    album = [m for m in (nearby or [])
+             if m is not None and _attr(m, "grouped_id") == grouped]
+    album.sort(key=lambda m: int(_attr(m, "id", 0) or 0))
+    return album or [message]
+
+
+async def copy_message(client, entity, message, *, chat=None,
+                       link_url: str = "") -> int:
+    """Copy one message (or its album) to Saved Messages. Returns sent id."""
+    messages = await _album_messages(client, entity, message)
+    sender = None
+    try:
+        sender = await message.get_sender()
+    except Exception:
+        sender = None
+    metadata = build_metadata(chat=chat or entity, sender=sender,
+                              message=message, link_url=link_url)
+    caption = str(_attr(message, "message", "") or "")
+    entities = _attr(message, "entities", None)
+
+    if len(messages) == 1 and _media_kind(message) == "text":
+        special = _special_text(message)
+        body = special if special is not None else caption
+        if not body.strip():
+            raise LookupError("copy_empty_message")
+        sent = await client.send_message(
+            "me", body, formatting_entities=entities if special is None else None,
+            link_preview=False)
+        await client.send_message("me", metadata, parse_mode="html",
+                                  link_preview=False)
+        return int(_attr(sent, "id", 0) or 0)
+
+    tmp_dir = tempfile.mkdtemp(prefix="salf1-copy-")
+    try:
+        files, kinds = [], []
+        for item in messages:
+            downloaded = await client.download_media(
+                item, file=os.path.join(tmp_dir, f"media{len(files)}"))
+            if not downloaded or not os.path.isfile(str(downloaded)):
+                raise LookupError("copy_download_failed")
+            files.append(str(downloaded))
+            kinds.append(_media_kind(item))
+        full_caption = (caption + "\n\n" + metadata).strip() if caption else metadata
+        caption_entities = entities if caption and len(full_caption) <= 1024 else None
+        use_caption = full_caption if len(full_caption) <= 1024 else caption[:1024]
+        options: dict[str, Any] = {"caption": use_caption, "link_preview": False}
+        if caption_entities:
+            # Entities offset into original caption; metadata appended after
+            # keeps offsets valid. HTML metadata would clash, so send plain.
+            options["formatting_entities"] = caption_entities
+            use_caption = caption + "\n\n" + re.sub(r"<[^>]+>", "", metadata)
+            options["caption"] = use_caption[:1024]
+        else:
+            options["parse_mode"] = "html"
+            if caption:
+                options["caption"] = html.escape(caption) + "\n\n" + metadata
+                if len(options["caption"]) > 1024:
+                    options["caption"] = metadata
+        if len(files) == 1:
+            if kinds[0] == "voice":
+                options["voice_note"] = True
+            elif kinds[0] == "video_note":
+                options["video_note"] = True
+            elif kinds[0] == "video":
+                options["supports_streaming"] = True
+            try:
+                sent = await client.send_file("me", files[0], **options)
+            except Exception:
+                sent = await client.send_file(
+                    "me", files[0], caption=metadata, parse_mode="html",
+                    force_document=True)
+        else:
+            sent = await client.send_file("me", files, **options)
+        first = sent[0] if isinstance(sent, (list, tuple)) and sent else sent
+        if caption and len(caption) + len(metadata) + 2 > 1024:
+            await client.send_message("me", caption,
+                                      formatting_entities=entities,
+                                      link_preview=False)
+        return int(_attr(first, "id", 0) or 0)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

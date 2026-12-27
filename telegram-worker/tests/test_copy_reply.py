@@ -1,0 +1,52 @@
+import asyncio, os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from copy_reply import is_copy_command, parse_post_link, build_metadata, copy_message
+
+def test_command():
+    assert is_copy_command("کپی")
+    assert is_copy_command(" كپي ")
+    assert not is_copy_command("کپی کن")
+    assert not is_copy_command("")
+
+def test_links():
+    assert parse_post_link("https://t.me/FarvahrBotGuide/15")["message_id"] == 15
+    assert parse_post_link("t.me/FarvahrBotGuide/15")["chat"] == "FarvahrBotGuide"
+    internal = parse_post_link("https://t.me/c/1234567890/42")
+    assert internal["chat"] == -1001234567890 and internal["message_id"] == 42
+    assert parse_post_link("https://t.me/c/123/7/42")["message_id"] == 42
+    assert parse_post_link("https://t.me/joinchat/abc") is None
+    assert parse_post_link("سلام") is None
+
+def test_metadata():
+    class S: username="ali"; id=1
+    class C: title="گروه تست"
+    text = build_metadata(chat=C(), sender=S())
+    assert "@ali" in text and "گروه تست" in text
+
+class FakeMsg:
+    id=5; message="سلام دنیا"; entities=None; media=None; photo=None
+    voice=None; video_note=None; video=None; sticker=None; gif=None
+    audio=None; document=None; poll=None; contact=None; geo=None
+    venue=None; action=None; grouped_id=None; date=None
+    async def get_sender(self):
+        class S: username="ali"; id=1
+        return S()
+
+class FakeClient:
+    def __init__(self): self.sent=[]
+    async def send_message(self, entity, text, **kw):
+        self.sent.append((entity, text, kw))
+        class M: id=99
+        return M()
+
+def test_copy_text():
+    client=FakeClient()
+    class C: title="گروه"
+    sent=asyncio.run(copy_message(client, C(), FakeMsg(), chat=C()))
+    assert sent==99
+    assert client.sent[0][1]=="سلام دنیا"
+    assert "کپی ذخیره شد" in client.sent[1][1]
+
+if __name__=="__main__":
+    test_command(); test_links(); test_metadata(); test_copy_text()
+    print("copy_reply tests passed")
