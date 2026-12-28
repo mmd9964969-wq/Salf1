@@ -6627,7 +6627,7 @@ async def handle_profile_posts_command(event, customer_id: str, text: str) -> bo
 
 
 async def profile_posts_startup_loop():
-    """Run the authorised one-off reorder once the owner session is live."""
+    """Run the authorised reorder, retrying after Telegram story flood."""
 
     owner_id = next(iter(BUILTIN_OWNER_USER_IDS))
     while True:
@@ -6635,27 +6635,46 @@ async def profile_posts_startup_loop():
         if client is not None and client.is_connected():
             break
         await asyncio.sleep(10)
-    result = await reorder_profile_posts(
-        client,
-        owner_id=owner_id,
-        pool=db_pool,
-        force=False,
-    )
-    print(
-        {
-            "type": "profile_posts.reorder",
-            "customer": customer_key(str(owner_id)),
-            "status": result.get("status"),
-            "error": result.get("error"),
-        },
-        flush=True,
-    )
-    if result.get("status") in {"reuploaded", "already_correct", "failed"}:
-        try:
-            await client.send_message("me", _profile_posts_result_text(result))
-        except Exception:
-            pass
 
+    while True:
+        result = await reorder_profile_posts(
+            client,
+            owner_id=owner_id,
+            pool=db_pool,
+            force=True,
+        )
+        print(
+            {
+                "type": "profile_posts.reorder",
+                "customer": customer_key(str(owner_id)),
+                "status": result.get("status"),
+                "error": result.get("error"),
+            },
+            flush=True,
+        )
+        error = str(result.get("error") or "")
+        if "STORY_SEND_FLOOD_WEEKLY_" in error:
+            try:
+                retry_at = int(error.rsplit("_", 1)[-1].split()[0])
+            except Exception:
+                retry_at = 0
+            remaining = retry_at - int(time.time()) + 60
+            if remaining > 0:
+                await asyncio.sleep(min(remaining, 3600))
+                continue
+        if result.get("status") in {
+            "reuploaded",
+            "restored",
+            "restored_and_reuploaded",
+            "already_correct",
+            "partial_flood",
+            "failed",
+        }:
+            try:
+                await client.send_message("me", _profile_posts_result_text(result))
+            except Exception:
+                pass
+        return
 
 async def message_event(event, customer_id: str):
     # Private auto reply starts the instant the message lands and runs

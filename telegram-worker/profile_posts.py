@@ -441,6 +441,18 @@ async def reorder_profile_posts(
                 await _finish(pool, "done", result)
                 return result
 
+            print(
+                {
+                    "type": "profile_posts.diagnostic",
+                    "pinned_count": len(pinned),
+                    "archive_count": len(archived),
+                    "source_parts": sorted(sources),
+                    "existing_parts": sorted(
+                        part for part, source in sources.items() if source.story_id
+                    ),
+                },
+                flush=True,
+            )
             existing_ids = {
                 part: source.story_id
                 for part, source in sources.items()
@@ -578,7 +590,7 @@ async def reorder_profile_posts(
                 "story_ids": display_ids,
                 "error": flood_error,
             }
-            await _finish(pool, "done", result)
+            await _finish(pool, "failed" if status == "partial_flood" else "done", result)
             return result
         except Exception as exc:
             detail = {"ok": False, "status": "failed", "error": str(exc)[:200]}
