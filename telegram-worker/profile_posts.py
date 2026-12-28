@@ -24,7 +24,7 @@ from telethon import functions
 from telethon.tl import types as tl_types
 
 
-JOB_KEY = "red-spiral-eye-profile-triptych-v1"
+JOB_KEY = "red-spiral-eye-profile-triptych-v2"
 COMMANDS = {
     "مرتب‌سازی پست پروفایل",
     "مرتب سازی پست پروفایل",
@@ -131,6 +131,69 @@ async def _download_story_photo(client: Any, story: Any) -> bytes | None:
     if isinstance(data, (bytes, bytearray)) and data:
         return bytes(data)
     return None
+
+
+async def _find_message_photo_sources(
+    client: Any,
+    *,
+    missing: set[int],
+    template_story: Any = None,
+) -> dict[int, SourceStory]:
+    """Find a missing part sent as a photo/document to Saved Messages/bot.
+
+    This is only a fallback for a part that was never posted to the profile
+    or archive.  The image still has to match the exact triptych hash.
+    """
+
+    found: dict[int, SourceStory] = {}
+    if not missing:
+        return found
+    for entity_name in ("me", "@FarvahrSelfBot"):
+        if not missing:
+            break
+        try:
+            messages = await client.get_messages(entity_name, limit=50)
+        except Exception:
+            continue
+        for message in messages or []:
+            if not missing:
+                break
+            media = getattr(message, "media", None)
+            document = getattr(message, "document", None)
+            mime_type = str(getattr(document, "mime_type", "") or "")
+            if media is None or (document is not None and not mime_type.startswith("image/")):
+                continue
+            try:
+                data = await client.download_media(message, file=bytes)
+            except Exception:
+                continue
+            if not isinstance(data, (bytes, bytearray)) or not data:
+                continue
+            part = classify_image(bytes(data))
+            if part in missing and part not in found:
+                story = template_story
+                if story is None:
+                    story = type(
+                        "PublicStoryTemplate",
+                        (),
+                        {
+                            "caption": None,
+                            "entities": None,
+                            "media_areas": None,
+                            "albums": None,
+                            "music": None,
+                            "noforwards": None,
+                            "privacy": [],
+                            "public": True,
+                            "contacts": False,
+                            "close_friends": False,
+                        },
+                    )()
+                found[part] = SourceStory(
+                    part=part, story=story, data=bytes(data), pinned=False
+                )
+                missing.remove(part)
+    return found
 
 
 async def _input_users(client: Any, user_ids: Iterable[int]):
@@ -329,6 +392,17 @@ async def reorder_profile_posts(
                     sources[part] = SourceStory(
                         part=part, story=story, data=data, pinned=False
                     )
+
+            missing_parts = {part for part in DISPLAY_ORDER if part not in sources}
+            if missing_parts:
+                template = next(iter(pinned_parts.values()), None)
+                sources.update(
+                    await _find_message_photo_sources(
+                        client,
+                        missing=set(missing_parts),
+                        template_story=template.story if template else None,
+                    )
+                )
 
             missing = [part for part in DISPLAY_ORDER if part not in sources]
             if missing:

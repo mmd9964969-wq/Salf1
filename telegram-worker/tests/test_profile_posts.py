@@ -58,10 +58,10 @@ class FakeStory:
 
 class FakeClient:
     def __init__(self):
-        # Current profile: eye (2) newest/left, right smoke (3) older/right.
-        # Left smoke (1) is only in the archive.
-        self.pinned = [FakeStory(20, 2), FakeStory(10, 3)]
-        self.archive = [FakeStory(5, 1, pinned=False)]
+        # Current profile: eye (2) newest/left, left smoke (1) older/right.
+        # Right smoke (3) was never posted; it arrives as a document message.
+        self.pinned = [FakeStory(20, 2), FakeStory(10, 1)]
+        self.archive = []
         self.pinned_to_top = []
         self.next_id = 100
         self.uploaded_parts = []
@@ -73,7 +73,20 @@ class FakeClient:
     async def get_input_entity(self, value):
         return value
 
+    async def get_messages(self, entity, limit=None):
+        if entity != "@FarvahrSelfBot":
+            return []
+        return [
+            SimpleNamespace(
+                media=object(),
+                document=SimpleNamespace(mime_type="image/jpeg"),
+                data=image_bytes(3),
+            )
+        ]
+
     async def download_media(self, media, file=None):
+        if getattr(media, "data", None):
+            return media.data
         for story in self.pinned + self.archive:
             if story.media is media:
                 return image_bytes(story.part)
