@@ -24,7 +24,7 @@ from telethon import functions
 from telethon.tl import types as tl_types
 
 
-JOB_KEY = "red-spiral-eye-profile-triptych-v3"
+JOB_KEY = "red-spiral-eye-profile-triptych-v4"
 COMMANDS = {
     "مرتب‌سازی پست پروفایل",
     "مرتب سازی پست پروفایل",
@@ -93,6 +93,7 @@ class SourceStory:
     story: Any
     data: bytes
     pinned: bool
+    story_id: int = 0
 
 
 async def _fetch_stories(client: Any, peer: Any, *, archive: bool, limit: int):
@@ -361,7 +362,7 @@ async def reorder_profile_posts(
             pinned, pinned_to_top = await _fetch_stories(
                 client, peer, archive=False, limit=100
             )
-            archived, _ = await _fetch_stories(client, peer, archive=True, limit=30)
+            archived, _ = await _fetch_stories(client, peer, archive=True, limit=300)
 
             pinned_parts: dict[int, SourceStory] = {}
             unrelated_pinned: list[int] = []
@@ -374,7 +375,7 @@ async def reorder_profile_posts(
                 if part is None:
                     unrelated_pinned.append(int(getattr(story, "id", 0) or 0))
                     continue
-                source = SourceStory(part=part, story=story, data=data, pinned=True)
+                source = SourceStory(part=part, story=story, data=data, pinned=True, story_id=int(getattr(story, "id", 0) or 0))
                 pinned_parts.setdefault(part, source)
                 sources.setdefault(part, source)
 
@@ -390,7 +391,11 @@ async def reorder_profile_posts(
                 part = classify_image(data) if data else None
                 if part is not None and part not in sources:
                     sources[part] = SourceStory(
-                        part=part, story=story, data=data, pinned=False
+                        part=part,
+                        story=story,
+                        data=data,
+                        pinned=False,
+                        story_id=int(getattr(story, "id", 0) or 0),
                     )
 
             missing_parts = {part for part in DISPLAY_ORDER if part not in sources}
@@ -436,10 +441,27 @@ async def reorder_profile_posts(
                 await _finish(pool, "done", result)
                 return result
 
-            can_send = await client(functions.stories.CanSendStoryRequest(peer=peer))
-            count_remains = int(getattr(can_send, "count_remains", 0) or 0)
-            if count_remains < 3:
-                raise RuntimeError(f"story_limit:{count_remains}")
+            existing_ids = {
+                part: source.story_id
+                for part, source in sources.items()
+                if source.story_id
+            }
+            uploads_needed = [
+                part for part in UPLOAD_ORDER if part not in existing_ids
+            ]
+            flood_error = None
+            if uploads_needed:
+                try:
+                    can_send = await client(
+                        functions.stories.CanSendStoryRequest(peer=peer)
+                    )
+                    count_remains = int(getattr(can_send, "count_remains", 0) or 0)
+                    if count_remains < len(uploads_needed):
+                        flood_error = f"story_limit:{count_remains}"
+                except Exception as exc:
+                    flood_error = str(exc)[:200]
+                if flood_error and not existing_ids:
+                    raise RuntimeError(flood_error)
 
             # Archive = remove from profile.  The stories themselves are not
             # deleted; expired copies remain in the story archive.
@@ -451,9 +473,20 @@ async def reorder_profile_posts(
                 )
 
             uploaded: dict[int, int] = {}
+            restored: dict[int, int] = {}
             try:
                 for part in UPLOAD_ORDER:
                     source = sources[part]
+                    if source.story_id:
+                        await client(
+                            functions.stories.TogglePinnedRequest(
+                                peer=peer, id=[source.story_id], pinned=True
+                            )
+                        )
+                        restored[part] = source.story_id
+                        continue
+                    if flood_error:
+                        continue
                     uploaded_file = await client.upload_file(
                         source.data,
                         file_name=f"red-spiral-eye-part-{part}.jpg",
@@ -508,25 +541,42 @@ async def reorder_profile_posts(
                         pass
                 raise
 
-            display_ids = [uploaded[part] for part in DISPLAY_ORDER]
-            await client(
-                functions.stories.TogglePinnedToTopRequest(peer=peer, id=display_ids)
-            )
+            available = {**restored, **uploaded}
+            display_parts = [part for part in DISPLAY_ORDER if part in available]
+            display_ids = [available[part] for part in display_parts]
+            if display_ids:
+                await client(
+                    functions.stories.TogglePinnedToTopRequest(
+                        peer=peer, id=display_ids
+                    )
+                )
 
             verified, verified_top = await _fetch_stories(
                 client, peer, archive=False, limit=10
             )
             verified_ids = [int(getattr(story, "id", 0) or 0) for story in verified]
-            if verified_ids[:3] != display_ids or verified_top[:3] != display_ids:
+            if (
+                verified_ids[: len(display_ids)] != display_ids
+                or verified_top[: len(display_ids)] != display_ids
+            ):
                 raise RuntimeError("profile_order_verification_failed")
 
+            if flood_error and len(display_parts) < 3:
+                status = "partial_flood"
+            elif uploaded and restored:
+                status = "restored_and_reuploaded"
+            elif uploaded:
+                status = "reuploaded"
+            else:
+                status = "restored"
             result = {
-                "ok": True,
-                "status": "reuploaded",
+                "ok": status != "partial_flood",
+                "status": status,
                 "archived_story_ids": current_ids,
-                "upload_order": list(UPLOAD_ORDER),
-                "display_order": list(DISPLAY_ORDER),
+                "upload_order": [part for part in UPLOAD_ORDER if part in uploaded],
+                "display_order": display_parts,
                 "story_ids": display_ids,
+                "error": flood_error,
             }
             await _finish(pool, "done", result)
             return result

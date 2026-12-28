@@ -6547,10 +6547,15 @@ async def download_media_page(user_id: int):
 
 
 def _profile_posts_result_text(result: dict) -> str:
-    if result.get("status") == "reuploaded":
+    if result.get("status") in {"reuploaded", "restored", "restored_and_reuploaded"}:
         return (
-            "پست‌های پروفایل بایگانی و با ترتیب درست دوباره آپلود شدند.\n"
+            "پست‌های پروفایل بایگانی و با ترتیب درست دوباره روی پروفایل قرار گرفتند.\n"
             "ترتیب نمایش: 1 - 2 - 3"
+        )
+    if result.get("status") == "partial_flood":
+        return (
+            "بخش‌های موجود پست پروفایل با ترتیب درست برگشتند. "
+            "بخش باقی‌مانده به دلیل محدودیت هفتگی استوری تلگرام فعلاً آپلود نشد."
         )
     if result.get("status") == "already_correct":
         return "ترتیب پست‌های پروفایل درست بود و تغییری داده نشد.\nترتیب نمایش: 1 - 2 - 3"

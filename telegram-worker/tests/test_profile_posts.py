@@ -158,9 +158,9 @@ class ProfilePostsTests(unittest.TestCase):
             )
         )
         self.assertTrue(result["ok"], result)
-        self.assertEqual(result["status"], "reuploaded")
+        self.assertEqual(result["status"], "restored_and_reuploaded")
         self.assertEqual(client.archived_ids, [20, 10])
-        self.assertEqual(client.uploaded_parts, [3, 2, 1])
+        self.assertEqual(client.uploaded_parts, [3])
         self.assertEqual([story.part for story in client.pinned], [1, 2, 3])
         self.assertEqual(client.pinned_to_top, result["story_ids"])
 
