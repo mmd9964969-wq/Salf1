@@ -165,6 +165,9 @@ from media_download import (
     is_permanent_error as download_is_permanent,
     mark_download_retry, mark_download_sent, parse_download_command,
 )
+from video_note import (
+    is_video_note_command, message_is_video, send_video_note,
+)
 from tag_members import (
     ADMINS as TAG_ADMINS,
     ALL as TAG_ALL,
@@ -3043,6 +3046,7 @@ PANEL_CALLBACKS = {
     "tr_delete_confirm", "tr_send_saved", "tr_refresh",
     "delete_reply",
     "tag_members",
+    "video_note",
     "panel_account",
     "panel_self",
     "panel_automation",
@@ -6546,6 +6550,92 @@ async def download_media_page(user_id: int):
 """
 
 
+# ---------------------------------------------------------------------------
+# Video note: reply «ویدیو گرد» on a video and the self re-sends it in
+# the same chat as a round video note. Command deleted, error only in
+# Saved Messages. Logic in video_note.py.
+# ---------------------------------------------------------------------------
+def video_note_view() -> str:
+    return f"""<b>Sᴀʟғ1 · ویدیو گرد</b>
+
+{RICH_DIVIDER}
+
+◈ وضعیت قابلیت
+
+وضعیت : 【 آماده 】
+مقصد : 【 همان گفتگو 】
+حداکثر مدت : 【 60 ثانیه 】
+
+{RICH_DIVIDER}
+
+◈ راهنمای دستور
+
+روی ویدیو ریپلای کنید و بنویسید «ویدیو گرد». پیام دستور حذف می‌شود و همان ویدیو به صورت پیام ویدیویی گرد در همان گفتگو ارسال می‌شود.
+
+ویدیو از وسط به صورت مربع بریده می‌شود. اگر ویدیو بلندتر از 60 ثانیه باشد فقط 60 ثانیه اول ارسال می‌شود.
+
+{RICH_DIVIDER}
+
+{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
+"""
+
+
+async def handle_video_note_command(event, customer_id: str, text: str) -> bool:
+    if not getattr(event, "out", False) or not is_video_note_command(text):
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    if sender_id is not None and int(sender_id) != int(customer_id):
+        return False
+    message = getattr(event, "message", None)
+    reply_to = getattr(message, "reply_to", None)
+    target_id = int(getattr(reply_to, "reply_to_msg_id", 0) or
+                    getattr(message, "reply_to_msg_id", 0) or 0)
+    if not target_id:
+        # No reply: leave the words untouched in normal conversation.
+        return False
+    client = getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None:
+        return True
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    command_id = int(getattr(message, "id", 0) or 0)
+    entity = getattr(event, "chat", None) or chat_id
+
+    async def _delete_command():
+        if not await delete_command_message(client, event, chat_id, command_id):
+            print({"type": "video_note.delete_failed",
+                   "customer": customer_key(customer_id)}, flush=True)
+
+    _spawn_callback_task(_delete_command())
+
+    async def _run():
+        try:
+            target = await client.get_messages(entity, ids=target_id)
+            if isinstance(target, (list, tuple)):
+                target = target[0] if target else None
+            if target is None or not message_is_video(target):
+                raise LookupError("video_note_not_video")
+            sent_id = await send_video_note(
+                client, entity, target, reply_to=target_id)
+            print({"type": "video_note.sent",
+                   "customer": customer_key(customer_id),
+                   "message_id": sent_id}, flush=True)
+        except Exception as exc:
+            print({"type": "video_note.failed",
+                   "customer": customer_key(customer_id),
+                   "error": type(exc).__name__}, flush=True)
+            try:
+                await client.send_message(
+                    "me",
+                    "ویدیو گرد انجام نشد. روی یک ویدیو ریپلای کنید و "
+                    "بنویسید «ویدیو گرد».",
+                    parse_mode="html", link_preview=False)
+            except Exception:
+                pass
+
+    _spawn_callback_task(_run())
+    return True
+
+
 def _profile_posts_result_text(result: dict) -> str:
     if result.get("status") in {"reuploaded", "restored", "restored_and_reuploaded"}:
         return (
@@ -6714,6 +6804,9 @@ async def message_event(event, customer_id: str):
         return
 
     if await handle_download_command(event, customer_id, text):
+        return
+
+    if await handle_video_note_command(event, customer_id, text):
         return
 
     if await handle_copy_command(event, customer_id, text):
@@ -11703,6 +11796,7 @@ async def self_features_text(user_id: int):
 حذف پیام : 【 آماده 】
 تگ اعضا : 【 آماده 】
 دانلود رسانه : 【 آماده 】
+ویدیو گرد : 【 آماده 】
 قابلیت‌های فعال : 【 {active_count} 】
 
 {RICH_DIVIDER}
@@ -11745,7 +11839,8 @@ async def self_features_text(user_id: int):
 {rich_button_row(rich_button("› خوشامدگویی و تعامل اعضا", "member_automation", "success"))}
 {rich_button_row(rich_button("› انیمیشن", "anim", "success"), rich_button("› ترجمه", "tr_main", "success"))}
 {rich_button_row(rich_button("› حذف پیام", "delete_reply", "success"), rich_button("› تگ اعضا", "tag_members", "success"))}
-{rich_button_row(rich_button("› دانلود رسانه", "download_media", "success"), rich_button("› حضور پایدار در کال", "call_presence"))}
+{rich_button_row(rich_button("› دانلود رسانه", "download_media", "success"), rich_button("› ویدیو گرد", "video_note", "success"))}
+{rich_button_row(rich_button("› حضور پایدار در کال", "call_presence"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
 
@@ -13432,6 +13527,10 @@ async def process_callback(callback_query: dict):
 
     if data == "download_media":
         await bot_edit(chat_id, message_id, await download_media_page(user_id))
+        return
+
+    if data == "video_note":
+        await bot_edit(chat_id, message_id, video_note_view())
         return
 
     if data in {"member_automation", "ma_groups"}:
