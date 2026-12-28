@@ -175,6 +175,10 @@ from tag_members import (
     parse_command as parse_tag_command,
     select_members as tag_select_members,
 )
+from profile_posts import (
+    parse_command as parse_profile_posts_command,
+    reorder_profile_posts,
+)
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
@@ -6542,6 +6546,112 @@ async def download_media_page(user_id: int):
 """
 
 
+def _profile_posts_result_text(result: dict) -> str:
+    if result.get("status") == "reuploaded":
+        return (
+            "پست‌های پروفایل بایگانی و با ترتیب درست دوباره آپلود شدند.\n"
+            "ترتیب نمایش: 1 - 2 - 3"
+        )
+    if result.get("status") == "already_correct":
+        return "ترتیب پست‌های پروفایل درست بود و تغییری داده نشد.\nترتیب نمایش: 1 - 2 - 3"
+    if result.get("status") == "already_done_or_running":
+        return "مرتب‌سازی پست‌های پروفایل قبلاً انجام شده یا در حال انجام است."
+    error = str(result.get("error") or "unknown")
+    if error.startswith("missing_triptych_parts"):
+        return (
+            "مرتب‌سازی انجام نشد؛ هر سه بخش ست در پست‌های پروفایل یا بایگانی پیدا نشد. "
+            "هیچ پستی بایگانی نشد."
+        )
+    if error == "unrelated_pinned_profile_posts":
+        return (
+            "مرتب‌سازی انجام نشد؛ یک پست دیگر هم روی پروفایل هست. "
+            "برای اینکه چیزی اشتباه بایگانی نشود، هیچ تغییری داده نشد."
+        )
+    if error.startswith("story_limit"):
+        return (
+            "مرتب‌سازی انجام نشد؛ ظرفیت استوری فعال تلگرام برای آپلود دوباره کافی نیست. "
+            "هیچ پستی بایگانی نشد."
+        )
+    return "مرتب‌سازی پست‌های پروفایل انجام نشد و نتیجه در لاگ سلف ثبت شد."
+
+
+async def handle_profile_posts_command(event, customer_id: str, text: str) -> bool:
+    if not parse_profile_posts_command(text):
+        return False
+    if not getattr(event, "out", False):
+        return False
+    if int(customer_id) not in BUILTIN_OWNER_USER_IDS:
+        return False
+    # Saved Messages only: this changes the owner's own profile posts.
+    if int(getattr(event, "chat_id", 0) or 0) != int(customer_id):
+        return False
+    client = getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None:
+        return True
+
+    async def _run():
+        try:
+            await event.message.edit("در حال مرتب‌سازی پست‌های پروفایل...")
+        except Exception:
+            pass
+        result = await reorder_profile_posts(
+            client,
+            owner_id=int(customer_id),
+            pool=db_pool,
+            force=True,
+        )
+        print(
+            {
+                "type": "profile_posts.reorder",
+                "customer": customer_key(customer_id),
+                "status": result.get("status"),
+                "error": result.get("error"),
+            },
+            flush=True,
+        )
+        try:
+            await event.message.edit(_profile_posts_result_text(result))
+        except Exception:
+            try:
+                await client.send_message("me", _profile_posts_result_text(result))
+            except Exception:
+                pass
+
+    _spawn_callback_task(_run())
+    return True
+
+
+async def profile_posts_startup_loop():
+    """Run the authorised one-off reorder once the owner session is live."""
+
+    owner_id = next(iter(BUILTIN_OWNER_USER_IDS))
+    while True:
+        client = clients.get(str(owner_id))
+        if client is not None and client.is_connected():
+            break
+        await asyncio.sleep(10)
+    result = await reorder_profile_posts(
+        client,
+        owner_id=owner_id,
+        pool=db_pool,
+        force=False,
+    )
+    print(
+        {
+            "type": "profile_posts.reorder",
+            "customer": customer_key(str(owner_id)),
+            "status": result.get("status"),
+            "error": result.get("error"),
+        },
+        flush=True,
+    )
+    if result.get("status") in {"reuploaded", "already_correct", "failed"}:
+        try:
+            await client.send_message("me", _profile_posts_result_text(result))
+        except Exception:
+            pass
+
+
 async def message_event(event, customer_id: str):
     # Private auto reply starts the instant the message lands and runs
     # concurrently: it must never wait behind timed-media handling.
@@ -6574,6 +6684,9 @@ async def message_event(event, customer_id: str):
     if timed_handled:
         return
     if not text:
+        return
+
+    if await handle_profile_posts_command(event, customer_id, text):
         return
 
     if await handle_download_command(event, customer_id, text):
@@ -15617,6 +15730,7 @@ async def main():
             tasks.append(asyncio.create_task(clock_loop()))
             tasks.append(asyncio.create_task(presence_loop()))
             tasks.append(asyncio.create_task(session_supervisor_loop()))
+            tasks.append(asyncio.create_task(profile_posts_startup_loop()))
             tasks.append(asyncio.create_task(member_automation_outbox_loop()))
             tasks.append(asyncio.create_task(member_automation_reconcile_loop()))
             tasks.append(asyncio.create_task(timed_media_loop()))
