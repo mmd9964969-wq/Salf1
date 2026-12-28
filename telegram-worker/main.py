@@ -168,6 +168,7 @@ from media_download import (
 from video_note import (
     is_video_note_command, message_is_video, send_video_note,
 )
+from confirm_command import is_confirm_command
 from tag_members import (
     ADMINS as TAG_ADMINS,
     ALL as TAG_ALL,
@@ -6325,8 +6326,11 @@ async def copy_loop():
         _copy_wakeup.clear()
 
 async def handle_copy_command(event, customer_id: str, text: str) -> bool:
+    # «تأیید» as a reply silently confirms that exact item: same copy
+    # to Saved Messages, command deleted, nothing sent into the chat.
     direct_link=parse_copy_link_command(text)
-    if not getattr(event, "out", False) or not (is_copy_command(text) or direct_link):
+    if not getattr(event, "out", False) or not (
+            is_copy_command(text) or is_confirm_command(text) or direct_link):
         return False
     sender_id=getattr(event, "sender_id", None)
     if sender_id is not None and int(sender_id) != int(customer_id):
