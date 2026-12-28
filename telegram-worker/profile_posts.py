@@ -24,7 +24,7 @@ from telethon import functions
 from telethon.tl import types as tl_types
 
 
-JOB_KEY = "red-spiral-eye-profile-triptych-v2"
+JOB_KEY = "red-spiral-eye-profile-triptych-v3"
 COMMANDS = {
     "مرتب‌سازی پست پروفایل",
     "مرتب سازی پست پروفایل",
