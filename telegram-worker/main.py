@@ -173,7 +173,8 @@ from pinned_tag import (
     CAMPAIGN_COMPLETED, CAMPAIGN_OFF, CAMPAIGN_PAUSED_ERROR,
     CAMPAIGN_RUNNING, CAMPAIGN_STOPPED, CAMPAIGN_WAITING_ONLINE,
     MIN_INTERVAL_SECONDS, WAITING_RECHECK_SECONDS,
-    cancel_pending_campaign_tags, enqueue_pinned_tag,
+    cancel_pending_campaign_tags, cancel_superseded_pending_tags,
+    enqueue_pinned_tag,
     estimated_duration_seconds, get_pinned_tag_settings,
     init_pinned_tag_tables, is_configured as pinned_tag_is_configured,
     link_matches_group, next_due_at as pinned_tag_next_due_at,
@@ -11255,7 +11256,9 @@ async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
         _client, _entity, title = await member_automation_resolve_group(
             user_id, chat_id)
         settings = await get_pinned_tag_settings(db_pool, user_id, chat_id)
-        pending = await pinned_tag_pending_counts(db_pool, user_id, chat_id)
+        pending = await pinned_tag_pending_counts(
+            db_pool, user_id, chat_id,
+            int(settings.get("target_message_id") or 0))
     except Exception as exc:
         return (
             "<b>Sᴀʟғ1 · تگ پیام پین‌شده</b>\n\n"
@@ -11300,7 +11303,8 @@ async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
         f"<code>{html.escape(str(settings.get('tag_text') or 'تنظیم نشده')[:260])}</code>",
         "",
         "هر تگ به صورت ریپلای روی همان پیام پین‌شده ارسال می‌شود.",
-        "در کمپین فقط عضو آنلاین یا عضوی که در 5 دقیقه اخیر در گروه فعال بوده انتخاب می‌شود؛ عضو خوابیده و آفلاین تگ نمی‌شود و کسی دوبار تگ نمی‌شود.",
+        "در کمپین فقط عضو آنلاین یا عضوی که در 5 دقیقه اخیر در گروه فعال بوده انتخاب می‌شود؛ عضو خوابیده و آفلاین تگ نمی‌شود.",
+        "روی همین پیام پین‌شده کسی دوبار تگ نمی‌شود. اگر لینک پیام پین‌شده جدید بگذارید، اعضایی که روی پین قبلی تگ شده‌اند برای پین جدید دوباره قابل تگ‌اند.",
         "تازه‌واردها جدا از تعداد کمپین‌اند و تا وقتی فعال باشند، هر عضو تازه تگ می‌شود.",
         "عضو تازه اول خوشامد می‌گیرد و بعد با همین صف روی پیام پین‌شده تگ می‌شود؛ یادآوری پین قبلی همزمان ارسال نمی‌شود.",
         "فاصله کمتر از 2 دقیقه قبول نمی‌شود تا اسپم نشود.",
@@ -11367,6 +11371,7 @@ async def pinned_tag_confirm_view(user_id: int, chat_id: int):
         f"<code>{html.escape(str(settings.get('tag_text') or '')[:500])}</code>",
         "",
         "هر تگ ریپلای روی پیام پین‌شده است و فقط عضو آنلاین یا فعال در 5 دقیقه اخیر انتخاب می‌شود.",
+        "روی همین پین کسی دوبار تگ نمی‌شود؛ با گذاشتن پین جدید، تگ‌شده‌های پین قبلی دوباره قابل تگ‌اند.",
         "اگر عضو آنلاین یا فعال تازه‌ای نباشد، کار منتظر می‌ماند و سراغ آفلاین‌ها نمی‌رود.",
     ]
     buttons = [
@@ -11426,14 +11431,28 @@ async def _pinned_tag_process_one() -> bool:
         where status='processing'
           and updated_at < now() - interval '5 minutes'
     """)
+    # Pending tags belong to the pin they were queued for.  If the owner
+    # changed the link, supersede old-target rows instead of replying to
+    # the new pin with an old queue entry.
+    await db_pool.execute("""
+        update salf1_pinned_tag_deliveries d
+        set status='cancelled', last_error='pinned_target_changed',
+            updated_at=now()
+        from salf1_pinned_tag_settings s
+        where s.customer_id=d.customer_id and s.chat_id=d.chat_id
+          and d.status='pending'
+          and d.target_message_id <> s.target_message_id
+    """)
     row = await db_pool.fetchrow("""
-        select d.*, s.link, s.target_message_id, s.tag_text,
-               s.interval_seconds, s.campaign_status, s.tagged_count,
-               s.target_count, s.new_joiner_enabled
+        select d.*, s.link, s.target_message_id as current_target_message_id,
+               s.tag_text, s.interval_seconds, s.campaign_status,
+               s.tagged_count, s.target_count, s.new_joiner_enabled
         from salf1_pinned_tag_deliveries d
         join salf1_pinned_tag_settings s
           on s.customer_id=d.customer_id and s.chat_id=d.chat_id
         where d.status='pending' and d.next_attempt_at <= now()
+          and d.target_message_id = s.target_message_id
+          and d.target_message_id > 0
           and (s.next_attempt_at is null or s.next_attempt_at <= now())
           and s.link <> '' and s.tag_text <> ''
           and s.target_message_id > 0
@@ -11465,6 +11484,20 @@ async def _pinned_tag_process_one() -> bool:
         returning id
     """, int(row["id"]))
     if not claimed:
+        return True
+    current_target = await db_pool.fetchval("""
+        select target_message_id from salf1_pinned_tag_settings
+        where customer_id=$1 and chat_id=$2
+    """, customer_id, chat_id)
+    if int(current_target or 0) != int(row["target_message_id"] or 0):
+        await db_pool.execute("""
+            update salf1_pinned_tag_deliveries
+            set status='cancelled', last_error='pinned_target_changed',
+                updated_at=now()
+            where id=$1 and status='processing'
+        """, int(row["id"]))
+        _pinned_tag_log("superseded", customer_id, chat_id,
+                        source=row["source"])
         return True
     try:
         entity = await client.get_entity(chat_id)
@@ -11571,7 +11604,8 @@ async def _pinned_tag_campaign_step() -> bool:
         if client is None or not client.is_connected():
             continue
         pending = await pinned_tag_pending_counts(
-            db_pool, customer_id, chat_id)
+            db_pool, customer_id, chat_id,
+            int(settings.get("target_message_id") or 0))
         if pending["campaign"] or pending["new_joiner"]:
             continue
         worked = True
@@ -11580,7 +11614,8 @@ async def _pinned_tag_campaign_step() -> bool:
             if not member_automation_is_group(entity):
                 raise ValueError("not_group")
             excluded = await pinned_tag_excluded_user_ids(
-                db_pool, customer_id, chat_id)
+                db_pool, customer_id, chat_id,
+                int(settings.get("target_message_id") or 0))
             owner_id = int(me_cache.get(str(customer_id)) or customer_id)
             # Telegram hides exact online status for many members, so a
             # busy group can show nobody as UserStatusOnline.  Members
@@ -11644,7 +11679,10 @@ async def _pinned_tag_campaign_step() -> bool:
             inserted = await enqueue_pinned_tag(
                 db_pool, customer_id, chat_id, int(candidate.id),
                 "campaign", rendered,
-                campaign_id=int(settings.get("campaign_id") or 1))
+                campaign_id=int(settings.get("campaign_id") or 1),
+                target_message_id=int(
+                    settings.get("target_message_id") or 0),
+                target_link=str(settings.get("link") or ""))
             if inserted:
                 await db_pool.execute("""
                     update salf1_pinned_tag_settings
@@ -11876,7 +11914,9 @@ async def handle_member_automation_chat_action(event, customer_id: str, join_at=
             try:
                 if await recent_pinned_tag_delivery(
                         db_pool, int(customer_id), chat_id, user_id,
-                        since=join_at):
+                        since=join_at,
+                        target_message_id=int(
+                            pinned_settings.get("target_message_id") or 0)):
                     _pinned_tag_log("duplicate", customer_id, chat_id,
                                     source="new_joiner")
                     return
@@ -11885,7 +11925,10 @@ async def handle_member_automation_chat_action(event, customer_id: str, join_at=
                 inserted = await enqueue_pinned_tag(
                     db_pool, int(customer_id), chat_id, user_id,
                     "new_joiner", rendered,
-                    join_key=f"{action_message_id}")
+                    join_key=f"{action_message_id}",
+                    target_message_id=int(
+                        pinned_settings.get("target_message_id") or 0),
+                    target_link=str(pinned_settings.get("link") or ""))
                 _pinned_tag_log(
                     "queued" if inserted else "duplicate",
                     customer_id, chat_id, source="new_joiner")
@@ -12141,6 +12184,7 @@ async def _reconcile_admin_log(client, customer_id, chat_id, entity, reason, now
             _pinned.get("new_joiner_enabled")
             and pinned_tag_is_configured(_pinned))
     except Exception:
+        _pinned = {}
         _pinned_new = False
     recovered = 0
     skipped_existing = 0
@@ -12150,7 +12194,9 @@ async def _reconcile_admin_log(client, customer_id, chat_id, entity, reason, now
         if (ADMIN_LOG_ACTION_OFFSET + event_id, uid, "welcome") in existing:
             if not _pinned_new or await recent_pinned_tag_delivery(
                     db_pool, int(customer_id), int(chat_id), uid,
-                    since=event_date):
+                    since=event_date,
+                    target_message_id=int(
+                        _pinned.get("target_message_id") or 0)):
                 skipped_existing += 1
                 continue
         recovered += 1
@@ -13755,6 +13801,8 @@ async def process_bot_message(message: dict):
             try:
                 settings = await get_pinned_tag_settings(
                     db_pool, user_id, target_group)
+                previous_target = int(
+                    settings.get("target_message_id") or 0)
                 if state == "member_auto_pin_tag_link":
                     client, entity, group_title = \
                         await member_automation_resolve_group(
@@ -13763,7 +13811,19 @@ async def process_bot_message(message: dict):
                         client, entity, target_group, text.strip())
                     settings["link"] = parsed["url"]
                     settings["target_message_id"] = int(parsed["message_id"])
-                    note = "لینک پیام پین‌شده ذخیره شد."
+                    if previous_target and previous_target != int(
+                            parsed["message_id"]):
+                        note = (
+                            "لینک پیام پین‌شده جدید ذخیره شد. "
+                            "تگ‌های در صف پین قبلی لغو شدند و اعضایی که "
+                            "روی پین قبلی تگ شده‌اند برای این پین جدید "
+                            "دوباره قابل تگ‌اند.")
+                    elif previous_target:
+                        note = (
+                            "لینک همان پیام پین‌شده ذخیره شد؛ روی همین "
+                            "پین کسی دوبار تگ نمی‌شود.")
+                    else:
+                        note = "لینک پیام پین‌شده ذخیره شد."
                 elif state == "member_auto_pin_tag_text":
                     settings["tag_text"] = validate_tag_text(text)
                     note = "متن تگ ذخیره شد."
@@ -14322,6 +14382,9 @@ async def process_callback(callback_query: dict):
                     "لینک پیام پین‌شده همین گروه را ارسال کنید.\n\n"
                     "نمونه:\n<code>https://t.me/group/123</code>\n\n"
                     "هر تگ ریپلای روی همین پیام ارسال می‌شود.\n"
+                    "روی همین پین کسی دوبار تگ نمی‌شود؛ با لینک پین "
+                    "جدید، تگ‌شده‌های پین قبلی دوباره قابل تگ‌اند و "
+                    "صف پین قبلی لغو می‌شود.\n"
                     "برای لغو، «لغو» را ارسال کنید."),
                 "ma_pin_tag_text": (
                     "member_auto_pin_tag_text",
@@ -14393,7 +14456,8 @@ async def process_callback(callback_query: dict):
                     await save_pinned_tag_settings(
                         db_pool, user_id, target_group, group_title, settings)
                     await cancel_pending_campaign_tags(
-                        db_pool, user_id, target_group)
+                        db_pool, user_id, target_group,
+                        int(settings.get("target_message_id") or 0))
                     note = "تگ متوقف شد. تگ تازه‌واردها جدا است و تغییر نکرد."
                 else:
                     if not pinned_tag_is_configured(settings):

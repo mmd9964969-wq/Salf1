@@ -9,6 +9,11 @@ Two related flows share one persistent, anti-spam queue per account/group:
 Every tag is a reply to the configured pinned/target message.  The text is
 owner-configured (there is deliberately no default campaign text), and no
 tag is sent until both the message link and the text have been set.
+
+Duplicate exclusion is scoped to one target message: renewing a campaign
+for the same pin never retags its members, while a genuinely new pin makes
+previously tagged members eligible again.  Switching back to an old pin
+restores that pin's exclusion history.
 """
 
 from __future__ import annotations
@@ -345,6 +350,8 @@ async def init_pinned_tag_tables(pool: Any) -> None:
             source text not null check (source in ('campaign', 'new_joiner')),
             campaign_id integer not null default 0,
             join_key text,
+            target_message_id bigint not null default 0,
+            target_link text not null default '',
             status text not null default 'pending',
             rendered_text text not null,
             attempts integer not null default 0,
@@ -355,13 +362,43 @@ async def init_pinned_tag_tables(pool: Any) -> None:
             updated_at timestamptz not null default now()
         );
 
-        create unique index if not exists idx_salf1_pinned_tag_join_once
-            on salf1_pinned_tag_deliveries (customer_id, chat_id, join_key, user_id)
+        alter table salf1_pinned_tag_deliveries
+            add column if not exists target_message_id bigint not null default 0;
+        alter table salf1_pinned_tag_deliveries
+            add column if not exists target_link text not null default '';
+
+        -- Existing deliveries were all made for the target configured at
+        -- migration time.  Backfill them to that current target before
+        -- target-scoped exclusion starts, so the live campaign cannot
+        -- suddenly retag the same members for the same pin.
+        update salf1_pinned_tag_deliveries d
+        set target_message_id = s.target_message_id,
+            target_link = s.link,
+            updated_at = now()
+        from salf1_pinned_tag_settings s
+        where s.customer_id = d.customer_id
+          and s.chat_id = d.chat_id
+          and d.target_message_id = 0
+          and s.target_message_id > 0;
+
+        drop index if exists idx_salf1_pinned_tag_join_once;
+        create unique index if not exists idx_salf1_pinned_tag_join_once_target
+            on salf1_pinned_tag_deliveries
+               (customer_id, chat_id, join_key, user_id, target_message_id)
             where join_key is not null;
+        create unique index if not exists idx_salf1_pinned_tag_campaign_once_target
+            on salf1_pinned_tag_deliveries
+               (customer_id, chat_id, user_id, target_message_id)
+            where source = 'campaign'
+              and status in ('pending', 'processing', 'sent')
+              and target_message_id > 0;
         create index if not exists idx_salf1_pinned_tag_due
             on salf1_pinned_tag_deliveries (status, next_attempt_at, id);
         create index if not exists idx_salf1_pinned_tag_user
             on salf1_pinned_tag_deliveries (customer_id, chat_id, user_id, status);
+        create index if not exists idx_salf1_pinned_tag_target_user
+            on salf1_pinned_tag_deliveries
+               (customer_id, chat_id, target_message_id, user_id, status);
     """)
 
 
@@ -417,6 +454,10 @@ async def save_pinned_tag_settings(pool: Any, customer_id: int, chat_id: int,
                       CAMPAIGN_PAUSED_ERROR, CAMPAIGN_COMPLETED,
                       CAMPAIGN_STOPPED}:
         status = CAMPAIGN_OFF
+    previous_target = await pool.fetchval("""
+        select target_message_id from salf1_pinned_tag_settings
+        where customer_id=$1 and chat_id=$2
+    """, int(customer_id), int(chat_id))
     await pool.execute("""
         insert into salf1_pinned_tag_settings (
             customer_id, chat_id, chat_title, link, target_message_id,
@@ -448,6 +489,16 @@ async def save_pinned_tag_settings(pool: Any, customer_id: int, chat_id: int,
         normalized.get("last_sent_at"), normalized.get("next_attempt_at"),
         str(normalized.get("last_error") or "")[:500],
     )
+    superseded_pending = 0
+    if previous_target is not None \
+            and int(previous_target or 0) != target_message_id:
+        # A pending tag belongs to the pin it was queued for.  Never send
+        # it as a reply to a different pin; cancel it and preserve all
+        # sent history for its original target.
+        superseded_pending = await cancel_superseded_pending_tags(
+            pool, customer_id, chat_id, target_message_id)
+    normalized["superseded_pending_count"] = superseded_pending
+    normalized["previous_target_message_id"] = int(previous_target or 0)
     normalized.update({
         "chat_title": str(chat_title or "")[:255], "link": link,
         "target_message_id": target_message_id, "tag_text": tag_text,
@@ -457,49 +508,61 @@ async def save_pinned_tag_settings(pool: Any, customer_id: int, chat_id: int,
     return normalized
 
 
+
 async def enqueue_pinned_tag(pool: Any, customer_id: int, chat_id: int,
                              user_id: int, source: str, rendered_text: str,
                              campaign_id: int = 0,
-                             join_key: str | None = None) -> bool:
-    if pool is None or int(user_id) <= 0:
+                             join_key: str | None = None,
+                             target_message_id: int = 0,
+                             target_link: str = "") -> bool:
+    if pool is None or int(user_id) <= 0 or int(target_message_id or 0) <= 0:
         return False
     if source not in {"campaign", "new_joiner"}:
         raise ValueError("نوع تگ معتبر نیست.")
     row = await pool.fetchval("""
         insert into salf1_pinned_tag_deliveries (
             customer_id, chat_id, user_id, source, campaign_id, join_key,
-            status, rendered_text, next_attempt_at, updated_at
-        ) values ($1,$2,$3,$4,$5,$6,'pending',$7,now(),now())
+            target_message_id, target_link, status, rendered_text,
+            next_attempt_at, updated_at
+        ) values ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,now(),now())
         on conflict do nothing
         returning id
     """, int(customer_id), int(chat_id), int(user_id), source,
-        int(campaign_id or 0), join_key, str(rendered_text))
+        int(campaign_id or 0), join_key, int(target_message_id),
+        str(target_link or ""), str(rendered_text))
     return bool(row)
 
 
 async def pinned_tag_excluded_user_ids(pool: Any, customer_id: int,
-                                       chat_id: int) -> set[int]:
-    """Users already tagged or queued here; never select them again."""
-    if pool is None:
+                                       chat_id: int,
+                                       target_message_id: int) -> set[int]:
+    """Users tagged/queued for this target pin only.
+
+    The same pin excludes them forever; a new pin starts with a clean
+    eligibility set, and switching back restores the old pin's set.
+    """
+    if pool is None or int(target_message_id or 0) <= 0:
         return set()
     rows = await pool.fetch("""
         select distinct user_id from salf1_pinned_tag_deliveries
-        where customer_id=$1 and chat_id=$2
+        where customer_id=$1 and chat_id=$2 and target_message_id=$3
           and status in ('pending', 'processing', 'sent')
-    """, int(customer_id), int(chat_id))
+    """, int(customer_id), int(chat_id), int(target_message_id))
     return {int(r["user_id"]) for r in rows}
 
 
 async def pinned_tag_pending_counts(pool: Any, customer_id: int,
-                                    chat_id: int) -> dict[str, int]:
+                                    chat_id: int,
+                                    target_message_id: int = 0) -> dict[str, int]:
     if pool is None:
         return {"campaign": 0, "new_joiner": 0}
     rows = await pool.fetch("""
         select source, count(*) as n from salf1_pinned_tag_deliveries
         where customer_id=$1 and chat_id=$2
+          and ($3=0 or target_message_id=$3)
           and status in ('pending', 'processing')
         group by source
-    """, int(customer_id), int(chat_id))
+    """, int(customer_id), int(chat_id), int(target_message_id or 0))
     counts = {"campaign": 0, "new_joiner": 0}
     for row in rows:
         counts[str(row["source"])] = int(row["n"])
@@ -507,48 +570,74 @@ async def pinned_tag_pending_counts(pool: Any, customer_id: int,
 
 
 async def cancel_pending_campaign_tags(pool: Any, customer_id: int,
-                                       chat_id: int) -> int:
+                                       chat_id: int,
+                                       target_message_id: int = 0) -> int:
     if pool is None:
         return 0
     rows = await pool.fetch("""
         update salf1_pinned_tag_deliveries
-        set status='cancelled', updated_at=now()
+        set status='cancelled', last_error='campaign_stopped',
+            updated_at=now()
         where customer_id=$1 and chat_id=$2 and source='campaign'
+          and ($3=0 or target_message_id=$3)
           and status='pending'
         returning id
-    """, int(customer_id), int(chat_id))
+    """, int(customer_id), int(chat_id), int(target_message_id or 0))
+    return len(rows)
+
+
+async def cancel_superseded_pending_tags(pool: Any, customer_id: int,
+                                         chat_id: int,
+                                         current_target_message_id: int) -> int:
+    """Cancel pending tags queued for any pin except the current one."""
+    if pool is None:
+        return 0
+    rows = await pool.fetch("""
+        update salf1_pinned_tag_deliveries
+        set status='cancelled', last_error='pinned_target_changed',
+            updated_at=now()
+        where customer_id=$1 and chat_id=$2
+          and target_message_id <> $3
+          and status='pending'
+        returning id
+    """, int(customer_id), int(chat_id), int(current_target_message_id or 0))
     return len(rows)
 
 
 async def recent_pinned_tag_delivery(pool: Any, customer_id: int,
                                      chat_id: int, user_id: int,
-                                     since=None, seconds: int = 180) -> bool:
-    """True if this join already queued/sent a new-joiner pinned tag.
+                                     since=None, seconds: int = 180,
+                                     target_message_id: int = 0) -> bool:
+    """True if this join already queued/sent a tag for the current pin.
 
     The same join can surface through the service message, a participant
     update and the admin log with different synthetic action ids; this
-    check keeps it exactly once while a genuinely later rejoin (after
-    ``since``) still gets its tag.
+    check keeps it exactly once for the current target while a genuinely
+    later rejoin (after ``since``) still gets its tag.  A tag sent for a
+    previous pin does not suppress tagging on a new pin.
     """
-    if pool is None:
+    if pool is None or int(target_message_id or 0) <= 0:
         return False
     if since is not None:
         row = await pool.fetchval("""
             select true from salf1_pinned_tag_deliveries
             where customer_id=$1 and chat_id=$2 and user_id=$3
+              and target_message_id=$5
               and source='new_joiner'
               and status in ('pending', 'processing', 'sent')
               and created_at >= $4::timestamptz - interval '2 minutes'
             limit 1
-        """, int(customer_id), int(chat_id), int(user_id), since)
+        """, int(customer_id), int(chat_id), int(user_id), since,
+            int(target_message_id))
         return bool(row)
     row = await pool.fetchval("""
         select true from salf1_pinned_tag_deliveries
         where customer_id=$1 and chat_id=$2 and user_id=$3
+          and target_message_id=$5
           and source='new_joiner'
           and status in ('pending', 'processing', 'sent')
           and created_at > now() - ($4 * interval '1 second')
         limit 1
     """, int(customer_id), int(chat_id), int(user_id),
-        max(1, int(seconds)))
+        max(1, int(seconds)), int(target_message_id))
     return bool(row)
