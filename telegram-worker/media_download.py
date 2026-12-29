@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import os
 import re
 import shutil
@@ -18,7 +19,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 COMMAND = "دانلود"
@@ -159,10 +161,10 @@ def story_id_from_url(url: str) -> str:
 
 def error_text(source: str, url: str) -> str:
     if source == "instagram" and is_instagram_story_url(url):
-        detail = ("این استوری عمومی در دسترس نیست. ممکن است منقضی شده "
-                  "باشد یا دیدن آن به ورود به حساب اینستاگرام نیاز داشته "
-                  "باشد. رمز و کوکی اینستاگرام گرفته نمی‌شود و نسخه‌ای "
-                  "ساخته نشد.")
+        detail = ("این استوری با مسیرهای عمومی بدون ورود در دسترس نیست. "
+                  "ممکن است منقضی شده باشد یا دیدن آن به ورود به حساب "
+                  "اینستاگرام نیاز داشته باشد. رمز و کوکی اینستاگرام "
+                  "گرفته نمی‌شود و نسخه‌ای ساخته نشد.")
     else:
         detail = ("رسانه در دسترس نیست یا برای دیدن آن ورود به حساب لازم "
                   "است. نسخه‌ای ساخته نشد.")
@@ -591,7 +593,365 @@ def _story_photo_files(entries: list[dict], workdir: str) -> list[Path]:
     return files
 
 
-def _download_sync(url: str, workdir: str) -> dict[str, Any]:
+# --- anonymous Instagram story fallbacks ---------------------------------
+# yt-dlp is the first route. When its story page parse hits Instagram's
+# logged-out wall, these bounded anonymous routes are tried in order:
+# username -> user id -> reels_media, media info by story id, and the
+# public story page's embedded media. No cookies, password, shared or
+# leaked account is ever used; private/login-only stories still fail.
+
+_IG_ANON_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "application/json,text/html,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "X-IG-App-ID": "936619743392459",
+    "X-ASBD-ID": "198387",
+    "X-IG-WWW-Claim": "0",
+    "Origin": "https://www.instagram.com",
+    "Referer": "https://www.instagram.com/",
+}
+_IG_CDN_SUFFIXES = (".cdninstagram.com", ".fbcdn.net")
+
+
+def _ig_login_error(status: int = 0, body: str = "") -> LookupError:
+    text = str(body or "").lower()
+    if status in (401, 403) or any(marker in text for marker in (
+            "login_required", "login required", "checkpoint",
+            "challenge_required", "private", "/accounts/login")):
+        return LookupError("login required")
+    return LookupError("download_unavailable")
+
+
+def _http_get_bytes(url: str, *, limit: int = 8 * 1024 * 1024) -> bytes:
+    request = Request(url, headers=_IG_ANON_HEADERS)
+    try:
+        with urlopen(request, timeout=30) as response:
+            final_host = (urlparse(response.geturl()).hostname or "").lower()
+            if final_host not in _INSTAGRAM_HOSTS | {"i.instagram.com"}:
+                raise _ig_login_error(0, response.geturl())
+            data = response.read(limit + 1)
+    except HTTPError as exc:
+        try:
+            body = exc.read(65536).decode("utf-8", "ignore")
+        except Exception:
+            body = ""
+        raise _ig_login_error(exc.code, body) from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise LookupError("download_unavailable") from exc
+    if not data or len(data) > limit:
+        raise LookupError("download_unavailable")
+    return data
+
+
+def _http_get_json(url: str) -> dict:
+    data = _http_get_bytes(url)
+    try:
+        payload = json.loads(data.decode("utf-8", "ignore"))
+    except Exception as exc:
+        raise _ig_login_error(0, data[:4096].decode("utf-8", "ignore")) from exc
+    if not isinstance(payload, dict):
+        raise LookupError("download_unavailable")
+    if str(payload.get("status") or "").lower() == "fail":
+        raise _ig_login_error(0, str(payload.get("message") or ""))
+    return payload
+
+
+def _story_username(url: str) -> str:
+    segments = [s for s in urlparse(url).path.split("/") if s]
+    if len(segments) >= 2 and segments[0].lower() == "stories" \
+            and segments[1].lower() != "highlights":
+        return segments[1]
+    return ""
+
+
+def _resolve_instagram_user_id(username: str) -> str:
+    payload = _http_get_json(
+        "https://www.instagram.com/api/v1/users/web_profile_info/"
+        f"?username={quote(username)}")
+    user = ((payload.get("data") or {}).get("user") or {})
+    if user.get("is_private"):
+        raise LookupError("login required")
+    user_id = str(user.get("id") or user.get("pk") or "")
+    if not user_id.isdigit():
+        raise LookupError("login required")
+    return user_id
+
+
+def _story_item_id(item: dict) -> str:
+    for key in ("pk", "id", "media_id"):
+        value = str(item.get(key) or "")
+        if value:
+            return value.split("_")[0]
+    return ""
+
+
+def _collect_story_items(payload: Any, wanted: str = "") -> list[dict]:
+    """Story media dicts anywhere in a reels/media/page payload."""
+    found: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def visit(node: Any) -> None:
+        if isinstance(node, dict):
+            has_media = bool(node.get("video_versions")
+                             or (node.get("image_versions2") or {})
+                             .get("candidates"))
+            item_id = _story_item_id(node)
+            if has_media and item_id:
+                media_url = ""
+                versions = node.get("video_versions") or []
+                if versions and isinstance(versions[0], dict):
+                    media_url = str(versions[0].get("url") or "")
+                key = (item_id, media_url)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(node)
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for value in node:
+                visit(value)
+
+    visit(payload)
+    if wanted:
+        return [item for item in found if _story_item_id(item) == wanted]
+    return found
+
+
+def _cdn_url_allowed(url: str) -> bool:
+    parsed = urlparse(str(url or ""))
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host in _INSTAGRAM_HOSTS or host.endswith(_IG_CDN_SUFFIXES))
+
+
+def _download_binary_file(url: str, target: Path) -> Path:
+    if not _cdn_url_allowed(url):
+        raise LookupError("download_unavailable")
+    request = Request(url, headers={"User-Agent": _IG_ANON_HEADERS["User-Agent"]})
+    total = 0
+    try:
+        with urlopen(request, timeout=120) as response, \
+                target.open("wb") as out:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_SEND_BYTES:
+                    raise LookupError("download_unavailable")
+                out.write(chunk)
+    except HTTPError as exc:
+        target.unlink(missing_ok=True)
+        raise _ig_login_error(exc.code) from exc
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    if total == 0:
+        target.unlink(missing_ok=True)
+        raise LookupError("download_unavailable")
+    return target
+
+
+def _story_item_result(items: list[dict], url: str, workdir: str,
+                       uploader_hint: str = "") -> dict[str, Any]:
+    if not items:
+        raise LookupError("login required")
+    files: list[Path] = []
+    variants: list[dict[str, Any]] = []
+    uploader = uploader_hint
+    description = ""
+    for index, item in enumerate(items):
+        user = item.get("user") or {}
+        if not uploader and isinstance(user, dict):
+            uploader = str(user.get("username") or "")
+        caption = item.get("caption") or {}
+        if not description and isinstance(caption, dict):
+            description = str(caption.get("text") or "").strip()
+        versions = [v for v in (item.get("video_versions") or [])
+                    if isinstance(v, dict) and _cdn_url_allowed(
+                        str(v.get("url") or ""))]
+        if versions:
+            versions.sort(
+                key=lambda v: int(v.get("width") or 0)
+                * int(v.get("height") or 0), reverse=True)
+            heights = choose_quality_heights(
+                [int(v.get("height") or 0) for v in versions])
+            chosen = []
+            for height in heights:
+                version = next(
+                    (v for v in versions
+                     if int(v.get("height") or 0) == height), None)
+                if version:
+                    chosen.append(version)
+            if not chosen:
+                chosen = versions[:1]
+            # Various qualities only for one requested story; a tray or
+            # highlight keeps every item once at its highest quality.
+            if len(items) > 1:
+                chosen = chosen[:1]
+            for version in chosen:
+                height = int(version.get("height") or 0)
+                target = Path(workdir) / (
+                    f"{index:03d}-story-{height or 'best'}.mp4")
+                _download_binary_file(str(version["url"]), target)
+                actual = _probe_height(target) or height
+                if len(items) == 1:
+                    variants.append({
+                        "path": str(target), "height": actual,
+                        "quality": f"{actual}p" if actual else "کیفیت اصلی",
+                        "bytes": target.stat().st_size})
+                if not files or len(items) > 1:
+                    files.append(target)
+            continue
+        candidates = [c for c in ((item.get("image_versions2") or {})
+                                  .get("candidates") or [])
+                      if isinstance(c, dict) and _cdn_url_allowed(
+                          str(c.get("url") or ""))]
+        if not candidates:
+            continue
+        candidates.sort(
+            key=lambda c: int(c.get("width") or 0)
+            * int(c.get("height") or 0), reverse=True)
+        best = candidates[0]
+        suffix = Path(urlparse(str(best["url"])).path).suffix.lower()
+        if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
+            suffix = ".jpg"
+        target = Path(workdir) / f"{index:03d}-story{suffix}"
+        _download_binary_file(str(best["url"]), target)
+        files.append(target)
+    if not files:
+        raise LookupError("login required")
+    variants.sort(key=lambda v: v["height"], reverse=True)
+    audios: list[dict[str, Any]] = []
+    audio_dir = Path(workdir) / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    for index, video in enumerate(
+            files if len(items) > 1 else files[:1]):
+        audio = _extract_audio(video, audio_dir, title="",
+                               performer=uploader, index=index)
+        if audio:
+            audios.append({"path": str(audio),
+                           "bytes": audio.stat().st_size})
+    quality = (" · ".join(v["quality"] for v in variants)
+               if variants else "کیفیت اصلی")
+    total = (sum(v["bytes"] for v in variants) if variants
+             else sum(p.stat().st_size for p in files))
+    return {
+        "files": [str(p) for p in files],
+        "variants": variants,
+        "audios": audios,
+        "title": "",
+        "uploader": uploader,
+        "description": description,
+        "quality": quality,
+        "total_bytes": total,
+        "count": len(files),
+        "capped": any(p.stat().st_size > MAX_SEND_BYTES * 0.92
+                      for p in files),
+        "media_type": ("استوری ویدیو" if any(
+            p.suffix.lower() in _VIDEO_EXTS for p in files)
+            else "استوری عکس"),
+    }
+
+
+def _story_page_fallback(url: str, workdir: str,
+                         uploader_hint: str = "") -> dict[str, Any]:
+    page = _http_get_bytes(url).decode("utf-8", "ignore")
+    if "/accounts/login" in page and "video_versions" not in page:
+        raise LookupError("login required")
+    wanted = story_id_from_url(url)
+    # Embedded JSON in script tags carries the same item shape as the
+    # reels API on pages Instagram serves logged-out.
+    for script in re.findall(r"<script[^>]*>(.*?)</script>", page,
+                             flags=re.S | re.I):
+        text = html.unescape(script.strip())
+        if "video_versions" not in text and "image_versions2" not in text:
+            continue
+        for candidate in (text,):
+            try:
+                payload = json.loads(candidate)
+            except Exception:
+                continue
+            items = _collect_story_items(payload, wanted)
+            if items:
+                return _story_item_result(items, url, workdir, uploader_hint)
+    og_video = re.search(
+        r'<meta[^>]+property=["\']og:video(?::url)?["\'][^>]+'
+        r'content=["\']([^"\']+)["\']', page, flags=re.I)
+    if og_video and _cdn_url_allowed(html.unescape(og_video.group(1))):
+        target = Path(workdir) / "000-story-best.mp4"
+        _download_binary_file(html.unescape(og_video.group(1)), target)
+        height = _probe_height(target)
+        audio_dir = Path(workdir) / "audio"
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        audio = _extract_audio(target, audio_dir, title="",
+                               performer=uploader_hint, index=0)
+        return {
+            "files": [str(target)],
+            "variants": [{"path": str(target), "height": height,
+                          "quality": f"{height}p" if height else "کیفیت اصلی",
+                          "bytes": target.stat().st_size}],
+            "audios": ([{"path": str(audio),
+                         "bytes": audio.stat().st_size}] if audio else []),
+            "title": "", "uploader": uploader_hint, "description": "",
+            "quality": f"{height}p" if height else "کیفیت اصلی",
+            "total_bytes": target.stat().st_size, "count": 1,
+            "capped": target.stat().st_size > MAX_SEND_BYTES * 0.92,
+            "media_type": "استوری ویدیو",
+        }
+    raise LookupError("login required")
+
+
+def _story_fallback_download(url: str, workdir: str) -> dict[str, Any]:
+    """Anonymous story routes after yt-dlp; raises login-required."""
+    wanted = story_id_from_url(url)
+    username = _story_username(url)
+    segments = [s for s in urlparse(url).path.split("/") if s]
+    highlight_id = (segments[2] if len(segments) == 3
+                    and segments[1].lower() == "highlights" else "")
+    errors: list[BaseException] = []
+
+    def attempt(route) -> dict[str, Any] | None:
+        try:
+            return route()
+        except BaseException as exc:  # try the next anonymous route
+            errors.append(exc)
+            return None
+
+    def reels_route() -> dict[str, Any]:
+        reel_id = (f"highlight:{highlight_id}" if highlight_id
+                   else _resolve_instagram_user_id(username))
+        payload = _http_get_json(
+            "https://i.instagram.com/api/v1/feed/reels_media/"
+            f"?reel_ids={quote(reel_id, safe=':')}")
+        items = _collect_story_items(payload, wanted)
+        return _story_item_result(items, url, workdir, username)
+
+    if highlight_id or username:
+        result = attempt(reels_route)
+        if result:
+            return result
+    if wanted:
+        def media_route() -> dict[str, Any]:
+            payload = _http_get_json(
+                f"https://i.instagram.com/api/v1/media/{wanted}/info/")
+            items = _collect_story_items(payload, wanted)
+            return _story_item_result(items, url, workdir, username)
+
+        result = attempt(media_route)
+        if result:
+            return result
+    result = attempt(lambda: _story_page_fallback(url, workdir, username))
+    if result:
+        return result
+    if any(is_permanent_error(exc) for exc in errors):
+        raise LookupError("login required")
+    raise LookupError("download_unavailable")
+
+
+def _download_sync_ytdlp(url: str, workdir: str) -> dict[str, Any]:
     from yt_dlp import YoutubeDL
 
     url = _resolve_instagram_share(url)
@@ -606,9 +966,12 @@ def _download_sync(url: str, workdir: str) -> dict[str, Any]:
     wanted_story = story_id_from_url(url)
     if wanted_story:
         matched = [e for e in entries
-                   if str(e.get("id") or "") == wanted_story]
+                   if str(e.get("id") or "").split("_")[0] == wanted_story]
         if matched:
             entries = matched
+        elif any(str(e.get("id") or "") for e in entries):
+            # Never save a different story than the link named.
+            raise LookupError("login required")
     first = entries[0]
     title = str(first.get("title") or info.get("title") or "")
     uploader = str(first.get("uploader") or first.get("channel")
@@ -710,6 +1073,18 @@ def _download_sync(url: str, workdir: str) -> dict[str, Any]:
                 p.suffix.lower() in _VIDEO_EXTS for p in files)
             else "استوری عکس" if story else ""),
     }
+
+
+def _download_sync(url: str, workdir: str) -> dict[str, Any]:
+    resolved = _resolve_instagram_share(url)
+    try:
+        return _download_sync_ytdlp(resolved, workdir)
+    except BaseException:
+        if not is_instagram_story_url(resolved):
+            raise
+        fallback_dir = Path(workdir) / "story-fallback"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        return _story_fallback_download(resolved, str(fallback_dir))
 
 
 async def _send_media(client, files: list[str], caption: str):

@@ -35,6 +35,12 @@ def test_instagram_links():
     share = parse_download_command(
         "دانلود https://www.instagram.com/share/abcDEF123/")
     assert share["source"] == "instagram"
+    exact = parse_download_command(
+        "دانلود https://www.instagram.com/stories/parvizam_org/"
+        "4062674652187708204/")
+    assert exact == {"source": "instagram", "url":
+        "https://www.instagram.com/stories/parvizam_org/"
+        "4062674652187708204/"}
 
 
 def test_youtube_links():
@@ -308,6 +314,115 @@ def test_story_send_saved_messages_only():
     assert "نوع | استوری عکس" in sent[0][2]
 
 
+def test_story_anonymous_fallback_exact_link():
+    import tempfile
+    import types
+    import media_download as md
+
+    exact_url = ("https://www.instagram.com/stories/parvizam_org/"
+                 "4062674652187708204/")
+
+    class FailingYDL:
+        def __init__(self, options):
+            self.options = options
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def extract_info(self, url, download=False):
+            raise Exception("You need to log in to access this content")
+
+    original_module = sys.modules.get("yt_dlp")
+    original_json = md._http_get_json
+    original_binary = md._download_binary_file
+    original_audio = md._extract_audio
+    original_probe = md._probe_height
+    sys.modules["yt_dlp"] = types.SimpleNamespace(YoutubeDL=FailingYDL)
+    calls = []
+
+    def fake_json(url):
+        calls.append(url)
+        if "web_profile_info" in url:
+            assert "username=parvizam_org" in url
+            return {"data": {"user": {"id": "12345",
+                                      "is_private": False}}}
+        assert "feed/reels_media" in url and "reel_ids=12345" in url
+        return {"reels": {"12345": {"items": [
+            {"pk": "999", "user": {"username": "parvizam_org"},
+             "video_versions": [{
+                 "url": "https://scontent.cdninstagram.com/other.mp4",
+                 "width": 720, "height": 1280}]},
+            {"pk": 4062674652187708204,
+             "user": {"username": "parvizam_org"},
+             "caption": {"text": "متن استوری"},
+             "video_versions": [
+                 {"url": "https://scontent.cdninstagram.com/low.mp4",
+                  "width": 405, "height": 720},
+                 {"url": "https://scontent.cdninstagram.com/high.mp4",
+                  "width": 1080, "height": 1920}]}]}}}
+
+    downloaded = []
+    def fake_binary(url, target):
+        downloaded.append(url)
+        target.write_bytes(b"video")
+        return target
+
+    def fake_audio(video, outdir, *, title, performer, index):
+        path = outdir / "story.mp3"
+        path.write_bytes(b"audio")
+        return path
+
+    md._http_get_json = fake_json
+    md._download_binary_file = fake_binary
+    md._extract_audio = fake_audio
+    md._probe_height = lambda path: 1920 if "1920" in path.name else 720
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            result = md._download_sync(exact_url, workdir)
+            assert result["uploader"] == "parvizam_org"
+            assert result["description"] == "متن استوری"
+            assert result["media_type"] == "استوری ویدیو"
+            assert [v["quality"] for v in result["variants"]] == [
+                "1920p", "720p"]
+            assert len(result["audios"]) == 1
+            assert downloaded == [
+                "https://scontent.cdninstagram.com/high.mp4",
+                "https://scontent.cdninstagram.com/low.mp4"]
+            assert len(calls) == 2
+    finally:
+        md._http_get_json = original_json
+        md._download_binary_file = original_binary
+        md._extract_audio = original_audio
+        md._probe_height = original_probe
+        if original_module is None:
+            sys.modules.pop("yt_dlp", None)
+        else:
+            sys.modules["yt_dlp"] = original_module
+
+
+def test_story_fallback_login_classification():
+    import tempfile
+    import media_download as md
+    original_json = md._http_get_json
+    original_bytes = md._http_get_bytes
+    md._http_get_json = lambda url: (_ for _ in ()).throw(
+        LookupError("login required"))
+    md._http_get_bytes = lambda url: (
+        b'<html><a href="/accounts/login">Log in</a></html>')
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            try:
+                md._story_fallback_download(
+                    "https://www.instagram.com/stories/page/123/", workdir)
+                raise AssertionError("login wall must fail")
+            except LookupError as exc:
+                assert "login required" in str(exc)
+                assert is_permanent_error(exc)
+    finally:
+        md._http_get_json = original_json
+        md._http_get_bytes = original_bytes
+
+
 if __name__ == "__main__":
     test_instagram_links()
     test_youtube_links()
@@ -320,4 +435,6 @@ if __name__ == "__main__":
     test_permanent_errors()
     test_story_photo_and_video_mocked()
     test_story_send_saved_messages_only()
+    test_story_anonymous_fallback_exact_link()
+    test_story_fallback_login_classification()
     print("media_download tests passed")
