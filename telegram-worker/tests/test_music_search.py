@@ -106,3 +106,31 @@ def test_playlist_labels_and_duration():
     assert result_label(0, session["results"][0]).startswith("1. Adele")
     assert format_duration(3661) == "1:01:01"
     assert format_duration(0) == "نامشخص"
+
+
+def test_playlist_text_is_readable_without_crowded_labels():
+    session = {"results": [
+        {"artist": "Adele", "title": "Hello", "channel": "Adele - Topic",
+         "duration": 295},
+    ]}
+    lines = playlist_lines(session, 0)
+    assert lines == ["1. <b>Hello</b>\nAdele · 4:55"]
+    assert "خواننده :" not in lines[0]
+    assert "مدت :" not in lines[0]
+    assert "منبع :" not in lines[0]
+
+
+def test_music_buttons_live_inside_text_not_external_keyboard():
+    main_path = os.path.join(os.path.dirname(__file__), "..", "main.py")
+    with open(main_path, encoding="utf-8") as handle:
+        source = handle.read()
+    playlist = source[source.index("def _music_playlist_text("):
+                      source.index("async def _send_music_playlist")]
+    assert "rich_button_row(rich_button(" in playlist
+    assert "انتخاب آهنگ" in playlist
+    assert "صفحه بعد" in playlist
+    assert "بستن پلی‌لیست" in playlist
+    assert '"reply_markup"' not in playlist
+    assert "extract_rich_buttons" not in playlist
+    # Every music edit path disables the external inline keyboard.
+    assert source.count("external_buttons=False") >= 5

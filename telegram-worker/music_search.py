@@ -429,18 +429,31 @@ def result_label(index: int, item: dict) -> str:
 
 
 def playlist_lines(session: dict, page: int) -> list[str]:
+    """Readable result blocks: bold title, then one clean detail line.
+
+    No ``label : value`` rows here: the rich-message renderer turns those
+    into a crowded table. Artist, duration and source stay on a single
+    secondary line under the prominent numbered title.
+    """
     results = session.get("results") or []
     start = page * PAGE_SIZE
     lines = []
     for offset, item in enumerate(results[start:start + PAGE_SIZE]):
         index = start + offset
-        artist = html.escape(str(item.get("artist") or "خواننده نامشخص"))
-        title = html.escape(str(item.get("title") or "بدون عنوان"))
-        channel = html.escape(str(item.get("channel") or "یوتیوب"))
+        artist = str(item.get("artist") or "خواننده نامشخص").strip()
+        title = str(item.get("title") or "بدون عنوان").strip()
+        channel = str(item.get("channel") or "یوتیوب").strip()
+        details = [artist, format_duration(item.get("duration"))]
+        # Source only when it adds information beyond the artist name.
+        channel_key = normalize_text(channel).replace("-", " ")
+        channel_key = " ".join(channel_key.split())
+        artist_key = normalize_text(artist).replace("-", " ")
+        artist_key = " ".join(artist_key.split())
+        if channel and channel_key not in {artist_key, artist_key + " topic"}:
+            details.append(channel)
         lines.append(
-            f"{index + 1}. <b>{title}</b>\n"
-            f"خواننده : {artist} · مدت : "
-            f"{format_duration(item.get('duration'))} · منبع : {channel}")
+            f"{index + 1}. <b>{html.escape(title)}</b>\n"
+            + " · ".join(html.escape(part) for part in details if part))
     return lines
 
 

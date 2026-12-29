@@ -6634,62 +6634,79 @@ async def music_search_page(user_id: int):
 
 def _music_playlist_text(session: dict, page: int | None = None,
                          note: str = "") -> str:
+    """Clean playlist card with every button inside the rich text.
+
+    There is deliberately no external inline keyboard for music: each
+    song button sits directly under its own result, and pagination and
+    close are rich-message button rows inside the same card.
+    """
     results = session.get("results") or []
     total_pages = max(1, (len(results) + MUSIC_PAGE_SIZE - 1)
                       // MUSIC_PAGE_SIZE)
     page = int(session.get("page") or 0) if page is None else int(page)
     page = max(0, min(page, total_pages - 1))
-    token = str(session["token"])
+    token = str(session.get("token") or "")
     title = ("ادامه آهنگ" if session.get("kind") == "full_song"
              else "سرچ آهنگ")
-    query = html.escape(str(session.get("query") or ""))
+    query = html.escape(str(session.get("query") or "").strip())
     status_note = note or str(session.get("note") or "")
+    closed = str(session.get("status") or "") == "closed"
+
     lines = [f"<b>Sᴀʟғ1 · {title}</b>", "", RICH_DIVIDER, ""]
     if query:
-        lines.append(f"جستجو : {query}")
+        lines.append(f"<b>{query}</b>")
     if session.get("confidence"):
-        confidence = {"high": "شناسایی قطعی", "medium": "گزینه‌های نزدیک",
-                      "low": "نیازمند انتخاب شما"}.get(
+        confidence = {"high": "شناسایی قطعی انجام شد.",
+                      "medium": "گزینه نزدیک را انتخاب کنید.",
+                      "low": "آهنگ درست را از گزینه‌ها انتخاب کنید."}.get(
                           str(session["confidence"]), "")
         if confidence:
-            lines.append(f"وضعیت شناسایی : {confidence}")
+            lines.append(confidence)
     if status_note:
         lines.append(html.escape(status_note))
-    lines.append("")
-    if results:
-        lines.extend(playlist_lines(session, page))
-        lines.append("")
+    if results and not closed:
         lines.append(f"صفحه {page + 1} از {total_pages} · "
                      f"{len(results)} نتیجه")
-    else:
-        lines.append("نتیجه‌ای پیدا نشد. نام خواننده یا آهنگ را دقیق‌تر "
-                     "بنویسید.")
     lines.extend(["", RICH_DIVIDER, ""])
-    start = page * MUSIC_PAGE_SIZE
-    for offset, item in enumerate(results[start:start + MUSIC_PAGE_SIZE]):
-        index = start + offset
-        lines.append(rich_button_row(rich_button(
-            "› " + music_result_label(index, item),
-            f"music:pick:{token}:{index}", "success")))
-    navigation = []
-    if page > 0:
-        navigation.append(rich_button(
-            "‹ صفحه قبل", f"music:page:{token}:{page - 1}", "primary"))
-    if page < total_pages - 1:
-        navigation.append(rich_button(
-            "› صفحه بعد", f"music:page:{token}:{page + 1}", "primary"))
-    if navigation:
-        lines.append(rich_button_row(*navigation))
+
+    if closed:
+        return "\n".join(lines).rstrip()
+    if not results:
+        lines.append("نتیجه‌ای پیدا نشد.")
+        lines.append("نام خواننده یا آهنگ را دقیق‌تر بنویسید.")
+    else:
+        blocks = playlist_lines(session, page)
+        start = page * MUSIC_PAGE_SIZE
+        for offset, block in enumerate(blocks):
+            index = start + offset
+            if offset:
+                lines.append("")
+            lines.extend(block.splitlines())
+            lines.append(rich_button_row(rich_button(
+                f"› انتخاب آهنگ {index + 1}",
+                f"music:pick:{token}:{index}", "success")))
+        lines.extend(["", RICH_DIVIDER, ""])
+        navigation = []
+        if page > 0:
+            navigation.append(rich_button(
+                "‹ صفحه قبل", f"music:page:{token}:{page - 1}", "primary"))
+        if page < total_pages - 1:
+            navigation.append(rich_button(
+                "› صفحه بعد", f"music:page:{token}:{page + 1}", "primary"))
+        if navigation:
+            lines.append(rich_button_row(*navigation))
     lines.append(rich_button_row(rich_button(
         "› بستن پلی‌لیست", f"music:close:{token}", "danger")))
     return "\n".join(lines)
 
 
 def _music_inline_result(session: dict, plain: bool = False) -> dict:
+    """Playlist inline result with buttons only inside the rich text."""
     text = _music_playlist_text(session)
-    markup = extract_rich_buttons(text)
     owner_id = int(session["customer_id"])
     if plain:
+        # Plain Bot API HTML cannot carry in-text callback buttons. This
+        # fallback stays readable and still has no external button rows.
         content = {
             "message_text": plain_panel_html(text),
             "parse_mode": "HTML",
@@ -6709,7 +6726,6 @@ def _music_inline_result(session: dict, plain: bool = False) -> dict:
         "title": "پلی‌لیست آهنگ",
         "description": str(session.get("query") or "نتیجه‌های آهنگ")[:80],
         "input_message_content": content,
-        "reply_markup": bind_markup(markup, owner_id),
     }
 
 
@@ -6731,9 +6747,9 @@ async def _send_music_playlist(client, entity, session: dict) -> bool:
     # bot private chat instead of silence.
     text = _music_playlist_text(
         session, note="پلی‌لیست در گفتگوی ربات باز شد.")
-    markup = bind_markup(extract_rich_buttons(text),
-                         int(session["customer_id"]))
-    result = await bot_send(int(session["customer_id"]), text, markup)
+    result = await bot_send(
+        int(session["customer_id"]), text,
+        owner_id=int(session["customer_id"]))
     return bool(isinstance(result, dict) and result.get("ok"))
 
 
@@ -7005,7 +7021,7 @@ async def _music_update_status(session_token: str, note: str):
     if inline_message_id:
         await bot_edit_inline(
             str(inline_message_id), int(session["customer_id"]),
-            _music_playlist_text(session))
+            _music_playlist_text(session), external_buttons=False)
 
 
 async def _music_process_job(job):
@@ -7775,11 +7791,15 @@ async def bot_api(method: str, payload: dict | None = None, timeout: int = 35):
         return None
 
 
-async def bot_send(chat_id: int, text: str, reply_markup: dict | None = None):
+async def bot_send(chat_id: int, text: str, reply_markup: dict | None = None,
+                   owner_id: int | None = None):
+    rich_html = render_custom_emoji(rich_message_html(text))
+    if owner_id is not None:
+        rich_html = bind_rich_button_data(rich_html, int(owner_id))
     payload = {
         "chat_id": chat_id,
         "rich_message": {
-            "html": render_custom_emoji(rich_message_html(text)),
+            "html": rich_html,
             "is_rtl": True,
         },
         **({"reply_markup": reply_markup} if reply_markup else {}),
@@ -7812,9 +7832,11 @@ def plain_panel_html(text: str) -> str:
 
 
 async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
-                          reply_markup: dict | None = None):
+                          reply_markup: dict | None = None,
+                          external_buttons: bool = True):
     """Edit the inline panel message in place, buttons owner-bound."""
-    markup = reply_markup or extract_rich_buttons(text)
+    markup = reply_markup if reply_markup is not None else (
+        extract_rich_buttons(text) if external_buttons else None)
     bound_markup = bind_markup(markup, owner_id) if markup else None
     rich_html = bind_rich_button_data(
         render_custom_emoji(rich_message_html(text)), owner_id
@@ -7838,20 +7860,28 @@ async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
     return await bot_api("editMessageText", payload)
 
 
-async def bot_edit(chat_id: int, message_id: int, text: str, reply_markup: dict | None = None):
+async def bot_edit(chat_id: int, message_id: int, text: str,
+                   reply_markup: dict | None = None,
+                   owner_id: int | None = None,
+                   external_buttons: bool = True):
     inline_context = _inline_panel_context.get()
     if inline_context and not message_id:
-        inline_message_id, owner_id = inline_context
+        inline_message_id, context_owner_id = inline_context
         return await bot_edit_inline(
-            inline_message_id, owner_id, text, reply_markup
+            inline_message_id,
+            int(owner_id) if owner_id is not None else context_owner_id,
+            text, reply_markup, external_buttons=external_buttons
         )
     # Bot API Rich Messages are edited with editMessageText and its
     # rich_message parameter. There is no editRichMessage endpoint.
+    rich_html = render_custom_emoji(rich_message_html(text))
+    if owner_id is not None:
+        rich_html = bind_rich_button_data(rich_html, int(owner_id))
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
         "rich_message": {
-            "html": render_custom_emoji(rich_message_html(text)),
+            "html": rich_html,
             "is_rtl": True,
         },
         **({"reply_markup": reply_markup} if reply_markup else {}),
@@ -14850,7 +14880,8 @@ async def process_callback(callback_query: dict):
             session["status"] = "closed"
             session["note"] = "پلی‌لیست بسته شد."
             await bot_edit(chat_id, message_id,
-                           _music_playlist_text(session))
+                           _music_playlist_text(session),
+                           owner_id=user_id, external_buttons=False)
             return
         if action == "page":
             try:
@@ -14864,7 +14895,8 @@ async def process_callback(callback_query: dict):
             await update_music_session(db_pool, token, page=page)
             session["page"] = page
             await bot_edit(chat_id, message_id,
-                           _music_playlist_text(session, page=page))
+                           _music_playlist_text(session, page=page),
+                           owner_id=user_id, external_buttons=False)
             return
         if action == "pick":
             try:
@@ -14876,7 +14908,8 @@ async def process_callback(callback_query: dict):
                 await bot_edit(
                     chat_id, message_id,
                     _music_playlist_text(
-                        session, note="این گزینه دیگر در دسترس نیست."))
+                        session, note="این گزینه دیگر در دسترس نیست."),
+                    owner_id=user_id, external_buttons=False)
                 return
             results = session.get("results") or []
             if 0 <= index < len(results):
@@ -14887,7 +14920,8 @@ async def process_callback(callback_query: dict):
             await update_music_session(db_pool, token, note=note)
             session["note"] = note
             await bot_edit(chat_id, message_id,
-                           _music_playlist_text(session))
+                           _music_playlist_text(session),
+                           owner_id=user_id, external_buttons=False)
             if job.get("status") == "sent":
                 await _music_update_status(token, "آهنگ کامل ارسال شد.")
             elif job.get("id"):
