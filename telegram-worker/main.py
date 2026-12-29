@@ -169,6 +169,20 @@ from video_note import (
     is_video_note_command, message_is_video, send_video_note,
 )
 from confirm_command import is_confirm_command
+from pinned_tag import (
+    CAMPAIGN_COMPLETED, CAMPAIGN_OFF, CAMPAIGN_PAUSED_ERROR,
+    CAMPAIGN_RUNNING, CAMPAIGN_STOPPED, CAMPAIGN_WAITING_ONLINE,
+    MIN_INTERVAL_SECONDS, WAITING_RECHECK_SECONDS,
+    cancel_pending_campaign_tags, enqueue_pinned_tag,
+    estimated_duration_seconds, get_pinned_tag_settings,
+    init_pinned_tag_tables, is_configured as pinned_tag_is_configured,
+    link_matches_group, next_due_at as pinned_tag_next_due_at,
+    parse_interval_seconds, parse_pinned_link, parse_target_count,
+    pinned_tag_excluded_user_ids, pinned_tag_pending_counts,
+    recent_pinned_tag_delivery, render_pinned_tag,
+    save_pinned_tag_settings, select_online_candidate,
+    validate_tag_text,
+)
 from tag_members import (
     ADMINS as TAG_ADMINS,
     ALL as TAG_ALL,
@@ -11133,6 +11147,11 @@ async def member_automation_group_view(user_id: int, chat_id: int, note: str = "
     enabled = bool(settings.get("enabled"))
     welcome_enabled = bool(settings.get("welcome_enabled"))
     pin_enabled = bool(settings.get("pin_enabled"))
+    try:
+        pinned_settings = await get_pinned_tag_settings(db_pool, user_id, chat_id)
+    except Exception:
+        pinned_settings = {}
+    pinned_ready = pinned_tag_is_configured(pinned_settings)
     lines = [
         "<b>Sᴀʟғ1 · خوشامدگویی و تعامل اعضا</b>",
         "",
@@ -11141,6 +11160,7 @@ async def member_automation_group_view(user_id: int, chat_id: int, note: str = "
         f"وضعیت کلی : <b>{'فعال' if enabled else 'خاموش'}</b>",
         f"خوشامدگویی : <b>{'فعال' if welcome_enabled else 'خاموش'}</b>",
         f"یادآوری روی پین : <b>{'فعال' if pin_enabled else 'خاموش'}</b>",
+        f"تگ پیام پین‌شده : <b>{'آماده' if pinned_ready else 'تنظیم نشده'}</b>",
         "",
     ]
     if note:
@@ -11171,6 +11191,9 @@ async def member_automation_group_view(user_id: int, chat_id: int, note: str = "
             rich_button("› تنظیم متن یادآوری", f"ma_edit_pin:{int(chat_id)}"),
         ),
         rich_button_row(
+            rich_button("› تگ پیام پین‌شده", f"ma_pin_tag:{int(chat_id)}", "success" if pinned_ready else None),
+        ),
+        rich_button_row(
             rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"),
             rich_button("‹ بازگشت", "self_features", "primary"),
         ),
@@ -11186,6 +11209,447 @@ async def find_member_automation_pinned_message(client, entity):
     ):
         return pinned_message
     return None
+
+
+# ---------------------------------------------------------------------------
+# Pinned-message reply tagging (inside the welcome section).
+# Campaign: tag a configured number of currently-online members, one per
+# interval (hard minimum 2 minutes), each as a reply to the configured
+# pinned message. New joiners: optionally tag every future valid joiner
+# the same way, ongoing and separate from the campaign target. Both share
+# one persistent queue so tags never burst.
+# ---------------------------------------------------------------------------
+_pinned_tag_wakeup = asyncio.Event()
+
+
+def _pinned_tag_status_text(settings) -> str:
+    return {
+        CAMPAIGN_RUNNING: "در حال انجام",
+        CAMPAIGN_WAITING_ONLINE: "منتظر عضو آنلاین",
+        CAMPAIGN_PAUSED_ERROR: "متوقف به علت خطا",
+        CAMPAIGN_COMPLETED: "تمام شده",
+        CAMPAIGN_STOPPED: "متوقف شده",
+    }.get(str(settings.get("campaign_status") or CAMPAIGN_OFF), "خاموش")
+
+
+def _pinned_tag_interval_text(seconds) -> str:
+    seconds = max(MIN_INTERVAL_SECONDS, int(seconds or 0))
+    if seconds % 60 == 0:
+        return f"{seconds // 60} دقیقه"
+    return f"{seconds // 60} دقیقه و {seconds % 60} ثانیه"
+
+
+def _pinned_tag_time_text(value) -> str:
+    if not value:
+        return "—"
+    try:
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(ZoneInfo("Asia/Tehran")).strftime("%H:%M")
+    except Exception:
+        return "—"
+
+
+async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
+    try:
+        _client, _entity, title = await member_automation_resolve_group(
+            user_id, chat_id)
+        settings = await get_pinned_tag_settings(db_pool, user_id, chat_id)
+        pending = await pinned_tag_pending_counts(db_pool, user_id, chat_id)
+    except Exception as exc:
+        return (
+            "<b>Sᴀʟғ1 · تگ پیام پین‌شده</b>\n\n"
+            f"<blockquote>{html.escape(str(exc))}</blockquote>\n\n"
+            + rich_button_row(
+                rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"))
+        )
+    ready = pinned_tag_is_configured(settings)
+    status = str(settings.get("campaign_status") or CAMPAIGN_OFF)
+    running = status in {CAMPAIGN_RUNNING, CAMPAIGN_WAITING_ONLINE}
+    lines = [
+        "<b>Sᴀʟғ1 · تگ پیام پین‌شده</b>",
+        "",
+        f"گروه : <b>{html.escape(title)}</b>",
+        f"وضعیت تنظیم : <b>{'آماده' if ready else 'ناقص'}</b>",
+        f"تگ {int(settings.get('target_count') or 50)} نفر آنلاین : "
+        f"<b>{_pinned_tag_status_text(settings)}</b>",
+        f"پیشرفت : <b>{int(settings.get('tagged_count') or 0)} از "
+        f"{int(settings.get('target_count') or 50)}</b>",
+        f"تازه‌واردها : <b>"
+        f"{'همیشه فعال' if settings.get('new_joiner_enabled') else 'خاموش'}"
+        f"</b>",
+        f"فاصله هر تگ : <b>"
+        f"{_pinned_tag_interval_text(settings.get('interval_seconds'))}</b>",
+        f"در صف : <b>{pending['campaign'] + pending['new_joiner']}</b>",
+        f"تگ بعدی : <b>{_pinned_tag_time_text(settings.get('next_attempt_at'))}</b>",
+        "",
+    ]
+    if note:
+        lines.extend([f"<blockquote>{html.escape(note)}</blockquote>", ""])
+    if not ready:
+        lines.extend([
+            "برای شروع، اول لینک پیام پین‌شده و متن تگ را تنظیم کنید.",
+            "تا وقتی هر دو تنظیم نشده‌اند هیچ تگی ارسال نمی‌شود.",
+            "",
+        ])
+    lines.extend([
+        "<b>لینک پیام پین‌شده</b>",
+        f"<code>{html.escape(str(settings.get('link') or 'تنظیم نشده'))}</code>",
+        "",
+        "<b>متن تگ</b>",
+        f"<code>{html.escape(str(settings.get('tag_text') or 'تنظیم نشده')[:260])}</code>",
+        "",
+        "هر تگ به صورت ریپلای روی همان پیام پین‌شده ارسال می‌شود.",
+        "در کمپین فقط عضو آنلاین همان لحظه انتخاب می‌شود؛ عضو خوابیده و آفلاین تگ نمی‌شود و کسی دوبار تگ نمی‌شود.",
+        "تازه‌واردها جدا از تعداد کمپین‌اند و تا وقتی فعال باشند، هر عضو تازه تگ می‌شود.",
+        "عضو تازه اول خوشامد می‌گیرد و بعد با همین صف روی پیام پین‌شده تگ می‌شود؛ یادآوری پین قبلی همزمان ارسال نمی‌شود.",
+        "فاصله کمتر از 2 دقیقه قبول نمی‌شود تا اسپم نشود.",
+    ])
+    if settings.get("last_error"):
+        lines.extend(["", f"آخرین خطا : {html.escape(str(settings['last_error'])[:160])}"])
+    new_label = ("› تازه‌واردها: همیشه فعال"
+                 if settings.get("new_joiner_enabled")
+                 else "› تازه‌واردها: خاموش")
+    buttons = [
+        rich_button_row(
+            rich_button("› تنظیم لینک پیام", f"ma_pin_tag_link:{int(chat_id)}"),
+            rich_button("› تنظیم متن تگ", f"ma_pin_tag_text:{int(chat_id)}"),
+        ),
+        rich_button_row(
+            rich_button(f"› تعداد: {int(settings.get('target_count') or 50)} نفر",
+                        f"ma_pin_tag_count:{int(chat_id)}"),
+            rich_button("› فاصله: " + _pinned_tag_interval_text(
+                settings.get("interval_seconds")),
+                f"ma_pin_tag_interval:{int(chat_id)}"),
+        ),
+        rich_button_row(rich_button(
+            new_label, f"ma_pin_tag_new:{int(chat_id)}",
+            "success" if settings.get("new_joiner_enabled") else "danger")),
+    ]
+    if running:
+        buttons.append(rich_button_row(rich_button(
+            "› توقف تگ", f"ma_pin_tag_stop:{int(chat_id)}", "danger")))
+    else:
+        buttons.append(rich_button_row(rich_button(
+            f"› شروع تگ {int(settings.get('target_count') or 50)} نفر",
+            f"ma_pin_tag_confirm:{int(chat_id)}", "success")))
+    buttons.append(rich_button_row(
+        rich_button("› بروزرسانی وضعیت", f"ma_pin_tag:{int(chat_id)}", "primary"),
+        rich_button("‹ بازگشت", f"ma_group:{int(chat_id)}", "primary"),
+    ))
+    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
+
+
+async def pinned_tag_confirm_view(user_id: int, chat_id: int):
+    try:
+        _client, _entity, title = await member_automation_resolve_group(
+            user_id, chat_id)
+        settings = await get_pinned_tag_settings(db_pool, user_id, chat_id)
+    except Exception as exc:
+        return await pinned_tag_view(user_id, chat_id, str(exc))
+    if not pinned_tag_is_configured(settings):
+        return await pinned_tag_view(
+            user_id, chat_id,
+            "اول لینک پیام پین‌شده و متن تگ را تنظیم کنید.")
+    count = int(settings.get("target_count") or 50)
+    interval = int(settings.get("interval_seconds") or MIN_INTERVAL_SECONDS)
+    duration = estimated_duration_seconds(count, interval)
+    lines = [
+        "<b>Sᴀʟғ1 · تأیید شروع تگ</b>",
+        "",
+        f"گروه : <b>{html.escape(title)}</b>",
+        f"لینک پیام : <code>{html.escape(str(settings.get('link') or ''))}</code>",
+        f"تعداد : <b>{count} نفر آنلاین</b>",
+        f"فاصله هر تگ : <b>{_pinned_tag_interval_text(interval)}</b>",
+        f"مدت تقریبی : <b>{_pinned_tag_interval_text(max(duration, MIN_INTERVAL_SECONDS))}</b>",
+        "",
+        "<b>متن دقیق تگ</b>",
+        f"<code>{html.escape(str(settings.get('tag_text') or '')[:500])}</code>",
+        "",
+        "هر تگ ریپلای روی پیام پین‌شده است و فقط عضو آنلاین انتخاب می‌شود.",
+        "اگر عضو آنلاین تازه‌ای نباشد، کار منتظر می‌ماند و سراغ آفلاین‌ها نمی‌رود.",
+    ]
+    buttons = [
+        rich_button_row(rich_button(
+            "› تأیید شروع", f"ma_pin_tag_start:{int(chat_id)}", "success")),
+        rich_button_row(rich_button(
+            "‹ بازگشت", f"ma_pin_tag:{int(chat_id)}", "primary")),
+    ]
+    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
+
+
+async def pinned_tag_validate_target(client, entity, chat_id: int, link: str):
+    """Validate format, group ownership and that the message exists."""
+    parsed = parse_pinned_link(link)
+    username = str(getattr(entity, "username", "") or "")
+    if not link_matches_group(parsed, chat_id, username):
+        raise ValueError("این لینک برای گروه انتخاب‌شده نیست.")
+    message = await client.get_messages(
+        entity, ids=int(parsed["message_id"]))
+    if isinstance(message, (list, tuple)):
+        message = message[0] if message else None
+    if message is None:
+        raise ValueError("پیام این لینک در گروه پیدا نشد.")
+    return parsed
+
+
+def _pinned_tag_log(kind, customer_id, chat_id=0, **extra):
+    print({"type": f"pinned_tag.{kind}",
+           "customer": customer_key(str(customer_id)),
+           "chat_id": int(chat_id or 0), **extra}, flush=True)
+
+
+async def _pinned_tag_reserve_slot(customer_id: int, chat_id: int,
+                                   interval: int) -> bool:
+    """Atomically reserve the next send slot; prevents any burst."""
+    row = await db_pool.fetchval("""
+        update salf1_pinned_tag_settings
+        set next_attempt_at = now() + ($3 * interval '1 second'),
+            updated_at = now()
+        where customer_id=$1 and chat_id=$2
+          and (next_attempt_at is null or next_attempt_at <= now())
+        returning true
+    """, int(customer_id), int(chat_id),
+        max(MIN_INTERVAL_SECONDS, int(interval or 0)))
+    return bool(row)
+
+
+async def _pinned_tag_process_one() -> bool:
+    """Send at most one due pinned tag. Returns True if work was done."""
+    if db_pool is None:
+        return False
+    # Recover a delivery stuck in processing (restart mid-send) without
+    # bursting: it becomes pending again and still waits for its slot.
+    await db_pool.execute("""
+        update salf1_pinned_tag_deliveries
+        set status='pending', updated_at=now()
+        where status='processing'
+          and updated_at < now() - interval '5 minutes'
+    """)
+    row = await db_pool.fetchrow("""
+        select d.*, s.link, s.target_message_id, s.tag_text,
+               s.interval_seconds, s.campaign_status, s.tagged_count,
+               s.target_count, s.new_joiner_enabled
+        from salf1_pinned_tag_deliveries d
+        join salf1_pinned_tag_settings s
+          on s.customer_id=d.customer_id and s.chat_id=d.chat_id
+        where d.status='pending' and d.next_attempt_at <= now()
+          and (s.next_attempt_at is null or s.next_attempt_at <= now())
+          and s.link <> '' and s.tag_text <> ''
+          and s.target_message_id > 0
+          and (
+            (d.source='campaign'
+             and s.campaign_status in ('running', 'waiting_online'))
+            or (d.source='new_joiner' and s.new_joiner_enabled=true)
+          )
+        order by d.id
+        limit 1
+    """)
+    if not row:
+        return False
+    row = dict(row)
+    customer_id = int(row["customer_id"])
+    chat_id = int(row["chat_id"])
+    if not enabled_cache.get(str(customer_id), False):
+        return False
+    client = clients.get(str(customer_id))
+    if client is None or not client.is_connected():
+        return False
+    interval = max(MIN_INTERVAL_SECONDS, int(row["interval_seconds"] or 0))
+    if not await _pinned_tag_reserve_slot(customer_id, chat_id, interval):
+        return False
+    claimed = await db_pool.fetchval("""
+        update salf1_pinned_tag_deliveries
+        set status='processing', attempts=attempts+1, updated_at=now()
+        where id=$1 and status='pending'
+        returning id
+    """, int(row["id"]))
+    if not claimed:
+        return True
+    try:
+        entity = await client.get_entity(chat_id)
+        if not member_automation_is_group(entity):
+            raise ValueError("not_group")
+        sent = await client.send_message(
+            entity, str(row["rendered_text"]), parse_mode="html",
+            link_preview=False, reply_to=int(row["target_message_id"]))
+        await db_pool.execute("""
+            update salf1_pinned_tag_deliveries
+            set status='sent', sent_message_id=$2, last_error='',
+                updated_at=now()
+            where id=$1
+        """, int(row["id"]), int(getattr(sent, "id", 0) or 0) or None)
+        if row["source"] == "campaign":
+            await db_pool.execute("""
+                update salf1_pinned_tag_settings
+                set tagged_count = tagged_count + 1,
+                    last_sent_at = now(), last_error = '',
+                    campaign_status = case
+                        when tagged_count + 1 >= target_count
+                        then 'completed' else 'running' end,
+                    updated_at = now()
+                where customer_id=$1 and chat_id=$2
+            """, customer_id, chat_id)
+        else:
+            await db_pool.execute("""
+                update salf1_pinned_tag_settings
+                set last_sent_at=now(), last_error='', updated_at=now()
+                where customer_id=$1 and chat_id=$2
+            """, customer_id, chat_id)
+        _pinned_tag_log("sent", customer_id, chat_id,
+                        source=row["source"],
+                        attempts=int(row.get("attempts") or 0) + 1)
+    except FloodWaitError as exc:
+        delay = max(interval, int(getattr(exc, "seconds", 0) or 0) + 1)
+        await db_pool.execute("""
+            update salf1_pinned_tag_deliveries
+            set status='pending', last_error='flood_wait',
+                next_attempt_at = now() + ($2 * interval '1 second'),
+                updated_at=now()
+            where id=$1
+        """, int(row["id"]), delay)
+        await db_pool.execute("""
+            update salf1_pinned_tag_settings
+            set next_attempt_at = greatest(
+                    coalesce(next_attempt_at, now()),
+                    now() + ($3 * interval '1 second')),
+                last_error='محدودیت موقت تلگرام؛ تگ با فاصله ادامه پیدا می‌کند.',
+                updated_at=now()
+            where customer_id=$1 and chat_id=$2
+        """, customer_id, chat_id, delay)
+        _pinned_tag_log("flood_wait", customer_id, chat_id, delay=delay)
+    except Exception as exc:
+        attempts = int(row.get("attempts") or 0) + 1
+        permanent = type(exc).__name__ in {
+            "MessageIdInvalidError", "ReplyToMessageNotFoundError",
+            "ChatWriteForbiddenError", "UserBannedInChannelError",
+        } or str(exc) == "not_group"
+        status = "failed" if permanent or attempts >= 5 else "pending"
+        delay = max(interval, min(3600, 60 * (2 ** min(attempts, 6))))
+        await db_pool.execute("""
+            update salf1_pinned_tag_deliveries
+            set status=$2, last_error=$3,
+                next_attempt_at = now() + ($4 * interval '1 second'),
+                updated_at=now()
+            where id=$1
+        """, int(row["id"]), status, type(exc).__name__, delay)
+        if permanent and row["source"] == "campaign":
+            await db_pool.execute("""
+                update salf1_pinned_tag_settings
+                set campaign_status='paused_error',
+                    last_error='پیام پین‌شده یا اجازه ارسال در گروه در دسترس نیست.',
+                    updated_at=now()
+                where customer_id=$1 and chat_id=$2
+            """, customer_id, chat_id)
+        _pinned_tag_log("failed", customer_id, chat_id,
+                        source=row["source"], error=type(exc).__name__,
+                        status=status)
+    return True
+
+
+async def _pinned_tag_campaign_step() -> bool:
+    """Queue the next online campaign member, or wait for one."""
+    if db_pool is None:
+        return False
+    rows = await db_pool.fetch("""
+        select * from salf1_pinned_tag_settings
+        where campaign_status in ('running', 'waiting_online')
+          and link <> '' and tag_text <> '' and target_message_id > 0
+          and tagged_count < target_count
+          and (next_attempt_at is null or next_attempt_at <= now())
+        order by updated_at
+        limit 5
+    """)
+    worked = False
+    for raw in rows:
+        settings = dict(raw)
+        customer_id = int(settings["customer_id"])
+        chat_id = int(settings["chat_id"])
+        if not enabled_cache.get(str(customer_id), False):
+            continue
+        client = clients.get(str(customer_id))
+        if client is None or not client.is_connected():
+            continue
+        pending = await pinned_tag_pending_counts(
+            db_pool, customer_id, chat_id)
+        if pending["campaign"] or pending["new_joiner"]:
+            continue
+        worked = True
+        try:
+            entity = await client.get_entity(chat_id)
+            if not member_automation_is_group(entity):
+                raise ValueError("not_group")
+            users = list(await client.get_participants(entity, limit=10000))
+            excluded = await pinned_tag_excluded_user_ids(
+                db_pool, customer_id, chat_id)
+            owner_id = int(me_cache.get(str(customer_id)) or customer_id)
+            candidate = select_online_candidate(
+                users, owner_id=owner_id, excluded_ids=excluded)
+            if candidate is None:
+                await db_pool.execute("""
+                    update salf1_pinned_tag_settings
+                    set campaign_status='waiting_online',
+                        next_attempt_at = now() + ($3 * interval '1 second'),
+                        updated_at=now()
+                    where customer_id=$1 and chat_id=$2
+                      and campaign_status in ('running', 'waiting_online')
+                """, customer_id, chat_id, WAITING_RECHECK_SECONDS)
+                _pinned_tag_log("waiting_online", customer_id, chat_id)
+                continue
+            rendered = render_pinned_tag(settings["tag_text"], candidate)
+            inserted = await enqueue_pinned_tag(
+                db_pool, customer_id, chat_id, int(candidate.id),
+                "campaign", rendered,
+                campaign_id=int(settings.get("campaign_id") or 1))
+            if inserted:
+                await db_pool.execute("""
+                    update salf1_pinned_tag_settings
+                    set campaign_status='running', updated_at=now()
+                    where customer_id=$1 and chat_id=$2
+                """, customer_id, chat_id)
+                _pinned_tag_log("queued", customer_id, chat_id,
+                                source="campaign")
+        except FloodWaitError as exc:
+            delay = max(WAITING_RECHECK_SECONDS,
+                        int(getattr(exc, "seconds", 0) or 0) + 1)
+            await db_pool.execute("""
+                update salf1_pinned_tag_settings
+                set next_attempt_at = now() + ($3 * interval '1 second'),
+                    last_error='محدودیت موقت تلگرام؛ تگ با فاصله ادامه پیدا می‌کند.',
+                    updated_at=now()
+                where customer_id=$1 and chat_id=$2
+            """, customer_id, chat_id, delay)
+        except Exception as exc:
+            await db_pool.execute("""
+                update salf1_pinned_tag_settings
+                set campaign_status='paused_error',
+                    last_error='فهرست اعضای گروه در دسترس نیست.',
+                    updated_at=now()
+                where customer_id=$1 and chat_id=$2
+            """, customer_id, chat_id)
+            _pinned_tag_log("campaign_failed", customer_id, chat_id,
+                            error=type(exc).__name__)
+    return worked
+
+
+async def pinned_tag_loop():
+    while True:
+        try:
+            if db_pool is not None:
+                if await _pinned_tag_process_one():
+                    continue
+                if await _pinned_tag_campaign_step():
+                    # A freshly queued campaign tag is due immediately;
+                    # its slot reservation still enforces the spacing.
+                    continue
+        except Exception as exc:
+            print(f"Pinned tag loop error: {type(exc).__name__}",
+                  flush=True)
+        try:
+            await asyncio.wait_for(_pinned_tag_wakeup.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+        _pinned_tag_wakeup.clear()
 
 
 
@@ -11282,12 +11746,26 @@ async def handle_member_automation_chat_action(event, customer_id: str, join_at=
         _ma_log("skip", customer_id, chat_id, reason="not_group")
         return
     settings = await get_member_automation_settings(db_pool, int(customer_id), chat_id)
-    if not bool(settings.get("enabled")):
+    try:
+        pinned_settings = await get_pinned_tag_settings(
+            db_pool, int(customer_id), chat_id)
+    except Exception:
+        pinned_settings = {}
+    pinned_new_joiner = bool(
+        pinned_settings.get("new_joiner_enabled")
+        and pinned_tag_is_configured(pinned_settings))
+    member_enabled = bool(settings.get("enabled"))
+    if not member_enabled and not pinned_new_joiner:
         _ma_log("skip", customer_id, chat_id, reason="settings_disabled")
         return
-    welcome_enabled = bool(settings.get("welcome_enabled"))
-    pin_enabled = bool(settings.get("pin_enabled"))
-    if not welcome_enabled and not pin_enabled:
+    welcome_enabled = member_enabled and bool(settings.get("welcome_enabled"))
+    # The configured pinned-tag flow replaces the legacy pin reminder so a
+    # new joiner is never tagged twice on the pinned message. When it is
+    # off or unconfigured, the existing reminder behaviour is unchanged.
+    pin_enabled = (
+        member_enabled and bool(settings.get("pin_enabled"))
+        and not pinned_new_joiner)
+    if not welcome_enabled and not pin_enabled and not pinned_new_joiner:
         _ma_log("skip", customer_id, chat_id, reason="all_deliveries_disabled")
         return
     users = list(getattr(event, "users", None) or [])
@@ -11344,6 +11822,33 @@ async def handle_member_automation_chat_action(event, customer_id: str, join_at=
                 except Exception as exc:
                     if attempt == 2: raise
                     await asyncio.sleep(0.5 * (attempt + 1))
+        if pinned_new_joiner:
+            # Ongoing for every future valid joiner, separate from the
+            # campaign target, through the shared anti-spam queue. The
+            # join key makes the same join exactly-once across the
+            # service-message / participant / admin-log paths, and old
+            # joins are never replayed (recovery window stays 5 minutes).
+            try:
+                if await recent_pinned_tag_delivery(
+                        db_pool, int(customer_id), chat_id, user_id,
+                        since=join_at):
+                    _pinned_tag_log("duplicate", customer_id, chat_id,
+                                    source="new_joiner")
+                    return
+                rendered = render_pinned_tag(
+                    pinned_settings.get("tag_text"), user)
+                inserted = await enqueue_pinned_tag(
+                    db_pool, int(customer_id), chat_id, user_id,
+                    "new_joiner", rendered,
+                    join_key=f"{action_message_id}")
+                _pinned_tag_log(
+                    "queued" if inserted else "duplicate",
+                    customer_id, chat_id, source="new_joiner")
+                if inserted:
+                    _pinned_tag_wakeup.set()
+            except Exception as exc:
+                _pinned_tag_log("enqueue_failed", customer_id, chat_id,
+                                error=type(exc).__name__)
     # No cooldown, no merging: every joining user is enqueued independently.
     await asyncio.gather(*(enqueue_user(u) for u in users))
     _member_outbox_wakeup.set()
@@ -11584,14 +12089,25 @@ async def _reconcile_admin_log(client, customer_id, chat_id, entity, reason, now
     existing = await existing_member_automation_deliveries(
         db_pool, int(customer_id), int(chat_id),
         [ADMIN_LOG_ACTION_OFFSET + event_id for event_id, _uid, _d in joins])
+    try:
+        _pinned = await get_pinned_tag_settings(
+            db_pool, int(customer_id), int(chat_id))
+        _pinned_new = bool(
+            _pinned.get("new_joiner_enabled")
+            and pinned_tag_is_configured(_pinned))
+    except Exception:
+        _pinned_new = False
     recovered = 0
     skipped_existing = 0
     for event_id, uid, event_date in reversed(joins):  # oldest first
         if event_id <= 0:
             continue
         if (ADMIN_LOG_ACTION_OFFSET + event_id, uid, "welcome") in existing:
-            skipped_existing += 1
-            continue
+            if not _pinned_new or await recent_pinned_tag_delivery(
+                    db_pool, int(customer_id), int(chat_id), uid,
+                    since=event_date):
+                skipped_existing += 1
+                continue
         recovered += 1
         try:
             await _reconcile_enqueue(
@@ -11684,14 +12200,24 @@ async def member_automation_reconcile_chat(customer_id: str, chat_id: int,
             return
         settings = await get_member_automation_settings(
             db_pool, int(customer_id), int(chat_id))
-        if not bool(settings.get("enabled")):
+        try:
+            _pinned = await get_pinned_tag_settings(
+                db_pool, int(customer_id), int(chat_id))
+            _pinned_new = bool(
+                _pinned.get("new_joiner_enabled")
+                and pinned_tag_is_configured(_pinned))
+        except Exception:
+            _pinned_new = False
+        if not bool(settings.get("enabled")) and not _pinned_new:
             _ma_log("scan_skip", customer_id, chat_id,
                     reason="settings_disabled", scan_reason=reason)
             return
+        _member_on = bool(settings.get("enabled"))
         wanted_types = [
             kind for kind, flag in (
-                ("welcome", settings.get("welcome_enabled")),
-                ("pin", settings.get("pin_enabled"))) if flag]
+                ("welcome", _member_on and settings.get("welcome_enabled")),
+                ("pin", _pinned_new or (
+                    _member_on and settings.get("pin_enabled")))) if flag]
         if not wanted_types:
             _ma_log("scan_skip", customer_id, chat_id,
                     reason="all_deliveries_disabled", scan_reason=reason)
@@ -11734,6 +12260,20 @@ async def member_automation_reconcile_loop():
         try:
             if db_pool is not None:
                 rows = await list_enabled_member_automation_settings(db_pool)
+                try:
+                    _pinned_rows = await db_pool.fetch(
+                        "select customer_id, chat_id "
+                        "from salf1_pinned_tag_settings "
+                        "where new_joiner_enabled=true and link <> '' "
+                        "and tag_text <> '' and target_message_id > 0")
+                    _seen = {(int(r["customer_id"]), int(r["chat_id"]))
+                             for r in rows}
+                    for _r in _pinned_rows:
+                        _key = (int(_r["customer_id"]), int(_r["chat_id"]))
+                        if _key not in _seen:
+                            rows.append(dict(_r))
+                except Exception:
+                    pass
                 for row in rows:
                     customer_id = str(row["customer_id"])
                     if not enabled_cache.get(customer_id, False):
@@ -12973,6 +13513,13 @@ async def process_bot_message(message: dict):
             elif previous_state.startswith("auto_reply_"):
                 target_group = int(current_state.get("chat_id") or 0) if isinstance(current_state, dict) else 0
                 await bot_send(chat["id"], await auto_reply_group_view(user_id, target_group, "عملیات لغو شد.") if target_group else await auto_reply_groups_view(user_id))
+            elif previous_state.startswith("member_auto_pin_tag"):
+                target_group = int(current_state.get("chat_id") or 0) if isinstance(current_state, dict) else 0
+                await bot_send(
+                    chat["id"],
+                    await pinned_tag_view(user_id, target_group, "عملیات لغو شد.")
+                    if target_group else await member_automation_groups_view(user_id),
+                )
             elif previous_state.startswith("member_auto_"):
                 target_group = int(current_state.get("chat_id") or 0) if isinstance(current_state, dict) else 0
                 await bot_send(
@@ -13153,6 +13700,52 @@ async def process_bot_message(message: dict):
                 return
             bot_states.pop(user_id, None)
             await bot_send(chat["id"], await member_automation_group_view(user_id, target_group, "متن با موفقیت ذخیره شد."))
+            return
+
+        if state in {"member_auto_pin_tag_link", "member_auto_pin_tag_text",
+                     "member_auto_pin_tag_count",
+                     "member_auto_pin_tag_interval"}:
+            target_group = int(current_state.get("chat_id") or 0)
+            group_title = str(current_state.get("chat_title") or target_group)
+            try:
+                settings = await get_pinned_tag_settings(
+                    db_pool, user_id, target_group)
+                if state == "member_auto_pin_tag_link":
+                    client, entity, group_title = \
+                        await member_automation_resolve_group(
+                            user_id, target_group)
+                    parsed = await pinned_tag_validate_target(
+                        client, entity, target_group, text.strip())
+                    settings["link"] = parsed["url"]
+                    settings["target_message_id"] = int(parsed["message_id"])
+                    note = "لینک پیام پین‌شده ذخیره شد."
+                elif state == "member_auto_pin_tag_text":
+                    settings["tag_text"] = validate_tag_text(text)
+                    note = "متن تگ ذخیره شد."
+                elif state == "member_auto_pin_tag_count":
+                    settings["target_count"] = parse_target_count(text)
+                    if int(settings.get("tagged_count") or 0) >= settings["target_count"] and str(settings.get("campaign_status")) in {CAMPAIGN_RUNNING, CAMPAIGN_WAITING_ONLINE}:
+                        settings["campaign_status"] = CAMPAIGN_COMPLETED
+                    note = "تعداد تگ ذخیره شد."
+                else:
+                    settings["interval_seconds"] = parse_interval_seconds(text)
+                    note = "فاصله تگ ذخیره شد."
+                await save_pinned_tag_settings(
+                    db_pool, user_id, target_group, group_title, settings)
+            except Exception as exc:
+                # Keep the state so the owner can send a corrected value
+                # or write «لغو»; nothing was saved.
+                await bot_send(
+                    chat["id"],
+                    "<b>Sᴀʟғ1 · تگ پیام پین‌شده</b>\n\n"
+                    + html.escape(str(exc))
+                    + "\n\nدوباره ارسال کنید یا بنویسید لغو.")
+                return
+            bot_states.pop(user_id, None)
+            _pinned_tag_wakeup.set()
+            await bot_send(
+                chat["id"],
+                await pinned_tag_view(user_id, target_group, note))
             return
 
         if state == "clock_timezone_custom":
@@ -13439,7 +14032,7 @@ async def process_callback(callback_query: dict):
     message_id = int(message.get("message_id", 0))
     _spawn_callback_task(bot_answer_callback(callback_id))
     # Panel session persistence is intentionally kept off the button-response path.
-    if data in PANEL_CALLBACKS or data == "member_automation" or data.startswith(("call_groups:", "call_select:", "ma_groups:", "ma_group:", "ma_toggle:", "ma_welcome_toggle:", "ma_pin_toggle:", "ma_edit_welcome:", "ma_edit_pin:")):
+    if data in PANEL_CALLBACKS or data == "member_automation" or data.startswith(("call_groups:", "call_select:", "ma_groups:", "ma_group:", "ma_toggle:", "ma_welcome_toggle:", "ma_pin_toggle:", "ma_edit_welcome:", "ma_edit_pin:", "ma_pin_tag")):
         _spawn_callback_task(
             panel_session_touch_callback(user_id, chat_id, message_id, data)
         )
@@ -13651,6 +14244,142 @@ async def process_callback(callback_query: dict):
             ),
         )
         return
+
+    if data.startswith("ma_pin_tag"):
+        action, _sep, raw_group = data.partition(":")
+        try:
+            target_group = int(raw_group)
+        except (ValueError, IndexError):
+            await bot_edit(chat_id, message_id, "شناسه گروه معتبر نیست.")
+            return
+        if action == "ma_pin_tag":
+            await bot_edit(chat_id, message_id,
+                           await pinned_tag_view(user_id, target_group))
+            return
+        if action == "ma_pin_tag_confirm":
+            await bot_edit(chat_id, message_id,
+                           await pinned_tag_confirm_view(user_id, target_group))
+            return
+        if action in {"ma_pin_tag_link", "ma_pin_tag_text",
+                      "ma_pin_tag_count", "ma_pin_tag_interval"}:
+            try:
+                _client, _entity, group_title = \
+                    await member_automation_resolve_group(user_id, target_group)
+            except Exception as exc:
+                await bot_edit(
+                    chat_id, message_id,
+                    await pinned_tag_view(user_id, target_group, str(exc)))
+                return
+            prompts = {
+                "ma_pin_tag_link": (
+                    "member_auto_pin_tag_link",
+                    "<b>Sᴀʟғ1 · لینک پیام پین‌شده</b>\n\n"
+                    "لینک پیام پین‌شده همین گروه را ارسال کنید.\n\n"
+                    "نمونه:\n<code>https://t.me/group/123</code>\n\n"
+                    "هر تگ ریپلای روی همین پیام ارسال می‌شود.\n"
+                    "برای لغو، «لغو» را ارسال کنید."),
+                "ma_pin_tag_text": (
+                    "member_auto_pin_tag_text",
+                    "<b>Sᴀʟғ1 · متن تگ پیام پین‌شده</b>\n\n"
+                    "متن دقیق تگ را ارسال کنید. متن پیش‌فرضی وجود ندارد.\n\n"
+                    "تگ عضو خودکار اول پیام می‌آید. اگر جای تگ را خودتان "
+                    "می‌خواهید، <code>{mention}</code> را داخل متن بگذارید.\n"
+                    "حداکثر 3500 کاراکتر. برای لغو، «لغو» را ارسال کنید."),
+                "ma_pin_tag_count": (
+                    "member_auto_pin_tag_count",
+                    "<b>Sᴀʟғ1 · تعداد تگ</b>\n\n"
+                    "چند نفر آنلاین تگ شوند؟ عدد را ارسال کنید.\n\n"
+                    "نمونه:\n<code>50</code>\n\n"
+                    "برای لغو، «لغو» را ارسال کنید."),
+                "ma_pin_tag_interval": (
+                    "member_auto_pin_tag_interval",
+                    "<b>Sᴀʟғ1 · فاصله هر تگ</b>\n\n"
+                    "فاصله هر تگ را ارسال کنید. حداقل 2 دقیقه است.\n\n"
+                    "نمونه:\n<code>2</code>\n<code>2 دقیقه</code>\n"
+                    "<code>120 ثانیه</code>\n\n"
+                    "برای لغو، «لغو» را ارسال کنید."),
+            }
+            state, prompt = prompts[action]
+            bot_states[user_id] = {
+                "state": state,
+                "chat_id": target_group,
+                "chat_title": group_title,
+            }
+            await bot_edit(
+                chat_id, message_id,
+                prompt + "\n\n" + rich_button_row(
+                    rich_button("‹ لغو", f"ma_pin_tag:{target_group}",
+                                "danger")))
+            return
+        if action in {"ma_pin_tag_new", "ma_pin_tag_start",
+                      "ma_pin_tag_stop"}:
+            try:
+                client, entity, group_title = \
+                    await member_automation_resolve_group(user_id, target_group)
+                settings = await get_pinned_tag_settings(
+                    db_pool, user_id, target_group)
+                if action == "ma_pin_tag_new":
+                    settings["new_joiner_enabled"] = not bool(
+                        settings.get("new_joiner_enabled"))
+                    await save_pinned_tag_settings(
+                        db_pool, user_id, target_group, group_title, settings)
+                    if settings["new_joiner_enabled"]:
+                        # New joiners get the welcome AND the pinned tag:
+                        # turning this on also enables this group's
+                        # welcome (its existing text is kept).
+                        member_settings = await get_member_automation_settings(
+                            db_pool, user_id, target_group)
+                        member_settings["enabled"] = True
+                        member_settings["welcome_enabled"] = True
+                        await save_member_automation_settings(
+                            db_pool, user_id, target_group, group_title,
+                            member_settings)
+                    if settings["new_joiner_enabled"]:
+                        note = (
+                            "خوشامدگویی و تگ تازه‌واردها همیشه فعال شد."
+                            if pinned_tag_is_configured(settings) else
+                            "تازه‌واردها فعال شد؛ برای ارسال، لینک و متن "
+                            "تگ را هم تنظیم کنید.")
+                    else:
+                        note = "تگ تازه‌واردها خاموش شد."
+                    _pinned_tag_wakeup.set()
+                elif action == "ma_pin_tag_stop":
+                    settings["campaign_status"] = CAMPAIGN_STOPPED
+                    await save_pinned_tag_settings(
+                        db_pool, user_id, target_group, group_title, settings)
+                    await cancel_pending_campaign_tags(
+                        db_pool, user_id, target_group)
+                    note = "تگ متوقف شد. تگ تازه‌واردها جدا است و تغییر نکرد."
+                else:
+                    if not pinned_tag_is_configured(settings):
+                        raise ValueError(
+                            "اول لینک پیام پین‌شده و متن تگ را تنظیم کنید.")
+                    # Re-validate live before starting: link must belong
+                    # to this group and the message must still exist.
+                    await pinned_tag_validate_target(
+                        client, entity, target_group, settings["link"])
+                    validate_tag_text(settings["tag_text"])
+                    if str(settings.get("campaign_status")) == CAMPAIGN_COMPLETED:
+                        settings["campaign_id"] = int(
+                            settings.get("campaign_id") or 1) + 1
+                        settings["tagged_count"] = 0
+                    settings["campaign_status"] = CAMPAIGN_RUNNING
+                    settings["last_error"] = ""
+                    # No burst after (re)start or restart: the first tag
+                    # waits for any remaining spacing from the last send.
+                    settings["next_attempt_at"] = pinned_tag_next_due_at(
+                        settings.get("last_sent_at"),
+                        int(settings.get("interval_seconds")
+                            or MIN_INTERVAL_SECONDS))
+                    await save_pinned_tag_settings(
+                        db_pool, user_id, target_group, group_title, settings)
+                    note = "تگ شروع شد. فقط عضو آنلاین و با فاصله تنظیم‌شده تگ می‌شود."
+                    _pinned_tag_wakeup.set()
+                view = await pinned_tag_view(user_id, target_group, note)
+            except Exception as exc:
+                view = await pinned_tag_view(user_id, target_group, str(exc))
+            await bot_edit(chat_id, message_id, view)
+            return
 
     if data == "call_presence":
         await bot_edit(chat_id, message_id, await call_presence_page(user_id))
@@ -15755,6 +16484,8 @@ async def main():
             try:
                 await init_member_automation_tables(db_pool)
                 print("Salf1 member automation schema ready.")
+                await init_pinned_tag_tables(db_pool)
+                print("Salf1 pinned tag schema ready.")
             except Exception as exc:
                 print(
                     f"WARNING: member automation feature unavailable: "
@@ -15860,6 +16591,7 @@ async def main():
             tasks.append(asyncio.create_task(profile_posts_startup_loop()))
             tasks.append(asyncio.create_task(member_automation_outbox_loop()))
             tasks.append(asyncio.create_task(member_automation_reconcile_loop()))
+            tasks.append(asyncio.create_task(pinned_tag_loop()))
             tasks.append(asyncio.create_task(timed_media_loop()))
             tasks.append(asyncio.create_task(copy_loop()))
             tasks.append(asyncio.create_task(download_loop()))
