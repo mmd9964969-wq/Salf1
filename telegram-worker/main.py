@@ -168,6 +168,18 @@ from media_download import (
 from video_note import (
     is_video_note_command, message_is_video, send_video_note,
 )
+from music_search import (
+    PAGE_SIZE as MUSIC_PAGE_SIZE,
+    claim_due_music_jobs, claim_music_job, create_music_session,
+    download_audio_sync, enqueue_music_job, extract_audio_tags_sync,
+    format_duration as music_format_duration, get_music_session,
+    identification_confidence, identification_queries, init_music_tables,
+    is_full_song_command, mark_music_job_retry, mark_music_job_sent,
+    music_preferences, music_stats, parse_music_search_command,
+    playlist_lines, rank_results as music_rank_results,
+    record_music_pick, result_label as music_result_label,
+    search_youtube_sync, update_music_session,
+)
 from confirm_command import is_confirm_command
 from pinned_tag import (
     CAMPAIGN_COMPLETED, CAMPAIGN_OFF, CAMPAIGN_PAUSED_ERROR,
@@ -3063,6 +3075,7 @@ PANEL_CALLBACKS = {
     "delete_reply",
     "tag_members",
     "video_note",
+    "music_search", "download_media",
     "panel_account",
     "panel_self",
     "panel_automation",
@@ -6570,6 +6583,553 @@ async def download_media_page(user_id: int):
 """
 
 
+
+# ---------------------------------------------------------------------------
+# Music search: «سرچ آهنگ <خواننده یا آهنگ>» anywhere, and reply
+# «ادامه آهنگ» on a voice/audio/video to identify and send the full
+# song. The playlist is an inline result of @FarvahrSelfBot (inline
+# mode active), so its buttons work in private, group, channel and
+# Saved Messages; every button is bound to the session owner.
+# Logic and ranking live in music_search.py.
+# ---------------------------------------------------------------------------
+_music_wakeup = asyncio.Event()
+_music_semaphore = asyncio.Semaphore(2)
+_music_last_search: dict[str, float] = {}
+_music_seen: set[tuple[str, int, int]] = set()
+
+
+async def music_search_page(user_id: int):
+    stats = await music_stats(db_pool, user_id)
+    return f"""<b>Sᴀʟғ1 · سرچ آهنگ</b>
+
+{RICH_DIVIDER}
+
+◈ وضعیت قابلیت
+
+وضعیت : 【 آماده 】
+منبع جستجو : 【 یوتیوب 】
+کیفیت ارسال : 【 MP3 با بالاترین کیفیت موجود 】
+آهنگ ارسال‌شده : 【 {stats["sent"]} 】
+ناموفق : 【 {stats["failed"]} 】
+در صف : 【 {stats["pending"]} 】
+
+{RICH_DIVIDER}
+
+◈ راهنمای دستور
+
+در هر گفتگو بنویسید «سرچ آهنگ» و بعد نام خواننده یا آهنگ را بیاورید. پلی‌لیست نتیجه‌ها با دکمه همان‌جا باز می‌شود و با انتخاب هر آهنگ، فایل کامل آن در همان گفتگو ارسال می‌شود.
+
+نمونه : سرچ آهنگ جواد عباسی
+نمونه : سرچ آهنگ Adele Hello
+
+برای نسخه کامل یک تکه آهنگ، روی ویس یا فایل صوتی یا ویدیوی دارای صدا ریپلای کنید و بنویسید «ادامه آهنگ». سلف از نام و خواننده و کپشن و مشخصات فایل آهنگ را شناسایی می‌کند. اگر شناسایی قطعی نباشد گزینه‌های نزدیک با دکمه نشان داده می‌شوند تا خودتان انتخاب کنید.
+
+دکمه‌های پلی‌لیست فقط برای صاحب سلف کار می‌کنند و در پیوی و گروه و کانال و پیام‌های ذخیره‌شده قابل استفاده‌اند.
+
+{RICH_DIVIDER}
+
+{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
+"""
+
+
+def _music_playlist_text(session: dict, page: int | None = None,
+                         note: str = "") -> str:
+    results = session.get("results") or []
+    total_pages = max(1, (len(results) + MUSIC_PAGE_SIZE - 1)
+                      // MUSIC_PAGE_SIZE)
+    page = int(session.get("page") or 0) if page is None else int(page)
+    page = max(0, min(page, total_pages - 1))
+    token = str(session["token"])
+    title = ("ادامه آهنگ" if session.get("kind") == "full_song"
+             else "سرچ آهنگ")
+    query = html.escape(str(session.get("query") or ""))
+    status_note = note or str(session.get("note") or "")
+    lines = [f"<b>Sᴀʟғ1 · {title}</b>", "", RICH_DIVIDER, ""]
+    if query:
+        lines.append(f"جستجو : {query}")
+    if session.get("confidence"):
+        confidence = {"high": "شناسایی قطعی", "medium": "گزینه‌های نزدیک",
+                      "low": "نیازمند انتخاب شما"}.get(
+                          str(session["confidence"]), "")
+        if confidence:
+            lines.append(f"وضعیت شناسایی : {confidence}")
+    if status_note:
+        lines.append(html.escape(status_note))
+    lines.append("")
+    if results:
+        lines.extend(playlist_lines(session, page))
+        lines.append("")
+        lines.append(f"صفحه {page + 1} از {total_pages} · "
+                     f"{len(results)} نتیجه")
+    else:
+        lines.append("نتیجه‌ای پیدا نشد. نام خواننده یا آهنگ را دقیق‌تر "
+                     "بنویسید.")
+    lines.extend(["", RICH_DIVIDER, ""])
+    start = page * MUSIC_PAGE_SIZE
+    for offset, item in enumerate(results[start:start + MUSIC_PAGE_SIZE]):
+        index = start + offset
+        lines.append(rich_button_row(rich_button(
+            "› " + music_result_label(index, item),
+            f"music:pick:{token}:{index}", "success")))
+    navigation = []
+    if page > 0:
+        navigation.append(rich_button(
+            "‹ صفحه قبل", f"music:page:{token}:{page - 1}", "primary"))
+    if page < total_pages - 1:
+        navigation.append(rich_button(
+            "› صفحه بعد", f"music:page:{token}:{page + 1}", "primary"))
+    if navigation:
+        lines.append(rich_button_row(*navigation))
+    lines.append(rich_button_row(rich_button(
+        "› بستن پلی‌لیست", f"music:close:{token}", "danger")))
+    return "\n".join(lines)
+
+
+def _music_inline_result(session: dict, plain: bool = False) -> dict:
+    text = _music_playlist_text(session)
+    markup = extract_rich_buttons(text)
+    owner_id = int(session["customer_id"])
+    if plain:
+        content = {
+            "message_text": plain_panel_html(text),
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": True},
+        }
+    else:
+        content = {
+            "rich_message": {
+                "html": bind_rich_button_data(
+                    render_custom_emoji(rich_message_html(text)), owner_id),
+                "is_rtl": True,
+            }
+        }
+    return {
+        "type": "article",
+        "id": f"music-{session['token']}",
+        "title": "پلی‌لیست آهنگ",
+        "description": str(session.get("query") or "نتیجه‌های آهنگ")[:80],
+        "input_message_content": content,
+        "reply_markup": bind_markup(markup, owner_id),
+    }
+
+
+async def _send_music_playlist(client, entity, session: dict) -> bool:
+    """Playlist right here as an inline result of @FarvahrSelfBot."""
+    try:
+        bot_entity = await client.get_entity(
+            "@" + panel_bot_username(bot_username))
+        results = await client.inline_query(
+            bot_entity, f"music:{session['token']}")
+        if results:
+            await results[0].click(entity)
+            return True
+        print("Music playlist: bot returned no inline result", flush=True)
+    except Exception as exc:
+        print(f"Music inline playlist failed: {type(exc).__name__}: {exc}",
+              flush=True)
+    # Inline unavailable: playlist with working buttons in the helper
+    # bot private chat instead of silence.
+    text = _music_playlist_text(
+        session, note="پلی‌لیست در گفتگوی ربات باز شد.")
+    markup = bind_markup(extract_rich_buttons(text),
+                         int(session["customer_id"]))
+    result = await bot_send(int(session["customer_id"]), text, markup)
+    return bool(isinstance(result, dict) and result.get("ok"))
+
+
+def _music_destination(event, customer_id: str) -> tuple[int, str]:
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    owner_id = int(customer_id)
+    if getattr(event, "is_private", False):
+        if getattr(event, "out", False) and chat_id == owner_id:
+            return owner_id, "saved_messages"
+        if bot_user_id and chat_id == int(bot_user_id):
+            return chat_id, "bot_private"
+        return chat_id, "private"
+    if getattr(event, "is_channel", False) and not getattr(
+            event, "is_group", False):
+        return chat_id, "channel"
+    return chat_id, "group"
+
+
+async def _music_run_search(*, customer_id: str, query: str, entity,
+                            destination_chat_id: int,
+                            destination_type: str, kind: str = "search",
+                            source_duration: int = 0,
+                            confidence: str = "", note: str = "",
+                            auto_pick: bool = False):
+    try:
+        preferences = await music_preferences(db_pool, int(customer_id))
+        results = await asyncio.wait_for(
+            asyncio.to_thread(
+                search_youtube_sync, query,
+                source_duration=source_duration,
+                preferences=preferences),
+            timeout=120)
+    except Exception as exc:
+        print({"type": "music.search_failed",
+               "customer": customer_key(customer_id),
+               "error": type(exc).__name__}, flush=True)
+        results = []
+        note = ("جستجو انجام نشد. منبع در دسترس نیست یا نتیجه‌ای "
+                "برای این نام پیدا نشد.")
+    session = await create_music_session(
+        db_pool, customer_id=int(customer_id), kind=kind, query=query,
+        results=results, destination_chat_id=destination_chat_id,
+        destination_type=destination_type, note=note,
+        source_duration=source_duration, confidence=confidence)
+    client = clients.get(str(customer_id))
+    if client is not None:
+        await _send_music_playlist(client, entity, session)
+    if auto_pick and results:
+        job = await enqueue_music_job(db_pool, session, 0)
+        if job is not None:
+            claimed = await claim_music_job(db_pool, int(job["id"])) \
+                if job.get("id") else job
+            if claimed is not None:
+                _spawn_callback_task(_music_process_job(claimed))
+            else:
+                _music_wakeup.set()
+    return session
+
+
+def _music_reply_hints(message) -> dict:
+    hints = {"title": "", "artist": "", "filename": "", "caption": "",
+             "duration": 0}
+    if message is None:
+        return hints
+    audio = getattr(message, "audio", None)
+    if audio is not None:
+        hints["title"] = str(getattr(audio, "title", "") or "")
+        hints["artist"] = str(getattr(audio, "performer", "") or "")
+        hints["duration"] = int(getattr(audio, "duration", 0) or 0)
+    for media in (getattr(message, "voice", None),
+                  getattr(message, "video", None),
+                  getattr(message, "video_note", None)):
+        if media is not None and not hints["duration"]:
+            hints["duration"] = int(getattr(media, "duration", 0) or 0)
+    document = getattr(message, "document", None)
+    if document is not None:
+        for attribute in getattr(document, "attributes", None) or []:
+            filename = getattr(attribute, "file_name", None)
+            if filename:
+                hints["filename"] = str(filename)
+            if getattr(attribute, "title", None) and not hints["title"]:
+                hints["title"] = str(attribute.title)
+            if getattr(attribute, "performer", None) and not hints["artist"]:
+                hints["artist"] = str(attribute.performer)
+            if getattr(attribute, "duration", None) and not hints["duration"]:
+                hints["duration"] = int(attribute.duration or 0)
+    hints["caption"] = str(getattr(message, "message", "") or "")[:300]
+    forward = getattr(message, "forward", None)
+    if forward is not None:
+        sender_name = str(getattr(forward, "sender_name", "") or "")
+        if sender_name and not hints["artist"]:
+            hints["artist"] = sender_name
+    return hints
+
+
+async def _music_run_full_song(*, event, customer_id: str, entity,
+                               destination_chat_id: int,
+                               destination_type: str):
+    client = clients.get(str(customer_id))
+    message = getattr(event, "message", None)
+    reply_to = getattr(message, "reply_to", None)
+    target_id = int(getattr(reply_to, "reply_to_msg_id", 0) or
+                    getattr(message, "reply_to_msg_id", 0) or 0)
+    target = None
+    if client is not None and target_id:
+        try:
+            target = await client.get_messages(entity, ids=target_id)
+            if isinstance(target, (list, tuple)):
+                target = target[0] if target else None
+        except Exception:
+            target = None
+    hints = _music_reply_hints(target)
+    # Embedded tags inside the replied file itself.
+    media = getattr(target, "media", None) if target is not None else None
+    size = int(getattr(getattr(target, "file", None), "size", 0) or 0)
+    if client is not None and media is not None and 0 < size <= 60 * 1024 * 1024:
+        import tempfile
+        workdir = tempfile.mkdtemp(prefix="salf1-music-id-")
+        try:
+            downloaded = await asyncio.wait_for(
+                client.download_media(target, file=workdir), timeout=180)
+            if downloaded:
+                tags = await asyncio.to_thread(
+                    extract_audio_tags_sync, str(downloaded))
+                for key in ("title", "artist", "duration"):
+                    if tags.get(key) and not hints.get(key):
+                        hints[key] = tags[key]
+        except Exception as exc:
+            print({"type": "music.identify_download_failed",
+                   "customer": customer_key(customer_id),
+                   "error": type(exc).__name__}, flush=True)
+        finally:
+            import shutil
+            shutil.rmtree(workdir, ignore_errors=True)
+    queries = identification_queries(hints)
+    if not queries:
+        session = await create_music_session(
+            db_pool, customer_id=int(customer_id), kind="full_song",
+            query="", results=[],
+            destination_chat_id=destination_chat_id,
+            destination_type=destination_type,
+            note=("نام آهنگ از این فایل خوانده نشد. روی همان آهنگ "
+                  "ریپلای کنید و بنویسید «سرچ آهنگ» و بعد نام خواننده "
+                  "یا بخشی از متن آهنگ را بیاورید."),
+            source_duration=int(hints.get("duration") or 0),
+            confidence="low")
+        if client is not None:
+            await _send_music_playlist(client, entity, session)
+        return
+    preferences = await music_preferences(db_pool, int(customer_id))
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for query in queries:
+        try:
+            found = await asyncio.wait_for(
+                asyncio.to_thread(
+                    search_youtube_sync, query,
+                    source_duration=int(hints.get("duration") or 0),
+                    preferences=preferences),
+                timeout=120)
+        except Exception:
+            found = []
+        for item in found:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                merged.append(item)
+        if len(merged) >= 10:
+            break
+    # Each merged item already carries its exact-match score from the
+    # query that found it; keep the strongest ordering across queries.
+    results = sorted(
+        merged, key=lambda item: float(item.get("score") or 0),
+        reverse=True)[:20]
+    confidence = identification_confidence(hints, results)
+    note = ""
+    if confidence == "high":
+        note = "آهنگ شناسایی شد و نسخه کامل در صف ارسال است."
+    elif results:
+        note = "گزینه نزدیک را انتخاب کنید تا نسخه کامل ارسال شود."
+    session = await create_music_session(
+        db_pool, customer_id=int(customer_id), kind="full_song",
+        query=queries[0], results=results,
+        destination_chat_id=destination_chat_id,
+        destination_type=destination_type, note=note,
+        source_duration=int(hints.get("duration") or 0),
+        confidence=confidence)
+    if client is not None:
+        await _send_music_playlist(client, entity, session)
+    if confidence == "high" and results:
+        job = await enqueue_music_job(db_pool, session, 0)
+        if job is not None:
+            claimed = await claim_music_job(db_pool, int(job["id"])) \
+                if job.get("id") else job
+            if claimed is not None:
+                _spawn_callback_task(_music_process_job(claimed))
+            else:
+                _music_wakeup.set()
+
+
+async def handle_music_command(event, customer_id: str, text: str) -> bool:
+    if not getattr(event, "out", False):
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    chat_id_sender = int(getattr(event, "chat_id", 0) or 0)
+    if sender_id is not None and int(sender_id) not in {
+            int(customer_id), chat_id_sender}:
+        return False
+    query = parse_music_search_command(text)
+    full_song = is_full_song_command(text)
+    if query is None and not full_song:
+        return False
+    message = getattr(event, "message", None)
+    reply_to = getattr(message, "reply_to", None)
+    target_id = int(getattr(reply_to, "reply_to_msg_id", 0) or
+                    getattr(message, "reply_to_msg_id", 0) or 0)
+    if full_song and not target_id:
+        # Without a reply these words stay ordinary conversation.
+        return False
+    client = getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None:
+        return True
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    command_id = int(getattr(message, "id", 0) or 0)
+    key = (str(customer_id), chat_id, command_id)
+    if key in _music_seen:
+        return True
+    _music_seen.add(key)
+    now = time.monotonic()
+    if now - _music_last_search.get(str(customer_id), 0) < 3:
+        return True
+    _music_last_search[str(customer_id)] = now
+    entity = getattr(event, "chat", None) or chat_id
+    destination_chat_id, destination_type = _music_destination(
+        event, customer_id)
+
+    async def _delete_command():
+        if not await delete_command_message(client, event, chat_id, command_id):
+            print({"type": "music.delete_failed",
+                   "customer": customer_key(customer_id)}, flush=True)
+
+    _spawn_callback_task(_delete_command())
+    if full_song:
+        _spawn_callback_task(_music_run_full_song(
+            event=event, customer_id=customer_id, entity=entity,
+            destination_chat_id=destination_chat_id,
+            destination_type=destination_type))
+    elif query:
+        _spawn_callback_task(_music_run_search(
+            customer_id=customer_id, query=query, entity=entity,
+            destination_chat_id=destination_chat_id,
+            destination_type=destination_type))
+    else:
+        _spawn_callback_task(_music_run_search(
+            customer_id=customer_id, query="", entity=entity,
+            destination_chat_id=destination_chat_id,
+            destination_type=destination_type,
+            note="نام خواننده یا آهنگ را بعد از «سرچ آهنگ» بنویسید. "
+                 "نمونه : سرچ آهنگ جواد عباسی"))
+    return True
+
+
+async def _music_update_status(session_token: str, note: str):
+    session = await get_music_session(db_pool, session_token)
+    if not session:
+        return
+    await update_music_session(db_pool, session_token, note=note)
+    session["note"] = note
+    inline_message_id = session.get("inline_message_id")
+    if inline_message_id:
+        await bot_edit_inline(
+            str(inline_message_id), int(session["customer_id"]),
+            _music_playlist_text(session))
+
+
+async def _music_process_job(job):
+    customer_id = str(job["customer_id"])
+    client = clients.get(customer_id)
+    result = job.get("result") or {}
+    sent_id = 0
+    sent_chat_id = int(job.get("destination_chat_id") or 0)
+    try:
+        if client is None or not client.is_connected():
+            raise ConnectionError("client_disconnected")
+        async with _music_semaphore:
+            import tempfile
+            workdir = tempfile.mkdtemp(prefix="salf1-music-")
+            try:
+                audio = await asyncio.wait_for(
+                    asyncio.to_thread(download_audio_sync, result, workdir),
+                    timeout=1800)
+                caption_lines = ["آهنگ کامل ارسال شد."]
+                if audio.get("artist"):
+                    caption_lines.append(
+                        f"خواننده | {html.escape(str(audio['artist']))}")
+                if audio.get("title"):
+                    caption_lines.append(
+                        f"عنوان | {html.escape(str(audio['title']))}")
+                caption_lines.append(
+                    f"مدت | {music_format_duration(audio.get('duration'))}")
+                caption_lines.append(
+                    f"منبع | {html.escape(str(audio.get('channel') or 'یوتیوب'))}")
+                caption_lines.append(f"لینک | {html.escape(str(audio['url']))}")
+                caption = "\n".join(caption_lines)
+                attributes = [tl_types.DocumentAttributeAudio(
+                    duration=int(audio.get("duration") or 0),
+                    title=str(audio.get("title") or "")[:200] or None,
+                    performer=str(audio.get("artist") or "")[:120] or None,
+                )]
+                destination = (
+                    "me" if job.get("destination_type") == "saved_messages"
+                    else int(job["destination_chat_id"]))
+                try:
+                    sent = await client.send_file(
+                        destination, audio["path"], caption=caption,
+                        parse_mode="html", attributes=attributes,
+                        thumb=audio.get("thumb") or None,
+                        force_document=False)
+                except Exception:
+                    # Same chat not permitted: Saved Messages, with note.
+                    sent = await client.send_file(
+                        "me", audio["path"],
+                        caption=caption + "\nتوجه | ارسال در گفتگوی مقصد "
+                        "ممکن نبود و آهنگ در پیام‌های ذخیره‌شده ذخیره شد.",
+                        parse_mode="html", attributes=attributes,
+                        thumb=audio.get("thumb") or None,
+                        force_document=False)
+                    sent_chat_id = int(customer_id)
+                sent_id = int(getattr(sent, "id", 0) or 0)
+            finally:
+                import shutil
+                shutil.rmtree(workdir, ignore_errors=True)
+        await mark_music_job_sent(db_pool, job, sent_chat_id, sent_id)
+        await _music_update_status(
+            str(job["session_token"]), "آهنگ کامل ارسال شد.")
+        print({"type": "music.sent", "customer": customer_key(customer_id)},
+              flush=True)
+    except FloodWaitError as exc:
+        if sent_id:
+            await mark_music_job_sent(db_pool, job, sent_chat_id, sent_id)
+            return
+        delay = max(1, int(getattr(exc, "seconds", 30) or 30))
+        await mark_music_job_retry(db_pool, job, "flood_wait", delay)
+        _music_wakeup.set()
+    except Exception as exc:
+        if sent_id:
+            await mark_music_job_sent(db_pool, job, sent_chat_id, sent_id)
+            return
+        permanent = download_is_permanent(exc)
+        delay = min(600, 30 * 2 ** min(int(job.get("attempts") or 1), 4))
+        status = await mark_music_job_retry(
+            db_pool, job, type(exc).__name__, delay,
+            max_attempts=1 if permanent else 3)
+        print({"type": "music.failed",
+               "customer": customer_key(customer_id),
+               "error": type(exc).__name__, "status": status}, flush=True)
+        if status == "failed":
+            await _music_update_status(
+                str(job["session_token"]),
+                "ارسال آهنگ انجام نشد. گزینه دیگری را انتخاب کنید یا "
+                "دوباره جستجو کنید.")
+            if client is not None and client.is_connected():
+                try:
+                    await client.send_message(
+                        "me",
+                        "<b>ارسال آهنگ انجام نشد.</b>\n\n"
+                        "منبع در دسترس نیست یا دانلود آن ممکن نشد. "
+                        "نسخه‌ای ساخته نشد.",
+                        parse_mode="html", link_preview=False)
+                except Exception:
+                    pass
+        else:
+            _music_wakeup.set()
+
+
+async def music_loop():
+    while True:
+        try:
+            if db_pool is not None:
+                rows = await claim_due_music_jobs(db_pool, 2)
+                ready = [r for r in rows if str(r["customer_id"]) in clients]
+                if ready:
+                    await asyncio.gather(
+                        *(_music_process_job(r) for r in ready))
+                    continue
+                if rows:
+                    await asyncio.sleep(5)
+                    continue
+        except Exception as exc:
+            print(f"Music loop error: {type(exc).__name__}", flush=True)
+        try:
+            await asyncio.wait_for(_music_wakeup.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+        _music_wakeup.clear()
+
+
 # ---------------------------------------------------------------------------
 # Video note: reply «ویدیو گرد» on a video and the self re-sends it in
 # the same chat as a round video note. Command deleted, error only in
@@ -6821,6 +7381,9 @@ async def message_event(event, customer_id: str):
         return
 
     if await handle_profile_posts_command(event, customer_id, text):
+        return
+
+    if await handle_music_command(event, customer_id, text):
         return
 
     if await handle_download_command(event, customer_id, text):
@@ -12432,6 +12995,7 @@ async def self_features_text(user_id: int):
 حذف پیام : 【 آماده 】
 تگ اعضا : 【 آماده 】
 دانلود رسانه : 【 آماده 】
+سرچ آهنگ : 【 آماده 】
 ویدیو گرد : 【 آماده 】
 قابلیت‌های فعال : 【 {active_count} 】
 
@@ -12475,8 +13039,8 @@ async def self_features_text(user_id: int):
 {rich_button_row(rich_button("› خوشامدگویی و تعامل اعضا", "member_automation", "success"))}
 {rich_button_row(rich_button("› انیمیشن", "anim", "success"), rich_button("› ترجمه", "tr_main", "success"))}
 {rich_button_row(rich_button("› حذف پیام", "delete_reply", "success"), rich_button("› تگ اعضا", "tag_members", "success"))}
-{rich_button_row(rich_button("› دانلود رسانه", "download_media", "success"), rich_button("› ویدیو گرد", "video_note", "success"))}
-{rich_button_row(rich_button("› حضور پایدار در کال", "call_presence"))}
+{rich_button_row(rich_button("› دانلود رسانه", "download_media", "success"), rich_button("› سرچ آهنگ", "music_search", "success"))}
+{rich_button_row(rich_button("› ویدیو گرد", "video_note", "success"), rich_button("› حضور پایدار در کال", "call_presence"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
 """
 
@@ -14056,6 +14620,35 @@ async def process_inline_query(inline_query: dict):
     from_user = inline_query.get("from") or {}
     if not query_id or not from_user.get("id"):
         return
+    raw_query = str(inline_query.get("query") or "").strip()
+    if raw_query.startswith("music:"):
+        token = raw_query.split(":", 1)[1].strip()
+        session = await get_music_session(db_pool, token)
+        if not session or int(session["customer_id"]) != int(from_user["id"]):
+            await bot_api(
+                "answerInlineQuery",
+                {"inline_query_id": query_id, "results": [],
+                 "cache_time": 0, "is_personal": True},
+                timeout=10,
+            )
+            return
+        result = await bot_api(
+            "answerInlineQuery",
+            {"inline_query_id": query_id,
+             "results": [_music_inline_result(session)],
+             "cache_time": 0, "is_personal": True},
+            timeout=10,
+        )
+        if isinstance(result, dict) and result.get("ok"):
+            return
+        await bot_api(
+            "answerInlineQuery",
+            {"inline_query_id": query_id,
+             "results": [_music_inline_result(session, plain=True)],
+             "cache_time": 0, "is_personal": True},
+            timeout=10,
+        )
+        return
     if not is_inline_panel_query(inline_query.get("query")):
         await bot_api(
             "answerInlineQuery",
@@ -14230,6 +14823,82 @@ async def process_callback(callback_query: dict):
 
     if data == "download_media":
         await bot_edit(chat_id, message_id, await download_media_page(user_id))
+        return
+
+    if data == "music_search":
+        await bot_edit(chat_id, message_id, await music_search_page(user_id))
+        return
+
+    if data.startswith("music:"):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        token = parts[2] if len(parts) > 2 else ""
+        session = await get_music_session(db_pool, token)
+        if not session or int(session["customer_id"]) != user_id:
+            await bot_edit(
+                chat_id, message_id,
+                "<b>Sᴀʟғ1 · سرچ آهنگ</b>\n\nاین پلی‌لیست منقضی شده است. "
+                "دوباره بنویسید «سرچ آهنگ» و نام خواننده یا آهنگ را بیاورید.")
+            return
+        if inline_message_id:
+            await update_music_session(
+                db_pool, token, inline_message_id=str(inline_message_id))
+            session["inline_message_id"] = str(inline_message_id)
+        if action == "close":
+            await update_music_session(db_pool, token, status="closed",
+                                       note="پلی‌لیست بسته شد.")
+            session["status"] = "closed"
+            session["note"] = "پلی‌لیست بسته شد."
+            await bot_edit(chat_id, message_id,
+                           _music_playlist_text(session))
+            return
+        if action == "page":
+            try:
+                page = int(parts[3])
+            except (IndexError, ValueError):
+                page = 0
+            total_pages = max(
+                1, (len(session.get("results") or []) + MUSIC_PAGE_SIZE - 1)
+                // MUSIC_PAGE_SIZE)
+            page = max(0, min(page, total_pages - 1))
+            await update_music_session(db_pool, token, page=page)
+            session["page"] = page
+            await bot_edit(chat_id, message_id,
+                           _music_playlist_text(session, page=page))
+            return
+        if action == "pick":
+            try:
+                index = int(parts[3])
+            except (IndexError, ValueError):
+                index = -1
+            job = await enqueue_music_job(db_pool, session, index)
+            if job is None:
+                await bot_edit(
+                    chat_id, message_id,
+                    _music_playlist_text(
+                        session, note="این گزینه دیگر در دسترس نیست."))
+                return
+            results = session.get("results") or []
+            if 0 <= index < len(results):
+                _spawn_callback_task(record_music_pick(
+                    db_pool, user_id,
+                    str(results[index].get("channel") or "")))
+            note = "آهنگ انتخاب شد و در صف ارسال است."
+            await update_music_session(db_pool, token, note=note)
+            session["note"] = note
+            await bot_edit(chat_id, message_id,
+                           _music_playlist_text(session))
+            if job.get("status") == "sent":
+                await _music_update_status(token, "آهنگ کامل ارسال شد.")
+            elif job.get("id"):
+                claimed = await claim_music_job(db_pool, int(job["id"]))
+                if claimed is not None:
+                    _spawn_callback_task(_music_process_job(claimed))
+                else:
+                    _music_wakeup.set()
+            else:
+                _spawn_callback_task(_music_process_job(job))
+            return
         return
 
     if data == "video_note":
@@ -16626,6 +17295,14 @@ async def main():
                     f"{type(exc).__name__}: {exc}"
                 )
             try:
+                await init_music_tables(db_pool)
+                print("Salf1 music search schema ready.")
+            except Exception as exc:
+                print(
+                    f"WARNING: music search feature unavailable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            try:
                 await init_private_auto_reply_tables(db_pool)
                 print("Salf1 private auto reply schema ready.")
             except Exception as exc:
@@ -16705,6 +17382,7 @@ async def main():
             tasks.append(asyncio.create_task(timed_media_loop()))
             tasks.append(asyncio.create_task(copy_loop()))
             tasks.append(asyncio.create_task(download_loop()))
+            tasks.append(asyncio.create_task(music_loop()))
             tasks.append(asyncio.create_task(bot_presence_loop()))
             if call_presence_controller is not None:
                 tasks.append(asyncio.create_task(call_presence_controller.run_forever()))

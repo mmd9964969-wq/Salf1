@@ -1,0 +1,108 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from music_search import (
+    format_duration, identification_confidence, identification_queries,
+    is_full_song_command, normalize_text, parse_music_search_command,
+    playlist_lines, rank_results, result_label,
+)
+
+
+def entry(video_id, title, channel, duration=220, views=500000):
+    return {"id": video_id, "title": title, "channel": channel,
+            "duration": duration, "view_count": views}
+
+
+def test_parse_persian_english_mixed_queries():
+    assert parse_music_search_command("سرچ آهنگ جواد عباسی") == "جواد عباسی"
+    assert parse_music_search_command("سرچ آهنگ Adele Hello") == "Adele Hello"
+    assert parse_music_search_command(
+        "جستجوی آهنگ محسن چاوشی سنگ صبور") == "محسن چاوشی سنگ صبور"
+    assert parse_music_search_command("سرچ آهنگ") == ""
+    assert parse_music_search_command("سلام سرچ آهنگ جواد") is None
+    assert is_full_song_command("ادامه آهنگ")
+    assert is_full_song_command("نسخه کامل موزیک")
+    assert not is_full_song_command("ادامه بده")
+
+
+def test_normalization_arabic_persian():
+    assert normalize_text("جواد عباسي") == normalize_text("جواد عباسی")
+    assert normalize_text("آهنگِ من") == "آهنگ من"
+
+
+def test_ranking_exact_official_beats_cover_remix_live_shorts():
+    results = rank_results("Adele Hello", [
+        entry("cover", "Hello - Adele (Cover)", "Some Singer"),
+        entry("remix", "Adele - Hello (Remix)", "DJ Mix"),
+        entry("live", "Adele - Hello (Live)", "Concert Channel"),
+        entry("short", "Adele Hello #shorts", "Clips", duration=35),
+        entry("official", "Adele - Hello (Official Audio)",
+              "Adele - Topic", duration=295, views=2000000),
+    ])
+    assert results[0]["id"] == "official"
+    assert results[0]["artist"] == "Adele"
+    assert results[0]["title"] == "Hello"
+    assert results[-1]["id"] == "short"
+
+
+def test_ranking_persian_artist_any_artist_not_hardcoded():
+    results = rank_results("محسن چاوشی سنگ صبور", [
+        entry("cover", "سنگ صبور - کاور", "خواننده دیگر"),
+        entry("exact", "محسن چاوشی - سنگ صبور", "Mohsen Chavoshi - Topic"),
+        entry("other", "محسن چاوشی - آهنگ دیگر", "Mohsen Chavoshi"),
+    ])
+    assert results[0]["id"] == "exact"
+    results_en = rank_results("Ed Sheeran Perfect", [
+        entry("karaoke", "Ed Sheeran - Perfect (Karaoke)", "Karaoke"),
+        entry("exact2", "Ed Sheeran - Perfect (Official Audio)",
+              "Ed Sheeran - Topic", duration=263),
+    ])
+    assert results_en[0]["id"] == "exact2"
+
+
+def test_wanted_remix_not_penalised():
+    results = rank_results("Adele Hello remix", [
+        entry("official", "Adele - Hello (Official Audio)", "Adele - Topic"),
+        entry("remix", "Adele - Hello (Remix)", "DJ Channel"),
+    ])
+    assert results[0]["id"] == "remix"
+
+
+def test_dedupe_same_recording():
+    results = rank_results("Adele Hello", [
+        entry("one", "Adele - Hello", "Adele - Topic", duration=295),
+        entry("two", "Adele - Hello", "Adele - Topic", duration=296),
+    ])
+    assert len(results) == 1
+
+
+def test_identification_queries_and_confidence():
+    hints = {"artist": "Adele", "title": "Hello", "filename": "",
+             "caption": "", "duration": 40}
+    assert identification_queries(hints)[0] == "Adele Hello"
+    results = rank_results("Adele Hello", [
+        entry("official", "Adele - Hello (Official Audio)",
+              "Adele - Topic", duration=295, views=2000000),
+        entry("cover", "Hello Cover", "Other"),
+    ], source_duration=40)
+    assert identification_confidence(hints, results) == "high"
+    assert identification_queries(
+        {"artist": "", "title": "", "filename": "", "caption": ""}) == []
+    assert identification_confidence({}, []) == "none"
+
+
+def test_playlist_labels_and_duration():
+    session = {"results": [
+        {"artist": "Adele", "title": "Hello", "channel": "Adele - Topic",
+         "duration": 295},
+        {"artist": "جواد عباسی", "title": "آهنگ نمونه",
+         "channel": "Javad Abbasi", "duration": 245},
+    ]}
+    lines = playlist_lines(session, 0)
+    assert "Hello" in lines[0] and "4:55" in lines[0]
+    assert "جواد عباسی" in lines[1]
+    assert result_label(0, session["results"][0]).startswith("1. Adele")
+    assert format_duration(3661) == "1:01:01"
+    assert format_duration(0) == "نامشخص"
