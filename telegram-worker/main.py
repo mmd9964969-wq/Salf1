@@ -179,7 +179,7 @@ from pinned_tag import (
     link_matches_group, next_due_at as pinned_tag_next_due_at,
     parse_interval_seconds, parse_pinned_link, parse_target_count,
     pinned_tag_excluded_user_ids, pinned_tag_pending_counts,
-    recent_pinned_tag_delivery, render_pinned_tag,
+    recent_active_sender_ids, recent_pinned_tag_delivery, render_pinned_tag,
     save_pinned_tag_settings, select_online_candidate,
     validate_tag_text,
 )
@@ -11225,7 +11225,7 @@ _pinned_tag_wakeup = asyncio.Event()
 def _pinned_tag_status_text(settings) -> str:
     return {
         CAMPAIGN_RUNNING: "در حال انجام",
-        CAMPAIGN_WAITING_ONLINE: "منتظر عضو آنلاین",
+        CAMPAIGN_WAITING_ONLINE: "منتظر عضو آنلاین یا فعال",
         CAMPAIGN_PAUSED_ERROR: "متوقف به علت خطا",
         CAMPAIGN_COMPLETED: "تمام شده",
         CAMPAIGN_STOPPED: "متوقف شده",
@@ -11300,7 +11300,7 @@ async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
         f"<code>{html.escape(str(settings.get('tag_text') or 'تنظیم نشده')[:260])}</code>",
         "",
         "هر تگ به صورت ریپلای روی همان پیام پین‌شده ارسال می‌شود.",
-        "در کمپین فقط عضو آنلاین همان لحظه انتخاب می‌شود؛ عضو خوابیده و آفلاین تگ نمی‌شود و کسی دوبار تگ نمی‌شود.",
+        "در کمپین فقط عضو آنلاین یا عضوی که در 5 دقیقه اخیر در گروه فعال بوده انتخاب می‌شود؛ عضو خوابیده و آفلاین تگ نمی‌شود و کسی دوبار تگ نمی‌شود.",
         "تازه‌واردها جدا از تعداد کمپین‌اند و تا وقتی فعال باشند، هر عضو تازه تگ می‌شود.",
         "عضو تازه اول خوشامد می‌گیرد و بعد با همین صف روی پیام پین‌شده تگ می‌شود؛ یادآوری پین قبلی همزمان ارسال نمی‌شود.",
         "فاصله کمتر از 2 دقیقه قبول نمی‌شود تا اسپم نشود.",
@@ -11366,8 +11366,8 @@ async def pinned_tag_confirm_view(user_id: int, chat_id: int):
         "<b>متن دقیق تگ</b>",
         f"<code>{html.escape(str(settings.get('tag_text') or '')[:500])}</code>",
         "",
-        "هر تگ ریپلای روی پیام پین‌شده است و فقط عضو آنلاین انتخاب می‌شود.",
-        "اگر عضو آنلاین تازه‌ای نباشد، کار منتظر می‌ماند و سراغ آفلاین‌ها نمی‌رود.",
+        "هر تگ ریپلای روی پیام پین‌شده است و فقط عضو آنلاین یا فعال در 5 دقیقه اخیر انتخاب می‌شود.",
+        "اگر عضو آنلاین یا فعال تازه‌ای نباشد، کار منتظر می‌ماند و سراغ آفلاین‌ها نمی‌رود.",
     ]
     buttons = [
         rich_button_row(rich_button(
@@ -11579,12 +11579,52 @@ async def _pinned_tag_campaign_step() -> bool:
             entity = await client.get_entity(chat_id)
             if not member_automation_is_group(entity):
                 raise ValueError("not_group")
-            users = list(await client.get_participants(entity, limit=10000))
             excluded = await pinned_tag_excluded_user_ids(
                 db_pool, customer_id, chat_id)
             owner_id = int(me_cache.get(str(customer_id)) or customer_id)
-            candidate = select_online_candidate(
-                users, owner_id=owner_id, excluded_ids=excluded)
+            # Telegram hides exact online status for many members, so a
+            # busy group can show nobody as UserStatusOnline.  Members
+            # who sent a message here in the last few minutes are
+            # demonstrably active now; use them first, then fall back to
+            # confirmed-online participants.  Sleeping/offline members
+            # are still never selected.
+            recent_messages = []
+            async for recent_message in client.iter_messages(
+                    entity, limit=300):
+                recent_messages.append(recent_message)
+                sent_at = getattr(recent_message, "date", None)
+                if sent_at is not None:
+                    if sent_at.tzinfo is None:
+                        sent_at = sent_at.replace(tzinfo=timezone.utc)
+                    if (datetime.now(timezone.utc) - sent_at).total_seconds() > 300:
+                        break
+            recent_ids = recent_active_sender_ids(
+                recent_messages, owner_id=owner_id, excluded_ids=excluded)
+            candidate = None
+            candidate_source = ""
+            for sender_id in recent_ids:
+                sender = await client.get_entity(sender_id)
+                if getattr(sender, "bot", False) \
+                        or getattr(sender, "deleted", False):
+                    continue
+                candidate = sender
+                candidate_source = "recent_activity"
+                break
+            participants_count = 0
+            status_counts = {}
+            if candidate is None:
+                users = list(await client.get_participants(
+                    entity, limit=10000))
+                participants_count = len(users)
+                for participant in users:
+                    status_name = type(
+                        getattr(participant, "status", None)).__name__
+                    status_counts[status_name] = \
+                        status_counts.get(status_name, 0) + 1
+                candidate = select_online_candidate(
+                    users, owner_id=owner_id, excluded_ids=excluded)
+                if candidate is not None:
+                    candidate_source = "confirmed_online"
             if candidate is None:
                 await db_pool.execute("""
                     update salf1_pinned_tag_settings
@@ -11594,7 +11634,11 @@ async def _pinned_tag_campaign_step() -> bool:
                     where customer_id=$1 and chat_id=$2
                       and campaign_status in ('running', 'waiting_online')
                 """, customer_id, chat_id, WAITING_RECHECK_SECONDS)
-                _pinned_tag_log("waiting_online", customer_id, chat_id)
+                _pinned_tag_log(
+                    "waiting_online", customer_id, chat_id,
+                    recent_active=len(recent_ids),
+                    participants=participants_count,
+                    status_counts=status_counts)
                 continue
             rendered = render_pinned_tag(settings["tag_text"], candidate)
             inserted = await enqueue_pinned_tag(
@@ -11608,7 +11652,8 @@ async def _pinned_tag_campaign_step() -> bool:
                     where customer_id=$1 and chat_id=$2
                 """, customer_id, chat_id)
                 _pinned_tag_log("queued", customer_id, chat_id,
-                                source="campaign")
+                                source="campaign",
+                                candidate_source=candidate_source)
         except FloodWaitError as exc:
             delay = max(WAITING_RECHECK_SECONDS,
                         int(getattr(exc, "seconds", 0) or 0) + 1)
@@ -14373,7 +14418,7 @@ async def process_callback(callback_query: dict):
                             or MIN_INTERVAL_SECONDS))
                     await save_pinned_tag_settings(
                         db_pool, user_id, target_group, group_title, settings)
-                    note = "تگ شروع شد. فقط عضو آنلاین و با فاصله تنظیم‌شده تگ می‌شود."
+                    note = "تگ شروع شد. فقط عضو آنلاین یا فعال و با فاصله تنظیم‌شده تگ می‌شود."
                     _pinned_tag_wakeup.set()
                 view = await pinned_tag_view(user_id, target_group, note)
             except Exception as exc:

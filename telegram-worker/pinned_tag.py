@@ -25,6 +25,10 @@ DEFAULT_TARGET_COUNT = 50
 MAX_TARGET_COUNT = 500
 MAX_TEXT_LENGTH = 3500
 WAITING_RECHECK_SECONDS = 60
+# Telegram hides exact last-seen/online status for many members.  A member
+# who sent a message in this group within this window is demonstrably
+# active now, even when their status object only says "recently".
+RECENT_ACTIVITY_SECONDS = 300
 
 CAMPAIGN_OFF = "off"
 CAMPAIGN_RUNNING = "running"
@@ -189,6 +193,43 @@ def select_online_candidate(users, *, owner_id: int, excluded_ids=(),
             continue
         return user
     return None
+
+
+def recent_active_sender_ids(messages, *, owner_id: int, excluded_ids=(),
+                             now: datetime | None = None,
+                             window_seconds: int = RECENT_ACTIVITY_SECONDS
+                             ) -> list[int]:
+    """Sender ids active in the group in the last few minutes, newest first.
+
+    This is the privacy-safe online signal: Telegram often reports a
+    currently active member only as UserStatusRecently when last-seen is
+    hidden, so confirmed-online status alone can find nobody in a busy
+    group.  Sending a group message minutes ago proves the member is not
+    sleeping/inactive.  Anonymous/channel senders (non-positive ids),
+    the owner and already tagged/queued members are skipped.
+    """
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    excluded = {int(v) for v in (excluded_ids or ()) if int(v or 0) > 0}
+    result: list[int] = []
+    seen: set[int] = set()
+    for message in messages or []:
+        sender_id = int(_field(message, "sender_id", 0) or 0)
+        sent_at = _field(message, "date", None)
+        if sender_id <= 0 or sender_id == int(owner_id or 0) \
+                or sender_id in excluded or sender_id in seen:
+            continue
+        if not isinstance(sent_at, datetime):
+            continue
+        if sent_at.tzinfo is None:
+            sent_at = sent_at.replace(tzinfo=timezone.utc)
+        age = (current - sent_at).total_seconds()
+        if age < -60 or age > max(1, int(window_seconds)):
+            continue
+        seen.add(sender_id)
+        result.append(sender_id)
+    return result
 
 
 def mention_html(user: Any) -> str:

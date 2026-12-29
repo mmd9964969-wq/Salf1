@@ -16,6 +16,7 @@ from pinned_tag import (
     parse_interval_seconds,
     parse_pinned_link,
     parse_target_count,
+    recent_active_sender_ids,
     render_pinned_tag,
     select_online_candidate,
 )
@@ -129,6 +130,27 @@ def test_select_skips_offline_sleeping_bots_deleted_self_duplicates():
     # Nobody new online: wait, never fall back to offline members.
     assert select_online_candidate(
         users[:7], owner_id=10, excluded_ids={16}, now=now) is None
+
+
+def test_recent_group_activity_counts_as_online_when_status_hidden():
+    now = datetime.now(timezone.utc)
+    def message(sender_id, minutes_ago):
+        return SimpleNamespace(
+            sender_id=sender_id,
+            date=now - timedelta(minutes=minutes_ago))
+    messages = [
+        message(10, 0),       # owner
+        message(-100123, 0),  # anonymous/channel sender
+        message(31, 1),       # active now, status may be hidden
+        message(31, 2),       # duplicate sender
+        message(32, 4),       # already tagged
+        message(33, 6),       # too old: not proven active now
+        message(34, 3),
+    ]
+    assert recent_active_sender_ids(
+        messages, owner_id=10, excluded_ids={32}, now=now) == [31, 34]
+    assert recent_active_sender_ids(
+        [message(35, 30)], owner_id=10, now=now) == []
 
 
 def test_render_exact_text_and_mention():
