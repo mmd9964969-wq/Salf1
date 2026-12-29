@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.request import Request, urlopen
 
 COMMAND = "دانلود"
 # Telegram upload ceiling for a non-Premium account is 2 GB. Stay below
@@ -45,7 +46,8 @@ _PERMANENT_MARKERS = (
     "age restricted", "not available", "unavailable", "removed",
     "does not exist", "404", "unsupported url", "no video formats",
     "requested content is not available", "rate-limit reached",
-    "checkpoint", "challenge_required",
+    "checkpoint", "challenge_required", "unable to extract user id",
+    "log in to access", "login to access", "you need to log in",
 )
 
 
@@ -74,8 +76,38 @@ def parse_download_command(text: str) -> dict[str, str] | None:
     host = (parsed.hostname or "").lower()
     segments = [s for s in parsed.path.split("/") if s]
     if host in _INSTAGRAM_HOSTS:
+        query = parse_qs(parsed.query)
+        # Story forms: /stories/<username>[/<story-id>] and
+        # /stories/highlights/<highlight-id>. Public stories are
+        # attempted without cookies; login-required ones error clearly
+        # in Saved Messages instead of being silently ignored.
+        if segments and segments[0].lower() == "stories":
+            if len(segments) == 3 and segments[1].lower() == "highlights" \
+                    and segments[2].isdigit():
+                return {"source": "instagram", "url":
+                        f"https://www.instagram.com/stories/highlights/"
+                        f"{segments[2]}/"}
+            if len(segments) in (2, 3) \
+                    and re.fullmatch(r"[A-Za-z0-9._]{1,30}", segments[1]) \
+                    and segments[1].lower() != "highlights" \
+                    and (len(segments) == 2 or segments[2].isdigit()):
+                path = "/stories/" + "/".join(segments[1:]) + "/"
+                return {"source": "instagram",
+                        "url": f"https://www.instagram.com{path}"}
+            return None
+        # Shared story/highlight links: /s/<token>?story_media_id=<id>
+        # and /share/<token>. The redirect is resolved and revalidated
+        # at download time; only Instagram destinations are accepted.
+        if len(segments) == 2 and segments[0].lower() in {"s", "share"} \
+                and re.fullmatch(r"[A-Za-z0-9._~%=-]{4,300}", segments[1]):
+            media_id = (query.get("story_media_id") or [""])[0]
+            suffix = (f"?story_media_id={media_id}"
+                      if media_id.isdigit() else "")
+            return {"source": "instagram", "url":
+                    f"https://www.instagram.com/{segments[0].lower()}/"
+                    f"{segments[1]}/{suffix}"}
         # /p/<id>, /reel/<id>, /reels/<id>, /tv/<id>, optionally with a
-        # username segment before them. Stories need a login: excluded.
+        # username segment before them.
         kinds = {"p", "reel", "reels", "tv"}
         if not any(seg.lower() in kinds for seg in segments):
             return None
@@ -105,11 +137,38 @@ def source_label(source: str) -> str:
     return "اینستاگرام" if source == "instagram" else "یوتیوب"
 
 
+def is_instagram_story_url(url: str) -> bool:
+    try:
+        parsed = urlparse(str(url or ""))
+    except Exception:
+        return False
+    segments = [s for s in parsed.path.split("/") if s]
+    return (parsed.hostname or "").lower() in _INSTAGRAM_HOSTS and bool(
+        segments) and segments[0].lower() in {"stories", "s"}
+
+
+def story_id_from_url(url: str) -> str:
+    parsed = urlparse(str(url or ""))
+    segments = [s for s in parsed.path.split("/") if s]
+    if len(segments) == 3 and segments[0].lower() == "stories" \
+            and segments[2].isdigit():
+        return segments[2]
+    media_id = (parse_qs(parsed.query).get("story_media_id") or [""])[0]
+    return media_id if media_id.isdigit() else ""
+
+
 def error_text(source: str, url: str) -> str:
+    if source == "instagram" and is_instagram_story_url(url):
+        detail = ("این استوری عمومی در دسترس نیست. ممکن است منقضی شده "
+                  "باشد یا دیدن آن به ورود به حساب اینستاگرام نیاز داشته "
+                  "باشد. رمز و کوکی اینستاگرام گرفته نمی‌شود و نسخه‌ای "
+                  "ساخته نشد.")
+    else:
+        detail = ("رسانه در دسترس نیست یا برای دیدن آن ورود به حساب لازم "
+                  "است. نسخه‌ای ساخته نشد.")
     return (
         "<b>دانلود انجام نشد.</b>\n\n"
-        "رسانه در دسترس نیست یا برای دیدن آن ورود به حساب لازم است. "
-        "نسخه‌ای ساخته نشد.\n\n"
+        f"{detail}\n\n"
         f"مبدأ | {source_label(source)}\n"
         f"لینک | {html.escape(url)}"
     )
@@ -190,8 +249,11 @@ def caption_with_description(meta: str, description: str) -> tuple[str, list[str
 def build_caption(*, source: str, url: str, title: str = "",
                   uploader: str = "", quality: str = "",
                   total_bytes: int = 0, count: int = 1,
-                  capped: bool = False, description: str = "") -> str:
+                  capped: bool = False, description: str = "",
+                  media_type: str = "") -> str:
     lines = ["دانلود ذخیره شد.", f"مبدأ | {source_label(source)}"]
+    if media_type:
+        lines.append(f"نوع | {html.escape(media_type)}")
     clean_title = " ".join(str(title or "").split())[:300]
     # Instagram titles repeat the caption; the full caption follows
     # below, so the duplicated title line is dropped there.
@@ -363,7 +425,8 @@ def _format_selector(height_cap: int | None = None) -> str:
     )
 
 
-def _ydl_options(workdir: str, height_cap: int | None = None) -> dict:
+def _ydl_options(workdir: str, height_cap: int | None = None,
+                 *, story: bool = False) -> dict:
     return {
         "format": _format_selector(height_cap),
         "outtmpl": os.path.join(
@@ -381,6 +444,9 @@ def _ydl_options(workdir: str, height_cap: int | None = None) -> dict:
         "max_filesize": MAX_SEND_BYTES,
         "writethumbnail": False,
         "ignoreerrors": False,
+        # A photo story has no video formats. Let the probe return its
+        # metadata/thumbnails so the highest image can be saved.
+        "ignore_no_formats_error": bool(story),
     }
 
 
@@ -452,25 +518,112 @@ def _entry_heights(entry: dict) -> list[int]:
     return heights
 
 
+def _resolve_instagram_share(url: str) -> str:
+    """Resolve /share/ and /s/ links, accepting Instagram only.
+
+    No cookies are sent. A redirect leaving Instagram, or landing on
+    an unsupported Instagram path, is a permanent unsupported error.
+    """
+    parsed = urlparse(url)
+    segments = [s for s in parsed.path.split("/") if s]
+    if not segments or segments[0].lower() not in {"s", "share"}:
+        return url
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urlopen(request, timeout=30) as response:
+            final = response.geturl()
+    except Exception:
+        return url  # let the extractor produce the real error
+    final_parsed = urlparse(final)
+    if (final_parsed.hostname or "").lower() not in _INSTAGRAM_HOSTS:
+        raise LookupError("unsupported url")
+    checked = parse_download_command(f"{COMMAND} {final}")
+    if not checked or checked["source"] != "instagram":
+        # Instagram often redirects logged-out story shares to login.
+        raise LookupError("login required")
+    resolved = checked["url"]
+    media_id = story_id_from_url(url)
+    if media_id and not story_id_from_url(resolved) \
+            and is_instagram_story_url(resolved):
+        resolved += f"?story_media_id={media_id}"
+    return resolved
+
+
+def _fetch_image_file(image_url: str, target: Path) -> Path:
+    request = Request(image_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urlopen(request, timeout=60) as response:
+        content_type = (response.headers.get_content_type()
+                        if response.headers else "")
+        data = response.read(MAX_SEND_BYTES + 1)
+    if not data or len(data) > MAX_SEND_BYTES:
+        raise LookupError("download_unavailable")
+    ext = {".jpg", ".jpeg", ".png", ".webp"}
+    suffix = Path(urlparse(image_url).path).suffix.lower()
+    if suffix not in ext:
+        suffix = {"image/png": ".png", "image/webp": ".webp"}.get(
+            content_type, ".jpg")
+    target = target.with_suffix(suffix)
+    target.write_bytes(data)
+    return target
+
+
+def _story_photo_files(entries: list[dict], workdir: str) -> list[Path]:
+    """Save highest-resolution image for each photo-story entry."""
+    files: list[Path] = []
+    for index, entry in enumerate(entries):
+        candidates = []
+        for thumb in entry.get("thumbnails") or []:
+            if thumb.get("url"):
+                area = int(thumb.get("width") or 0) * int(
+                    thumb.get("height") or 0)
+                candidates.append((area, str(thumb["url"])))
+        direct = str(entry.get("url") or "")
+        if Path(urlparse(direct).path).suffix.lower() in {
+                ".jpg", ".jpeg", ".png", ".webp"}:
+            candidates.append((0, direct))
+        if entry.get("thumbnail"):
+            candidates.append((0, str(entry["thumbnail"])))
+        if not candidates:
+            continue
+        best_url = max(candidates)[1]
+        files.append(_fetch_image_file(
+            best_url, Path(workdir) / f"{index:03d}-story.jpg"))
+    return files
+
+
 def _download_sync(url: str, workdir: str) -> dict[str, Any]:
     from yt_dlp import YoutubeDL
 
+    url = _resolve_instagram_share(url)
+    story = is_instagram_story_url(url)
     # Probe first: caption, uploader and the real quality ladder all
     # come from the source itself, never from a guess.
-    with YoutubeDL(_ydl_options(workdir)) as ydl:
+    with YoutubeDL(_ydl_options(workdir, story=story)) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:
         raise LookupError("download_unavailable")
     entries = [e for e in (info.get("entries") or []) if e] or [info]
+    wanted_story = story_id_from_url(url)
+    if wanted_story:
+        matched = [e for e in entries
+                   if str(e.get("id") or "") == wanted_story]
+        if matched:
+            entries = matched
     first = entries[0]
     title = str(first.get("title") or info.get("title") or "")
     uploader = str(first.get("uploader") or first.get("channel")
                    or info.get("uploader") or info.get("channel") or "")
+    if story and not uploader:
+        segments = [s for s in urlparse(url).path.split("/") if s]
+        if len(segments) >= 2 and segments[1].lower() != "highlights":
+            uploader = segments[1]
     description = str(first.get("description")
                       or info.get("description") or "").strip()
 
     variants: list[dict[str, Any]] = []
     files: list[Path] = []
+    if story and not any(_entry_heights(e) for e in entries):
+        files = _story_photo_files(entries, workdir)
     # Various qualities apply to a single video. An Instagram album
     # keeps its original order at the highest quality instead of
     # exploding into a copy of every item at every quality.
@@ -482,7 +635,7 @@ def _download_sync(url: str, workdir: str) -> dict[str, Any]:
             subdir = Path(workdir) / f"q{target}"
             subdir.mkdir(parents=True, exist_ok=True)
             try:
-                with YoutubeDL(_ydl_options(str(subdir), target)) as ydl:
+                with YoutubeDL(_ydl_options(str(subdir), target, story=story)) as ydl:
                     ydl.extract_info(url, download=True)
             except Exception:
                 if not variants:
@@ -504,7 +657,7 @@ def _download_sync(url: str, workdir: str) -> dict[str, Any]:
         if variants:
             files = [Path(variants[0]["path"])]
     if not files:
-        with YoutubeDL(_ydl_options(workdir)) as ydl:
+        with YoutubeDL(_ydl_options(workdir, story=story)) as ydl:
             ydl.extract_info(url, download=True)
         files = sorted(
             (p for p in Path(workdir).iterdir()
@@ -552,6 +705,10 @@ def _download_sync(url: str, workdir: str) -> dict[str, Any]:
         "count": len(files),
         "capped": any(p.stat().st_size > MAX_SEND_BYTES * 0.92
                       for p in files),
+        "media_type": (
+            "استوری ویدیو" if story and any(
+                p.suffix.lower() in _VIDEO_EXTS for p in files)
+            else "استوری عکس" if story else ""),
     }
 
 
@@ -588,7 +745,8 @@ async def download_and_send(client, *, source: str, url: str) -> int:
             source=source, url=url, title=result["title"],
             uploader=result["uploader"], quality=result["quality"],
             total_bytes=result["total_bytes"], count=result["count"],
-            capped=result["capped"], description=result["description"])
+            capped=result["capped"], description=result["description"],
+            media_type=result.get("media_type", ""))
         caption, overflow = caption_with_description(
             meta, result["description"])
         sent = await _send_media(client, files, caption)
@@ -604,7 +762,8 @@ async def download_and_send(client, *, source: str, url: str) -> int:
                 source=source, url=url, title=result["title"],
                 uploader=result["uploader"], quality=variant["quality"],
                 total_bytes=variant["bytes"], count=1,
-                description=result["description"])
+                description=result["description"],
+                media_type=result.get("media_type", ""))
             await _send_media(client, [variant["path"]], variant_caption)
 
         for audio in result["audios"]:

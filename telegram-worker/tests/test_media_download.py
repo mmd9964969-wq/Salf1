@@ -2,7 +2,8 @@ import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from media_download import (
     build_caption, caption_with_description, choose_quality_heights,
-    error_text, is_permanent_error, parse_download_command, split_long_text,
+    error_text, is_instagram_story_url, is_permanent_error,
+    parse_download_command, split_long_text,
 )
 
 
@@ -17,6 +18,23 @@ def test_instagram_links():
     named = parse_download_command(
         "دانلود https://www.instagram.com/some.page/reel/XYZ789/")
     assert named["source"] == "instagram"
+    story = parse_download_command(
+        "دانلود https://www.instagram.com/stories/some.page/123456789/?igsh=x")
+    assert story == {"source": "instagram", "url":
+        "https://www.instagram.com/stories/some.page/123456789/"}
+    assert is_instagram_story_url(story["url"])
+    current = parse_download_command(
+        "دانلود https://instagram.com/stories/some.page/")
+    assert current["url"].endswith("/stories/some.page/")
+    highlight = parse_download_command(
+        "دانلود https://www.instagram.com/stories/highlights/987654321/")
+    assert highlight["url"].endswith("/stories/highlights/987654321/")
+    shared = parse_download_command(
+        "دانلود https://www.instagram.com/s/abcDEF123?story_media_id=123456789")
+    assert shared["url"].endswith("?story_media_id=123456789")
+    share = parse_download_command(
+        "دانلود https://www.instagram.com/share/abcDEF123/")
+    assert share["source"] == "instagram"
 
 
 def test_youtube_links():
@@ -37,7 +55,9 @@ def test_rejected():
     assert parse_download_command(
         "دانلود https://example.com/watch?v=dQw4w9WgXcQ") is None
     assert parse_download_command(
-        "دانلود https://www.instagram.com/stories/page/123/") is None
+        "دانلود https://www.instagram.com/stories/page/not-a-number/") is None
+    assert parse_download_command(
+        "دانلود https://www.instagram.com/stories/highlights/") is None
     assert parse_download_command(
         "دانلود https://www.youtube.com/playlist?list=PL123") is None
     assert parse_download_command(
@@ -59,6 +79,16 @@ def test_caption_and_error():
         uploader="page", quality="کیفیت اصلی", count=4)
     assert "تعداد رسانه | 4" in album
     assert "دانلود انجام نشد." in error_text("instagram", "https://x")
+    story_caption = build_caption(
+        source="instagram",
+        url="https://www.instagram.com/stories/page/123/",
+        uploader="page", quality="1920p", total_bytes=1048576,
+        media_type="استوری ویدیو")
+    assert "نوع | استوری ویدیو" in story_caption
+    assert "صفحه | page" in story_caption
+    story_error = error_text(
+        "instagram", "https://www.instagram.com/stories/page/123/")
+    assert "منقضی" in story_error and "کوکی" in story_error
 
 
 def test_quality_ladder():
@@ -106,6 +136,8 @@ def test_split_long_text():
 def test_permanent_errors():
     assert is_permanent_error(Exception("This video is private"))
     assert is_permanent_error(Exception("Sign in to confirm your age"))
+    assert is_permanent_error(Exception("You need to log in to access this content"))
+    assert is_permanent_error(Exception("Unable to extract user id"))
     assert not is_permanent_error(Exception("Connection timed out"))
 
 
@@ -163,6 +195,119 @@ def test_send_order_qualities_caption_audio():
     assert "صدای ویدیو" in sent[2][2]
 
 
+def test_story_photo_and_video_mocked():
+    import tempfile
+    import types
+    import media_download as md
+
+    class FakeYDL:
+        info = {}
+        def __init__(self, options):
+            self.options = options
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def extract_info(self, url, download=False):
+            if download:
+                outdir = os.path.dirname(self.options["outtmpl"])
+                path = os.path.join(outdir, "000-123.mp4")
+                with open(path, "wb") as fh:
+                    fh.write(b"video")
+            return dict(self.info)
+
+    fake_module = types.SimpleNamespace(YoutubeDL=FakeYDL)
+    original_module = sys.modules.get("yt_dlp")
+    original_fetch = md._fetch_image_file
+    original_audio = md._extract_audio
+    sys.modules["yt_dlp"] = fake_module
+    try:
+        # Photo story: no video formats, largest thumbnail is saved.
+        FakeYDL.info = {"entries": [{
+            "id": "123", "uploader": "page", "description": "متن استوری",
+            "formats": [], "thumbnails": [
+                {"url": "https://cdn.example/small.jpg",
+                 "width": 320, "height": 568},
+                {"url": "https://cdn.example/large.jpg",
+                 "width": 1080, "height": 1920}]}]}
+        fetched = []
+        def fake_fetch(url, target):
+            fetched.append(url)
+            target.write_bytes(b"photo")
+            return target
+        md._fetch_image_file = fake_fetch
+        with tempfile.TemporaryDirectory() as workdir:
+            result = md._download_sync(
+                "https://www.instagram.com/stories/page/123/", workdir)
+            assert fetched == ["https://cdn.example/large.jpg"]
+            assert result["media_type"] == "استوری عکس"
+            assert result["uploader"] == "page"
+            assert result["description"] == "متن استوری"
+            assert result["count"] == 1
+
+        # Video story: highest quality first, audio extracted separately.
+        FakeYDL.info = {"entries": [{
+            "id": "123", "uploader": "page", "description": "",
+            "formats": [
+                {"height": 1920, "vcodec": "avc1"},
+                {"height": 720, "vcodec": "avc1"}]}]}
+        def fake_audio(video, outdir, *, title, performer, index):
+            path = outdir / "story.mp3"
+            path.write_bytes(b"audio")
+            return path
+        md._extract_audio = fake_audio
+        with tempfile.TemporaryDirectory() as workdir:
+            result = md._download_sync(
+                "https://www.instagram.com/stories/page/123/", workdir)
+            assert result["media_type"] == "استوری ویدیو"
+            assert result["variants"][0]["quality"] == "1920p"
+            assert len(result["audios"]) == 1
+    finally:
+        md._fetch_image_file = original_fetch
+        md._extract_audio = original_audio
+        if original_module is None:
+            sys.modules.pop("yt_dlp", None)
+        else:
+            sys.modules["yt_dlp"] = original_module
+
+
+def test_story_send_saved_messages_only():
+    import asyncio
+    import tempfile
+    import media_download as md
+    workdir = tempfile.mkdtemp()
+    photo = os.path.join(workdir, "story.jpg")
+    with open(photo, "wb") as fh:
+        fh.write(b"photo")
+    fake_result = {
+        "files": [photo], "variants": [], "audios": [],
+        "title": "", "uploader": "page", "description": "",
+        "quality": "کیفیت اصلی", "total_bytes": 5, "count": 1,
+        "capped": False, "media_type": "استوری عکس",
+    }
+    original = md._download_sync
+    md._download_sync = lambda url, wd: fake_result
+    sent = []
+    class FakeMessage:
+        id = 7
+    class FakeClient:
+        async def send_file(self, chat, file, caption=None, **kw):
+            sent.append((chat, os.path.basename(file), caption))
+            return FakeMessage()
+        async def send_message(self, chat, text, **kw):
+            sent.append((chat, text, None))
+            return FakeMessage()
+    try:
+        sent_id = asyncio.run(md.download_and_send(
+            FakeClient(), source="instagram",
+            url="https://www.instagram.com/stories/page/123/"))
+    finally:
+        md._download_sync = original
+    assert sent_id == 7
+    assert sent[0][0] == "me"
+    assert "نوع | استوری عکس" in sent[0][2]
+
+
 if __name__ == "__main__":
     test_instagram_links()
     test_youtube_links()
@@ -173,4 +318,6 @@ if __name__ == "__main__":
     test_split_long_text()
     test_send_order_qualities_caption_audio()
     test_permanent_errors()
+    test_story_photo_and_video_mocked()
+    test_story_send_saved_messages_only()
     print("media_download tests passed")
