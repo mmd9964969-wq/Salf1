@@ -400,15 +400,94 @@ def test_story_anonymous_fallback_exact_link():
             sys.modules["yt_dlp"] = original_module
 
 
+def test_story_socialtap_exact_link():
+    import io
+    import json as json_module
+    import tempfile
+    import media_download as md
+
+    exact_url = ("https://www.instagram.com/stories/parvizam_org/"
+                 "4062674652187708204/")
+    payload = {"data": {
+        "platform": "instagram", "platform_type": "story",
+        "id": "4062674652187708204", "type": "video", "text": None,
+        "author": {"username": "parvizam_org"},
+        "media": [{
+            "type": "video",
+            "url": "https://scontent.cdninstagram.com/story.mp4",
+            "width": 640, "height": 1136}]}}
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def geturl(self):
+            return "https://socialtap.dev/v1/instagram/story"
+
+    original_urlopen = md.urlopen
+    original_binary = md._download_binary_file
+    original_audio = md._extract_audio
+    original_probe = md._probe_height
+    seen = {}
+
+    def fake_urlopen(request, timeout=0):
+        seen["url"] = request.full_url
+        seen["key"] = request.get_header("X-api-key")
+        return Response(json_module.dumps(payload).encode())
+
+    def fake_binary(url, target):
+        seen["media"] = url
+        target.write_bytes(b"video")
+        return target
+
+    def fake_audio(video, outdir, *, title, performer, index):
+        path = outdir / "story.mp3"
+        path.write_bytes(b"audio")
+        return path
+
+    md.urlopen = fake_urlopen
+    md._download_binary_file = fake_binary
+    md._extract_audio = fake_audio
+    md._probe_height = lambda path: 1136
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            result = md._socialtap_story_download(
+                exact_url, workdir, "parvizam_org")
+            assert result["uploader"] == "parvizam_org"
+            assert result["media_type"] == "استوری ویدیو"
+            assert result["quality"] == "1136p"
+            assert len(result["audios"]) == 1
+            assert seen["media"].endswith("/story.mp4")
+            assert "4062674652187708204" in seen["url"]
+        # A different story id or author must never be saved.
+        payload["data"]["id"] = "999"
+        with tempfile.TemporaryDirectory() as workdir:
+            try:
+                md._socialtap_story_download(
+                    exact_url, workdir, "parvizam_org")
+                raise AssertionError("wrong story id must fail")
+            except LookupError:
+                pass
+    finally:
+        md.urlopen = original_urlopen
+        md._download_binary_file = original_binary
+        md._extract_audio = original_audio
+        md._probe_height = original_probe
+
+
 def test_story_fallback_login_classification():
     import tempfile
     import media_download as md
     original_json = md._http_get_json
     original_bytes = md._http_get_bytes
+    original_socialtap = md._socialtap_story_download
     md._http_get_json = lambda url: (_ for _ in ()).throw(
         LookupError("login required"))
     md._http_get_bytes = lambda url: (
         b'<html><a href="/accounts/login">Log in</a></html>')
+    md._socialtap_story_download = lambda url, workdir, username="": (
+        (_ for _ in ()).throw(LookupError("login required")))
     try:
         with tempfile.TemporaryDirectory() as workdir:
             try:
@@ -421,6 +500,7 @@ def test_story_fallback_login_classification():
     finally:
         md._http_get_json = original_json
         md._http_get_bytes = original_bytes
+        md._socialtap_story_download = original_socialtap
 
 
 if __name__ == "__main__":
@@ -436,5 +516,6 @@ if __name__ == "__main__":
     test_story_photo_and_video_mocked()
     test_story_send_saved_messages_only()
     test_story_anonymous_fallback_exact_link()
+    test_story_socialtap_exact_link()
     test_story_fallback_login_classification()
     print("media_download tests passed")

@@ -596,9 +596,12 @@ def _story_photo_files(entries: list[dict], workdir: str) -> list[Path]:
 # --- anonymous Instagram story fallbacks ---------------------------------
 # yt-dlp is the first route. When its story page parse hits Instagram's
 # logged-out wall, these bounded anonymous routes are tried in order:
-# username -> user id -> reels_media, media info by story id, and the
-# public story page's embedded media. No cookies, password, shared or
-# leaked account is ever used; private/login-only stories still fail.
+# username -> user id -> reels_media, media info by story id, the
+# public story page's embedded media, and finally SocialTap's public
+# story API (keyless trial, or SOCIALTAP_API_KEY when configured).
+# Only the public story link/id is sent to SocialTap. No cookies,
+# password, shared or leaked account is ever used; private/login-only
+# stories still fail.
 
 _IG_ANON_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -904,6 +907,116 @@ def _story_page_fallback(url: str, workdir: str,
     raise LookupError("login required")
 
 
+def _socialtap_story_download(url: str, workdir: str,
+                              uploader_hint: str = "") -> dict[str, Any]:
+    """Exact public story via SocialTap's story API.
+
+    Instagram's own anonymous endpoints now return a login/error shell
+    for tray stories even on public accounts. SocialTap resolves a
+    public story link server-side; we send only that public link (and
+    an optional configured API key), then strictly verify the returned
+    story id, author and Instagram CDN media before saving anything.
+    """
+    wanted = story_id_from_url(url)
+    if not wanted:
+        raise LookupError("login required")
+    endpoint = ("https://socialtap.dev/v1/instagram/story?"
+                + urlencode({"url": url}))
+    headers = {"User-Agent": "FarvahrSelf/1.0",
+               "Accept": "application/json"}
+    api_key = os.environ.get("SOCIALTAP_API_KEY", "").strip()
+    if api_key:
+        headers["x-api-key"] = api_key
+    request = Request(endpoint, headers=headers)
+    try:
+        with urlopen(request, timeout=45) as response:
+            if (urlparse(response.geturl()).hostname or "").lower() \
+                    != "socialtap.dev":
+                raise LookupError("login required")
+            raw = response.read(2 * 1024 * 1024 + 1)
+    except HTTPError as exc:
+        try:
+            body = exc.read(65536).decode("utf-8", "ignore")
+        except Exception:
+            body = ""
+        raise _ig_login_error(exc.code, body) from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise LookupError("download_unavailable") from exc
+    if not raw or len(raw) > 2 * 1024 * 1024:
+        raise LookupError("download_unavailable")
+    try:
+        payload = json.loads(raw.decode("utf-8", "ignore"))
+    except Exception as exc:
+        raise LookupError("download_unavailable") from exc
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) \
+            or str(data.get("platform") or "") != "instagram" \
+            or str(data.get("platform_type") or "") != "story" \
+            or str(data.get("id") or "").split("_")[0] != wanted:
+        raise LookupError("login required")
+    author = data.get("author") or {}
+    author_name = (str(author.get("username") or "")
+                   if isinstance(author, dict) else "")
+    if uploader_hint and author_name \
+            and author_name.lower() != uploader_hint.lower():
+        raise LookupError("login required")
+    media = [item for item in (data.get("media") or [])
+             if isinstance(item, dict)
+             and _cdn_url_allowed(str(item.get("url") or ""))]
+    if not media:
+        raise LookupError("login required")
+    # Best real quality first; never invent a quality ladder the API
+    # did not return.
+    media.sort(key=lambda item: int(item.get("width") or 0)
+               * int(item.get("height") or 0), reverse=True)
+    files: list[Path] = []
+    variants: list[dict[str, Any]] = []
+    for index, item in enumerate(media[:1]):
+        media_url = str(item["url"])
+        is_video = str(item.get("type") or "").lower() == "video" \
+            or Path(urlparse(media_url).path).suffix.lower() in _VIDEO_EXTS
+        suffix = Path(urlparse(media_url).path).suffix.lower()
+        if suffix not in _MEDIA_EXTS:
+            suffix = ".mp4" if is_video else ".jpg"
+        height = int(item.get("height") or 0)
+        target = Path(workdir) / (
+            f"{index:03d}-story-{height or 'best'}{suffix}")
+        _download_binary_file(media_url, target)
+        files.append(target)
+        if is_video:
+            actual = _probe_height(target) or height
+            variants.append({
+                "path": str(target), "height": actual,
+                "quality": f"{actual}p" if actual else "کیفیت اصلی",
+                "bytes": target.stat().st_size})
+    audios: list[dict[str, Any]] = []
+    audio_dir = Path(workdir) / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    for index, video in enumerate(
+            [p for p in files if p.suffix.lower() in _VIDEO_EXTS]):
+        audio = _extract_audio(
+            video, audio_dir, title="",
+            performer=author_name or uploader_hint, index=index)
+        if audio:
+            audios.append({"path": str(audio),
+                           "bytes": audio.stat().st_size})
+    quality = (variants[0]["quality"] if variants else "کیفیت اصلی")
+    return {
+        "files": [str(p) for p in files],
+        "variants": variants,
+        "audios": audios,
+        "title": "",
+        "uploader": author_name or uploader_hint,
+        "description": str(data.get("text") or "").strip(),
+        "quality": quality,
+        "total_bytes": sum(p.stat().st_size for p in files),
+        "count": len(files),
+        "capped": any(p.stat().st_size > MAX_SEND_BYTES * 0.92
+                      for p in files),
+        "media_type": ("استوری ویدیو" if variants else "استوری عکس"),
+    }
+
+
 def _story_fallback_download(url: str, workdir: str) -> dict[str, Any]:
     """Anonymous story routes after yt-dlp; raises login-required."""
     wanted = story_id_from_url(url)
@@ -944,6 +1057,10 @@ def _story_fallback_download(url: str, workdir: str) -> dict[str, Any]:
         if result:
             return result
     result = attempt(lambda: _story_page_fallback(url, workdir, username))
+    if result:
+        return result
+    result = attempt(
+        lambda: _socialtap_story_download(url, workdir, username))
     if result:
         return result
     if any(is_permanent_error(exc) for exc in errors):
