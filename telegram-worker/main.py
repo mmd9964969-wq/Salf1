@@ -163,7 +163,12 @@ from media_download import (
     download_stats, enqueue_download_job,
     error_text as download_error_text, init_download_tables,
     is_permanent_error as download_is_permanent,
-    mark_download_retry, mark_download_sent, parse_download_command,
+    cancel_download_selection, get_download_by_token,
+    mark_download_awaiting, mark_download_retry, mark_download_sent,
+    parse_download_command, parse_download_commands,
+    parse_download_link_from_text, parse_download_links_from_text,
+    probe_download_sync, quality_option_label, select_download_quality,
+    source_label as download_source_label,
 )
 from video_note import (
     is_video_note_command, message_is_video, send_video_note,
@@ -6444,12 +6449,94 @@ async def handle_copy_command(event, customer_id: str, text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Media download: «دانلود <Instagram/YouTube link>» at highest quality to
+# Media download: «دانلود <Instagram/YouTube/TikTok/X link>» at highest quality to
 # Saved Messages, command deleted. Logic in media_download.py.
 # ---------------------------------------------------------------------------
 _download_wakeup = asyncio.Event()
-_download_seen: set[tuple[str,int,int]] = set()
-_download_semaphore = asyncio.Semaphore(2)
+_download_seen: set[tuple[str,int,int,int]] = set()
+_download_semaphore = asyncio.Semaphore(3)
+
+def _download_quality_text(job: dict, note: str = "",
+                           closed: bool = False) -> str:
+    """Quality choice card; every button inside the rich text."""
+    probe = job.get("probe") or {}
+    if isinstance(probe, str):
+        try:
+            probe = json.loads(probe)
+        except Exception:
+            probe = {}
+    token = str(job.get("selection_token") or "")
+    batch_total = int(job.get("batch_total") or 1)
+    batch_label = (f" · ویدیوی {int(job.get('link_index') or 0) + 1} "
+                   f"از {batch_total}" if batch_total > 1 else "")
+    lines = [f"<b>Sᴀʟғ1 · انتخاب کیفیت دانلود{batch_label}</b>",
+             "", RICH_DIVIDER, ""]
+    title = " ".join(str(probe.get("title") or
+                         probe.get("description") or "").split())[:160]
+    if title:
+        lines.append(f"<b>{html.escape(title)}</b>")
+    meta = [download_source_label(str(job.get("source") or ""))]
+    if probe.get("uploader"):
+        meta.append(str(probe["uploader"]))
+    if probe.get("media_type"):
+        meta.append(str(probe["media_type"]))
+    if int(probe.get("count") or 1) > 1:
+        meta.append(f"{int(probe['count'])} رسانه")
+    lines.append(html.escape(" · ".join(meta)))
+    if note:
+        lines.append(html.escape(note))
+    elif not closed:
+        lines.append("کیفیت ویدیو را انتخاب کنید. فقط همان کیفیت "
+                     "دانلود می‌شود و کپشن و صدای ویدیو هم همراه آن می‌آید.")
+    lines.extend(["", RICH_DIVIDER, ""])
+    if closed:
+        return "\n".join(lines).rstrip()
+    for option in probe.get("options") or []:
+        height = int(option.get("height") or 0)
+        if not height:
+            continue
+        lines.append(rich_button_row(rich_button(
+            f"› {quality_option_label(option)}",
+            f"dl:pick:{token}:{height}", "success")))
+    lines.append(rich_button_row(rich_button(
+        "› لغو دانلود", f"dl:cancel:{token}", "danger")))
+    return "\n".join(lines)
+
+
+def _download_inline_result(job: dict) -> dict:
+    text = _download_quality_text(job)
+    owner_id = int(job["customer_id"])
+    return {
+        "type": "article",
+        "id": f"download-{job.get('selection_token')}",
+        "title": "انتخاب کیفیت دانلود",
+        "description": download_source_label(str(job.get("source") or "")),
+        "input_message_content": {
+            "rich_message": {
+                "html": bind_rich_button_data(
+                    render_custom_emoji(rich_message_html(text)), owner_id),
+                "is_rtl": True,
+            }
+        },
+    }
+
+
+async def _send_download_quality_card(client, job: dict) -> bool:
+    """Selection card in Saved Messages only, via @FarvahrSelfBot."""
+    try:
+        bot_entity = await client.get_entity(
+            "@" + panel_bot_username(bot_username))
+        results = await client.inline_query(
+            bot_entity, f"download:{job['selection_token']}")
+        if results:
+            await results[0].click("me")
+            return True
+        print("Download quality: bot returned no inline result", flush=True)
+    except Exception as exc:
+        print(f"Download quality card failed: {type(exc).__name__}: {exc}",
+              flush=True)
+    return False
+
 
 async def _download_process_job(job):
     customer_id=str(job["customer_id"])
@@ -6458,9 +6545,31 @@ async def _download_process_job(job):
     try:
         if client is None or not client.is_connected():
             raise ConnectionError("client_disconnected")
+        selected_height=job.get("selected_height")
+        if not selected_height:
+            # First pass only probes the real quality ladder. A video
+            # waits for the owner's quality choice in Saved Messages;
+            # photos/albums without video download at original size.
+            async with _download_semaphore:
+                probe=await asyncio.wait_for(
+                    asyncio.to_thread(probe_download_sync, str(job["url"])),
+                    timeout=600)
+            if probe.get("has_video") and probe.get("options"):
+                import secrets as _secrets
+                token=_secrets.token_urlsafe(12)
+                await mark_download_awaiting(db_pool, job, probe, token)
+                job=dict(job, probe=probe, selection_token=token,
+                         status="awaiting_quality")
+                if not await _send_download_quality_card(client, job):
+                    raise ConnectionError("quality_card_failed")
+                print({"type":"download.awaiting_quality",
+                       "customer":customer_key(customer_id),
+                       "source":str(job["source"])}, flush=True)
+                return
         async with _download_semaphore:
             sent_id=await download_and_send(
-                client, source=str(job["source"]), url=str(job["url"]))
+                client, source=str(job["source"]), url=str(job["url"]),
+                selected_height=int(selected_height) if selected_height else None)
         await mark_download_sent(db_pool, job, sent_id)
         print({"type":"download.sent","customer":customer_key(customer_id),
                "source":str(job["source"])}, flush=True)
@@ -6514,8 +6623,20 @@ async def download_loop():
         _download_wakeup.clear()
 
 async def handle_download_command(event, customer_id: str, text: str) -> bool:
-    parsed=parse_download_command(text)
-    if not getattr(event, "out", False) or not parsed:
+    if not getattr(event, "out", False):
+        return False
+    parsed_batch=parse_download_commands(text)
+    if not parsed_batch and text.strip() == "دانلود":
+        # Reply form: «دانلود» on a message carrying supported links.
+        try:
+            replied=await event.get_reply_message()
+        except Exception:
+            replied=None
+        if replied is not None:
+            parsed_batch=parse_download_links_from_text(
+                str(getattr(replied, "raw_text", "") or
+                    getattr(replied, "message", "") or ""))
+    if not parsed_batch:
         return False
     sender_id=getattr(event, "sender_id", None)
     if sender_id is not None and int(sender_id) != int(customer_id):
@@ -6530,24 +6651,46 @@ async def handle_download_command(event, customer_id: str, text: str) -> bool:
             print({"type":"download.delete_failed",
                    "customer":customer_key(customer_id)}, flush=True)
     _spawn_callback_task(_delete_command())
-    job={"customer_id":int(customer_id), "command_chat_id":chat_id,
-         "command_id":command_id, "source":parsed["source"],
-         "url":parsed["url"]}
-    key=(str(customer_id), chat_id, command_id)
-    if key in _download_seen:
-        return True
-    _download_seen.add(key)
-    try:
-        queued=await enqueue_download_job(db_pool, job)
-    except Exception:
-        queued=True
-    if not queued:
-        return True
-    claimed=await claim_download_job(db_pool, job)
-    if claimed is not None:
-        _spawn_callback_task(_download_process_job(claimed))
-    else:
-        _download_wakeup.set()
+    items=parsed_batch.get("items") or []
+    duplicates=int(parsed_batch.get("duplicates") or 0)
+    invalid=parsed_batch.get("invalid") or []
+    if duplicates or invalid:
+        notes=[]
+        if duplicates:
+            notes.append(f"{duplicates} لینک تکراری حذف شد.")
+        if invalid:
+            notes.append(f"{len(invalid)} لینک نامعتبر یا پشتیبانی‌نشده "
+                         "نادیده گرفته شد.")
+        async def _notify_batch():
+            try:
+                await client.send_message(
+                    "me", "<b>دانلود چندلینکی</b>\n\n" + "\n".join(notes),
+                    parse_mode="html", link_preview=False)
+            except Exception:
+                pass
+        _spawn_callback_task(_notify_batch())
+    # Every link is its own persistent job: separate quality card,
+    # independent cancel/retry, parallel processing with a safe cap.
+    for link_index, parsed in enumerate(items):
+        job={"customer_id":int(customer_id), "command_chat_id":chat_id,
+             "command_id":command_id, "source":parsed["source"],
+             "url":parsed["url"], "link_index":link_index,
+             "batch_total":len(items)}
+        key=(str(customer_id), chat_id, command_id, link_index)
+        if key in _download_seen:
+            continue
+        _download_seen.add(key)
+        try:
+            queued=await enqueue_download_job(db_pool, job)
+        except Exception:
+            queued=True
+        if not queued:
+            continue
+        claimed=await claim_download_job(db_pool, job)
+        if claimed is not None:
+            _spawn_callback_task(_download_process_job(claimed))
+        else:
+            _download_wakeup.set()
     return True
 
 async def download_media_page(user_id: int):
@@ -6559,7 +6702,7 @@ async def download_media_page(user_id: int):
 ◈ وضعیت قابلیت
 
 وضعیت : 【 آماده 】
-کیفیت : 【 انواع کیفیت موجود 】
+کیفیت : 【 انتخاب کیفیت با حجم 】
 مقصد : 【 پیام‌های ذخیره‌شده 】
 دانلود موفق : 【 {stats["sent"]} 】
 دانلود ناموفق : 【 {stats["failed"]} 】
@@ -6569,13 +6712,16 @@ async def download_media_page(user_id: int):
 
 ◈ راهنمای دستور
 
-در هر گفتگو بنویسید «دانلود» و بعد از آن لینک اینستاگرام یا یوتیوب را بگذارید. پیام دستور حذف می‌شود و رسانه با انواع کیفیت موجود، همراه کپشن و صدای ویدیو به صورت فایل آهنگ، در پیام‌های ذخیره‌شده ذخیره می‌شود.
+در هر گفتگو بنویسید «دانلود» و بعد از آن لینک اینستاگرام یا یوتیوب یا تیک‌تاک یا ایکس را بگذارید. روی پیامی که لینک دارد هم می‌توانید ریپلای کنید و فقط بنویسید «دانلود». پیام دستور حذف می‌شود و برای ویدیو، پیام انتخاب کیفیت با حجم هر کیفیت در پیام‌های ذخیره‌شده می‌آید. فقط کیفیت انتخاب‌شده، همراه کپشن و صدای ویدیو به صورت فایل آهنگ، در پیام‌های ذخیره‌شده ذخیره می‌شود. عکس و آلبوم عکس با بالاترین وضوح اصلی می‌آید.
 
 نمونه ریلز : دانلود https://www.instagram.com/reel/...
 نمونه استوری : دانلود https://www.instagram.com/stories/username/123456789/
 نمونه یوتیوب : دانلود https://www.youtube.com/watch?v=...
+نمونه تیک‌تاک : دانلود https://www.tiktok.com/@username/video/123456789
+نمونه ایکس : دانلود https://x.com/username/status/123456789
+نمونه چندلینکی : دانلود لینک اول لینک دوم لینک سوم
 
-پست عکس و ویدیو و ریلز و آلبوم و استوری عکس و ویدیوی عمومی اینستاگرام و ویدیو و شورتس یوتیوب پشتیبانی می‌شود. برای استوری چند مسیر عمومی بدون ورود امتحان می‌شود. استوری خصوصی و منقضی و محتوایی که اینستاگرام فقط با ورود نشان می‌دهد دانلود نمی‌شود و رمز و کوکی اینستاگرام گرفته نمی‌شود.
+پست عکس و ویدیو و ریلز و آلبوم و استوری عمومی اینستاگرام، ویدیو و شورتس یوتیوب، ویدیو و اسلایدشوی عکس عمومی تیک‌تاک و عکس و ویدیو و گیف و چندرسانه‌ای عمومی ایکس پشتیبانی می‌شود. لینک کوتاه اشتراکی تیک‌تاک و ایکس هم پذیرفته می‌شود. چند لینک از پلتفرم‌های مختلف را می‌توانید در یک پیام بفرستید؛ برای هر ویدیو انتخاب کیفیت جدا در پیام‌های ذخیره‌شده می‌آید و دانلودها موازی انجام می‌شوند. محتوای خصوصی و حذف‌شده و محدود به منطقه و محتوایی که فقط با ورود نشان داده می‌شود دانلود نمی‌شود و رمز و کوکی گرفته نمی‌شود.
 
 {RICH_DIVIDER}
 
@@ -14651,6 +14797,25 @@ async def process_inline_query(inline_query: dict):
     if not query_id or not from_user.get("id"):
         return
     raw_query = str(inline_query.get("query") or "").strip()
+    if raw_query.startswith("download:"):
+        token = raw_query.split(":", 1)[1].strip()
+        job = await get_download_by_token(db_pool, token)
+        if not job or int(job["customer_id"]) != int(from_user["id"]):
+            await bot_api(
+                "answerInlineQuery",
+                {"inline_query_id": query_id, "results": [],
+                 "cache_time": 0, "is_personal": True},
+                timeout=10,
+            )
+            return
+        await bot_api(
+            "answerInlineQuery",
+            {"inline_query_id": query_id,
+             "results": [_download_inline_result(job)],
+             "cache_time": 0, "is_personal": True},
+            timeout=10,
+        )
+        return
     if raw_query.startswith("music:"):
         token = raw_query.split(":", 1)[1].strip()
         session = await get_music_session(db_pool, token)
@@ -14857,6 +15022,66 @@ async def process_callback(callback_query: dict):
 
     if data == "music_search":
         await bot_edit(chat_id, message_id, await music_search_page(user_id))
+        return
+
+    if data.startswith("dl:"):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        token = parts[2] if len(parts) > 2 else ""
+        job = await get_download_by_token(db_pool, token)
+        if not job or int(job["customer_id"]) != user_id:
+            await bot_edit(
+                chat_id, message_id,
+                "<b>Sᴀʟғ1 · انتخاب کیفیت دانلود</b>\n\n"
+                "این انتخاب منقضی شده است. دوباره دستور دانلود را بفرستید.",
+                owner_id=user_id, external_buttons=False)
+            return
+        if action == "cancel":
+            cancelled = await cancel_download_selection(
+                db_pool, token, user_id)
+            note = ("دانلود لغو شد." if cancelled
+                    else "این دانلود قبلاً تعیین تکلیف شده است.")
+            await bot_edit(chat_id, message_id,
+                           _download_quality_text(job, note=note,
+                                                  closed=True),
+                           owner_id=user_id, external_buttons=False)
+            return
+        if action == "pick":
+            try:
+                height = int(parts[3])
+            except (IndexError, ValueError):
+                height = 0
+            valid = {int(option.get("height") or 0)
+                     for option in (job.get("probe") or {}).get("options")
+                     or []}
+            if height not in valid:
+                await bot_edit(chat_id, message_id,
+                               _download_quality_text(
+                                   job, note="این کیفیت دیگر در دسترس نیست."),
+                               owner_id=user_id, external_buttons=False)
+                return
+            selected = await select_download_quality(
+                db_pool, token, user_id, height)
+            if selected is None:
+                await bot_edit(chat_id, message_id,
+                               _download_quality_text(
+                                   job,
+                                   note="این دانلود قبلاً انتخاب شده است.",
+                                   closed=True),
+                               owner_id=user_id, external_buttons=False)
+                return
+            await bot_edit(chat_id, message_id,
+                           _download_quality_text(
+                               job,
+                               note=f"کیفیت {height}p انتخاب شد و در صف دانلود است.",
+                               closed=True),
+                           owner_id=user_id, external_buttons=False)
+            claimed = await claim_download_job(db_pool, selected)
+            if claimed is not None:
+                _spawn_callback_task(_download_process_job(claimed))
+            else:
+                _download_wakeup.set()
+            return
         return
 
     if data.startswith("music:"):
