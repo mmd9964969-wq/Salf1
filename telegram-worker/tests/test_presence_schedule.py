@@ -24,7 +24,12 @@ found = {node.name for node in nodes}
 if found != TARGETS:
     raise RuntimeError(f"Presence helper extraction failed: {TARGETS - found}")
 
-namespace = {"datetime": datetime, "html": html}
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from panel_text import clean_button_label
+
+namespace = {"datetime": datetime, "html": html,
+             "clean_button_label": clean_button_label}
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
 
 rich_button = namespace["rich_button"]

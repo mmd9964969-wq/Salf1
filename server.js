@@ -417,7 +417,7 @@ async function authStart(req, res) {
       "Content-Type":"text/html; charset=utf-8",
       "Cache-Control":"no-store"
     });
-    res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;background:#05050a;color:#eee;font-family:system-ui;display:grid;place-items:center;min-height:100vh}main{max-width:560px;padding:30px;text-align:center}h1{font-size:24px}p{color:#999;line-height:1.9}a{color:#d5d7e3}</style><main><h1>درگاه تلگرام هنوز پیکربندی نشده</h1><p>متغیر امنیتی Telegram OAuth روی سرور کامل نشده است.</p><a href="/">بازگشت</a></main>`);
+    res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;background:#05050a;color:#eee;font-family:system-ui;display:grid;place-items:center;min-height:100vh}main{max-width:560px;padding:30px;text-align:center}h1{font-size:24px}p{color:#999;line-height:1.9}a{color:#d5d7e3}</style><main><h1>اتصال تلگرام هنوز آماده نیست.</h1><p>تنظیمات اتصال تلگرام روی سرور کامل نشده است.</p><a href="/">بازگشت</a></main>`);
     return;
   }
 

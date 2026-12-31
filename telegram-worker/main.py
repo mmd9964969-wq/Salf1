@@ -27,6 +27,7 @@ from auto_replies import (
     update_auto_reply_rule, claim_auto_reply,
 )
 from login_phone import normalize_login_phone
+from panel_text import FORMAL_NAMES, clean_button_label, clean_panel_text
 from member_automation import (
     get_member_automation_settings,
     init_member_automation_tables,
@@ -325,7 +326,7 @@ RICH_NATIVE_WIDTH_PAD = "&nbsp;" * 64
 
 def rich_button(text: str, callback_data: str, style: str | None = None) -> str:
     """Build a native Telegram Rich Message callback button."""
-    label = str(text or "").strip()
+    label = clean_button_label(text)
     callback = str(callback_data or "").strip()
     if not label or not callback:
         raise ValueError("Button label and callback data are required.")
@@ -385,7 +386,7 @@ def _clean_rich_data_line(value: str):
     return label, data
 
 
-def rich_message_html(text: str) -> str:
+def _rich_message_html_uncached(text: str) -> str:
     """
     Build Telegram's native Rich Message HTML structure.
     Legacy decorative symbols are converted into native headings,
@@ -393,7 +394,7 @@ def rich_message_html(text: str) -> str:
     """
     import re
 
-    source = str(text or "").strip()
+    source = clean_panel_text(str(text or "")).strip()
     if not source:
         source = "<b>SALF1</b>"
 
@@ -430,14 +431,16 @@ def rich_message_html(text: str) -> str:
         if not data_rows:
             return
         rows = [
-            '<tr><th align="right">عنوان</th><th align="right">مقدار</th></tr>'
+            '<tr><th align="center"><b>مشخصات</b></th>'
+            '<th align="center"><b>مقدار</b></th></tr>'
         ]
         rows.extend(
-            f'<tr><td align="right">{label}</td><td align="right">{value}</td></tr>'
+            f'<tr><td align="right"><b>{label}</b></td>'
+            f'<td align="left"><b>{value}</b></td></tr>'
             for label, value in data_rows
         )
         parts.append(
-            "<table bordered compact>"
+            "<table compact>"
             + "".join(rows)
             + "</table>"
         )
@@ -483,7 +486,14 @@ def rich_message_html(text: str) -> str:
             if inner:
                 flush_table()
                 flush_list()
-                parts.append(f"<h2>{inner}</h2>")
+                if not parts:
+                    parts.append(
+                        "<table compact><tr>"
+                        f'<td align="center"><b>{inner}</b></td>'
+                        "</tr></table>"
+                    )
+                else:
+                    parts.append(f'<h2 align="center">{inner}</h2>')
             continue
 
         if line.startswith("◈"):
@@ -491,7 +501,7 @@ def rich_message_html(text: str) -> str:
             if cleaned:
                 flush_table()
                 flush_list()
-                parts.append(f"<h2>{cleaned}</h2>")
+                parts.append(f'<h2 align="center">{cleaned}</h2>')
             continue
 
         data = _clean_rich_data_line(line)
@@ -512,7 +522,7 @@ def rich_message_html(text: str) -> str:
         if cleaned:
             flush_table()
             flush_list()
-            parts.append(f"<p>{cleaned}</p>")
+            parts.append(f'<p align="right">{cleaned}</p>')
 
     flush_table()
     flush_list()
@@ -521,6 +531,19 @@ def rich_message_html(text: str) -> str:
 
 
 
+
+
+def rich_message_html(text: str) -> str:
+    """Cached rich render. The same page is edited back and forth."""
+    key = str(text or "")
+    cached = _rich_render_cache.get(key)
+    if cached is not None:
+        return cached
+    rendered = _rich_message_html_uncached(key)
+    if len(_rich_render_cache) > 256:
+        _rich_render_cache.clear()
+    _rich_render_cache[key] = rendered
+    return rendered
 
 
 def render_custom_emoji(text: str) -> str:
@@ -681,6 +704,30 @@ account_health_cache: dict[str, dict] = {}
 account_health_cache_at: dict[str, float] = {}
 callback_background_tasks: set[asyncio.Task] = set()
 ACCOUNT_HEALTH_CACHE_TTL_SECONDS = 8.0
+# Short panel caches. Panel navigation presses several buttons in a
+# few seconds and every page used to read the same rows again. The
+# cache lives only for one navigation burst and every write path
+# below clears its own entry, so a toggle is never shown stale.
+PANEL_CACHE_TTL_SECONDS = 3.0
+_panel_row_cache: dict[str, tuple[float, object]] = {}
+_clock_settings_cache: dict[int, tuple[float, dict]] = {}
+_presence_settings_cache: dict[int, tuple[float, dict]] = {}
+_rich_render_cache: dict[str, str] = {}
+_ensured_user_cache: dict[int, tuple[float, str, str]] = {}
+
+
+def _panel_cache_get(cache, key):
+    entry = cache.get(key)
+    if entry and time.monotonic() - entry[0] < PANEL_CACHE_TTL_SECONDS:
+        return entry[1]
+    return None
+
+
+def _panel_cache_put(cache, key, value):
+    if len(cache) > 512:
+        cache.clear()
+    cache[key] = (time.monotonic(), value)
+    return value
 session_runtime_lock_connections: dict[str, object] = {}
 timed_media_semaphore = asyncio.Semaphore(3)
 _timed_media_wakeup = asyncio.Event()
@@ -965,6 +1012,17 @@ async def db_user(customer_id: str):
         )
 
 
+async def db_user_cached(customer_id: str):
+    """Panel read of the user row. Writes clear the entry."""
+    cached = _panel_cache_get(_panel_row_cache, str(customer_id))
+    if cached is not None:
+        return cached
+    row = await db_user(customer_id)
+    if row is not None:
+        _panel_cache_put(_panel_row_cache, str(customer_id), row)
+    return row
+
+
 async def ensure_bot_user(
     telegram_user_id: int,
     username: str | None,
@@ -1003,6 +1061,7 @@ async def ensure_bot_user(
 
 
 async def update_account_state(customer_id: str, connected: bool):
+    _panel_row_cache.pop(str(customer_id), None)
     if db_pool is None:
         return
     try:
@@ -1686,6 +1745,7 @@ async def update_account_state(customer_id: str, connected: bool):
 
 
 async def set_salf_enabled(customer_id: str, enabled: bool):
+    _panel_row_cache.pop(str(customer_id), None)
     if db_pool is not None:
         try:
             user_id = int(customer_id)
@@ -6746,7 +6806,7 @@ _music_seen: set[tuple[str, int, int]] = set()
 
 async def music_search_page(user_id: int):
     stats = await music_stats(db_pool, user_id)
-    return f"""<b>Sᴀʟғ1 · سرچ آهنگ</b>
+    return f"""<b>Sᴀʟғ1 · جستجوی آهنگ</b>
 
 {RICH_DIVIDER}
 
@@ -6763,14 +6823,14 @@ async def music_search_page(user_id: int):
 
 ◈ راهنمای دستور
 
-در هر گفتگو بنویسید «سرچ آهنگ» و بعد نام خواننده یا آهنگ را بیاورید. پلی‌لیست نتیجه‌ها با دکمه همان‌جا باز می‌شود و با انتخاب هر آهنگ، فایل کامل آن در همان گفتگو ارسال می‌شود.
+در هر گفتگو بنویسید جستجوی آهنگ و بعد نام خواننده یا آهنگ را بیاورید. پلی‌لیست نتیجه‌ها با دکمه همان‌جا باز می‌شود و با انتخاب هر آهنگ، فایل کامل آن در همان گفتگو ارسال می‌شود.
 
-نمونه : سرچ آهنگ جواد عباسی
-نمونه : سرچ آهنگ Adele Hello
+نمونه : جستجوی آهنگ جواد عباسی
+نمونه : جستجوی آهنگ Adele Hello
 
-برای نسخه کامل یک تکه آهنگ، روی ویس یا فایل صوتی یا ویدیوی دارای صدا ریپلای کنید و بنویسید «ادامه آهنگ». سلف از نام و خواننده و کپشن و مشخصات فایل آهنگ را شناسایی می‌کند. اگر شناسایی قطعی نباشد گزینه‌های نزدیک با دکمه نشان داده می‌شوند تا خودتان انتخاب کنید.
+برای نسخه کامل یک تکه آهنگ، روی ویس یا فایل صوتی یا ویدیوی دارای صدا ریپلای کنید و بنویسید ادامه آهنگ. سلف از نام و خواننده و کپشن و مشخصات فایل آهنگ را شناسایی می‌کند. اگر شناسایی قطعی نباشد گزینه‌های نزدیک با دکمه نشان داده می‌شوند تا خودتان انتخاب کنید.
 
-دکمه‌های پلی‌لیست فقط برای صاحب سلف کار می‌کنند و در پیوی و گروه و کانال و پیام‌های ذخیره‌شده قابل استفاده‌اند.
+دکمه‌های پلی‌لیست فقط برای صاحب سلف کار می‌کنند و در پیام خصوصی و گروه و کانال و پیام‌های ذخیره‌شده قابل استفاده‌اند.
 
 {RICH_DIVIDER}
 
@@ -6792,8 +6852,8 @@ def _music_playlist_text(session: dict, page: int | None = None,
     page = int(session.get("page") or 0) if page is None else int(page)
     page = max(0, min(page, total_pages - 1))
     token = str(session.get("token") or "")
-    title = ("ادامه آهنگ" if session.get("kind") == "full_song"
-             else "سرچ آهنگ")
+    title = ("نسخه کامل آهنگ" if session.get("kind") == "full_song"
+             else "جستجوی آهنگ")
     query = html.escape(str(session.get("query") or "").strip())
     status_note = note or str(session.get("note") or "")
     closed = str(session.get("status") or "") == "closed"
@@ -7038,7 +7098,7 @@ async def _music_run_full_song(*, event, customer_id: str, entity,
             destination_chat_id=destination_chat_id,
             destination_type=destination_type,
             note=("نام آهنگ از این فایل خوانده نشد. روی همان آهنگ "
-                  "ریپلای کنید و بنویسید «سرچ آهنگ» و بعد نام خواننده "
+                  "ریپلای کنید و بنویسید جستجوی آهنگ و بعد نام خواننده "
                   "یا بخشی از متن آهنگ را بیاورید."),
             source_duration=int(hints.get("duration") or 0),
             confidence="low")
@@ -7153,7 +7213,7 @@ async def handle_music_command(event, customer_id: str, text: str) -> bool:
             destination_chat_id=destination_chat_id,
             destination_type=destination_type,
             note="نام خواننده یا آهنگ را بعد از «سرچ آهنگ» بنویسید. "
-                 "نمونه : سرچ آهنگ جواد عباسی"))
+                 "نمونه : جستجوی آهنگ جواد عباسی"))
     return True
 
 
@@ -7749,7 +7809,7 @@ def support_markup():
 def channel_markup():
     rows = []
     if CHANNEL_USERNAME:
-        rows.append([{"text": "› کانال پرشین سلف", "url": f"https://t.me/{CHANNEL_USERNAME}"}])
+        rows.append([{"text": "› کانال فروهر سلف", "url": f"https://t.me/{CHANNEL_USERNAME}"}])
     rows.append([{"text": "‹ بازگشت", "callback_data": "home"}])
     return {"inline_keyboard": rows}
 
@@ -7757,12 +7817,12 @@ def channel_markup():
 def shop_markup():
     return {
         "inline_keyboard": [
-            [{"text": "‹ خرید جم", "callback_data": "shop_buy"},
-             {"text": "‹ بسته‌های جم", "callback_data": "shop_packages"}],
-            [{"text": "‹ موجودی من", "callback_data": "shop_balance"},
-             {"text": "‹ تاریخچه خرید", "callback_data": "shop_history"}],
-            [{"text": "‹ کد تخفیف", "callback_data": "shop_discount"}],
-            [{"text": "‹ پشتیبانی خرید", "callback_data": "shop_support"}],
+            [{"text": "› خرید جم", "callback_data": "shop_buy"},
+             {"text": "› بسته‌های جم", "callback_data": "shop_packages"}],
+            [{"text": "› موجودی", "callback_data": "shop_balance"},
+             {"text": "› تاریخچه خرید", "callback_data": "shop_history"}],
+            [{"text": "› کد تخفیف", "callback_data": "shop_discount"}],
+            [{"text": "› پشتیبانی خرید", "callback_data": "shop_support"}],
             [{"text": "‹ بازگشت", "callback_data": "home"}],
         ]
     }
@@ -7770,9 +7830,9 @@ def shop_markup():
 
 def balance_markup():
     return {"inline_keyboard": [
-        [{"text": "‹ خرید جم", "callback_data": "shop_packages"}],
-        [{"text": "‹ تاریخچه مصرف", "callback_data": "balance_consumption"}],
-        [{"text": "‹ تراکنش‌ها", "callback_data": "balance_transactions"}],
+        [{"text": "› خرید جم", "callback_data": "shop_packages"}],
+        [{"text": "› تاریخچه مصرف", "callback_data": "balance_consumption"}],
+        [{"text": "› تراکنش‌ها", "callback_data": "balance_transactions"}],
         [{"text": "‹ بازگشت", "callback_data": "shop"}],
     ]}
 
@@ -7783,24 +7843,24 @@ def payment_markup(package_key: str):
     support_url = str(os.getenv("SALF1_PAYMENT_SUPPORT_URL", "")).strip()
     rows = []
     if payment_url:
-        rows.append([{"text":"‹ پرداخت آنلاین","url":payment_url}])
+        rows.append([{"text":"› پرداخت آنلاین","url":payment_url}])
     if card_url:
-        rows.append([{"text":"‹ پرداخت کارت‌به‌کارت","url":card_url}])
+        rows.append([{"text":"› پرداخت کارت به کارت","url":card_url}])
     if support_url:
-        rows.append([{"text":"‹ پشتیبانی پرداخت","url":support_url}])
+        rows.append([{"text":"› پشتیبانی پرداخت","url":support_url}])
     if not rows:
-        rows.append([{"text":"‹ پشتیبانی پرداخت","callback_data":"shop_support"}])
+        rows.append([{"text":"› پشتیبانی پرداخت","callback_data":"shop_support"}])
     rows.append([{"text":"‹ بازگشت به بسته‌ها","callback_data":"shop_packages"}])
     return {"inline_keyboard": rows}
 
 
 def package_markup():
     return {"inline_keyboard": [
-        [{"text": "‹ 1 ساعت · 60 جم", "callback_data": "package_60"}],
-        [{"text": "‹ تست 24 ساعته · 1,440 جم", "callback_data": "package_1440"}],
-        [{"text": "‹ اقتصادی · 7 روز · 10,080 جم", "callback_data": "package_10080"}],
-        [{"text": "‹ محبوب · 30 روز · 43,200 جم", "callback_data": "package_43200"}],
-        [{"text": "‹ ویژه · 60 روز · 86,400 جم", "callback_data": "package_86400"}],
+        [{"text": "› 1 ساعت. 60 جم", "callback_data": "package_60"}],
+        [{"text": "› 24 ساعت. 1440 جم", "callback_data": "package_1440"}],
+        [{"text": "› 7 روز. 10080 جم", "callback_data": "package_10080"}],
+        [{"text": "› 30 روز. 43200 جم", "callback_data": "package_43200"}],
+        [{"text": "› 60 روز. 86400 جم", "callback_data": "package_86400"}],
         [{"text": "‹ بازگشت", "callback_data": "shop"}],
     ]}
 
@@ -7813,29 +7873,30 @@ async def balance_text(user_id: int):
     hours, _ = divmod(rem, 60)
 
     if balance == 0:
-        return """<b>◈ Sᴀʟғ1 · Bᴀʟᴀɴᴄᴇ</b>
+        return """<b>Sᴀʟғ1 · موجودی</b>
 
-موجودی جم شما به پایان رسید.
+موجودی : 0 جم
 
-موجودی حساب شما به پایان رسیده است.
-برای ادامه فعالیت حساب خود را شارژ کنید.
+[[RICH_DIVIDER]]
 
-[[RICH_DIVIDER]]""", balance_markup()
+<blockquote>موجودی شما تمام شده است. برای ادامه سلف را شارژ کنید.</blockquote>
+""", balance_markup()
 
     warning = balance <= 144
-    body = """موجودی جم شما رو به اتمام است.
+    guide = (
+        "موجودی شما رو به پایان است. برای جلوگیری از توقف سلف حساب خود را شارژ کنید."
+        if warning else
+        "هر 1 دقیقه فعالیت سلف 1 جم مصرف می‌کند."
+    )
+    return f"""<b>Sᴀʟғ1 · موجودی</b>
 
-⛂ - برای جلوگیری از توقف سلف حساب خود را شارژ کنید""" if warning else "مـدیـریـت مـوجـودی"
+موجودی : {balance:,} جم
+زمان قابل استفاده : {days} روز و {hours} ساعت
 
-    return f"""<b>◈ Sᴀʟғ1 · Bᴀʟᴀɴᴄᴇ</b>
+[[RICH_DIVIDER]]
 
-{body}
-
-⛂ - موجودی فعلی : {balance:,} جم
-⛂ - مصرف فعال : 1 جم / دقیقه
-⛂ - زمان قابل استفاده : {days} روز و {hours} ساعت
-
-[[RICH_DIVIDER]]""", balance_markup()
+<blockquote>{guide}</blockquote>
+""", balance_markup()
 
 
 async def consumption_history_text(user_id: int):
@@ -7937,6 +7998,45 @@ async def bot_api(method: str, payload: dict | None = None, timeout: int = 35):
         return None
 
 
+def normalize_markup(markup: dict | None) -> dict | None:
+    """One glass button system on every panel page.
+
+    Labels are cleaned and formal names are shown. Back and close are
+    blue. Enable and confirm are green. Disable and delete and cancel
+    are red. Other choices stay neutral. A style already set in code
+    is never overwritten.
+    """
+    if not markup:
+        return markup
+    normalized = json.loads(json.dumps(markup))
+    for row in normalized.get("inline_keyboard", []):
+        for button in row:
+            raw_label = str(button.get("text") or "").strip()
+            if raw_label.endswith("›") and not raw_label.startswith(("›", "‹")):
+                raw_label = "› " + raw_label[:-1].strip()
+            label = clean_button_label(raw_label)
+            core = label[2:].strip() if label[:1] in {"›", "‹"} else label
+            if core in FORMAL_NAMES:
+                arrow = label[:2] if label[:1] in {"›", "‹"} else "› "
+                label = arrow + FORMAL_NAMES[core]
+                core = FORMAL_NAMES[core]
+            button["text"] = label
+            if button.get("style"):
+                continue
+            if core.startswith(("بازگشت", "بستن")):
+                button["style"] = "primary"
+            elif core.startswith((
+                "حذف داده", "غیرفعال", "لغو", "توقف", "قطع اتصال", "خاموش کردن",
+            )):
+                button["style"] = "danger"
+            elif core.startswith((
+                "فعال", "تأیید", "ذخیره", "شروع", "روشن کردن", "اتصال حساب",
+                "باز کردن پنل ورود",
+            )):
+                button["style"] = "success"
+    return normalized
+
+
 async def bot_send(chat_id: int, text: str, reply_markup: dict | None = None,
                    owner_id: int | None = None):
     rich_html = render_custom_emoji(rich_message_html(text))
@@ -7948,8 +8048,13 @@ async def bot_send(chat_id: int, text: str, reply_markup: dict | None = None,
             "html": rich_html,
             "is_rtl": True,
         },
-        **({"reply_markup": reply_markup} if reply_markup else {}),
+        **({"reply_markup": normalize_markup(reply_markup)}
+           if reply_markup else {}),
     }
+    result = await bot_api("sendRichMessage", payload)
+    if isinstance(result, dict) and result.get("ok"):
+        return result
+    # Rich send is retried once. A panel never falls back to plain text.
     return await bot_api("sendRichMessage", payload)
 
 
@@ -7974,7 +8079,7 @@ async def schedule_message_delete(chat_id: int, message_id: int, delay_seconds: 
 
 
 def plain_panel_html(text: str) -> str:
-    return plain_html_text(render_custom_emoji(text))
+    return plain_html_text(render_custom_emoji(clean_panel_text(text)))
 
 
 async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
@@ -7983,6 +8088,7 @@ async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
     """Edit the inline panel message in place, buttons owner-bound."""
     markup = reply_markup if reply_markup is not None else (
         extract_rich_buttons(text) if external_buttons else None)
+    markup = normalize_markup(markup)
     bound_markup = bind_markup(markup, owner_id) if markup else None
     rich_html = bind_rich_button_data(
         render_custom_emoji(rich_message_html(text)), owner_id
@@ -7995,7 +8101,11 @@ async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
     result = await bot_api("editMessageText", payload)
     if isinstance(result, dict) and result.get("ok"):
         return result
-    # Rich inline edit rejected: same page as Bot API HTML.
+    result = await bot_api("editMessageText", payload)
+    if isinstance(result, dict) and result.get("ok"):
+        return result
+    # Rich inline edit rejected twice. Same page as Bot API HTML only
+    # as the last resort so the panel never stays frozen.
     payload = {
         "inline_message_id": inline_message_id,
         "text": plain_panel_html(text),
@@ -8030,8 +8140,12 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
             "html": rich_html,
             "is_rtl": True,
         },
-        **({"reply_markup": reply_markup} if reply_markup else {}),
+        **({"reply_markup": normalize_markup(reply_markup)}
+           if reply_markup else {}),
     }
+    result = await bot_api("editMessageText", payload)
+    if isinstance(result, dict) and result.get("ok"):
+        return result
     result = await bot_api("editMessageText", payload)
     if isinstance(result, dict) and result.get("ok"):
         return result
@@ -8046,7 +8160,7 @@ async def bot_answer_callback(callback_id: str, text: str | None = None,
                               show_alert: bool = False):
     payload = {"callback_query_id": callback_id}
     if text:
-        payload["text"] = text
+        payload["text"] = clean_panel_text(text)
         payload["show_alert"] = bool(show_alert)
     return await bot_api("answerCallbackQuery", payload, timeout=10)
 
@@ -8071,106 +8185,35 @@ async def mini_main_text(user_id: int, user_first_name: str | None = None):
     # The main menu is the panel: /start and the home callback show the
     # exact same screen as the «پنل» command.
     return await salf_panel_text(user_id)
+
 async def mini_manage_text(user_id: int):
     row, health = await asyncio.gather(
-        db_user(str(user_id)),
+        db_user_cached(str(user_id)),
         account_health_snapshot(str(user_id), force=False),
     )
     connected = bool(health.get("account_connected"))
     enabled = bool(row["salf_enabled"]) if row else False
-    unlimited = bool(row and row["unlimited"]) or await is_owner_account(str(user_id), health.get("username"))
+    unlimited = bool(row and row["unlimited"]) or await is_owner_account(
+        str(user_id), health.get("username"))
     balance = int(row["tron_balance"]) if row else 0
-    return f"""
-<b>Sᴀʟғ1 · مدیریت اکانت</b>
+    if not connected:
+        guide = "برای استفاده از سلف ابتدا حساب تلگرام خود را متصل کنید. کد ورود فقط در صفحه ورود امن وارد می‌شود."
+    elif not enabled:
+        guide = "حساب شما متصل است. برای شروع سلف را روشن کنید."
+    else:
+        guide = "سلف روشن است و آماده استفاده است."
+    return f"""<b>Sᴀʟғ1 · مدیریت سلف</b>
 
-اکانت : {"متصل" if connected else "متصل نیست"}
-بات : {"حاضر" if health.get("bot_presence") == "present" else "در حال بررسی" if health.get("bot_presence") == "unknown" else "حاضر نیست"}
-سلف : {"فعال" if enabled else "خاموش"}
-پلن : {"نامحدود" if unlimited else "رایگان"}
-موجودی : {"∞" if unlimited else f"{balance:,} جم ترون"}
+حساب تلگرام : {"متصل" if connected else "متصل نیست"}
+سلف : {"روشن" if enabled else "خاموش"}
+طرح : {"نامحدود" if unlimited else "رایگان"}
+موجودی : {"∞" if unlimited else f"{balance:,} جم"}
 
 [[RICH_DIVIDER]]
 
-<blockquote>اتصال اکانت، حضور بات و وضعیت سلف مستقل هستند.</blockquote>
+<blockquote>{guide}</blockquote>
 """
 
-
-CLOCK_DEFAULTS = {
-    "enabled": False,
-    "timezone": "UTC",
-    "city": "UTC",
-    "format": "24_seconds",
-    "digits": "latin",
-    "separator": ":",
-    "font": "simple",
-    "destination_name": False,
-    "destination_bio": False,
-    "destination_last_name": False,
-    "destination_profile": False,
-    "name_template": "{BASE_NAME} | {TIME}",
-    "bio_template": "{TIME}",
-    "last_name_template": "{TIME}",
-    "show_city": False,
-    "show_timezone": False,
-    "show_date": False,
-    "show_day": False,
-    "show_seconds": True,
-    "schedule_enabled": False,
-    "schedule_start": "00:00",
-    "schedule_end": "23:59",
-    "schedule_days": [0, 1, 2, 3, 4, 5, 6],
-    "update_interval_seconds": 1,
-    "smart_update": True,
-    "retry": True,
-    "queue": True,
-    "rate_limit_guard": True,
-    "logging": True,
-    "debug": False,
-    "cache": True,
-    "custom_template": "",
-    "profiles": [],
-    # Channel clock opt-ins, one entry per channel the owner enabled
-    # inside that channel. Default empty: no channel is ever auto-added.
-    "channels": [],
-    # Channel-clock centre settings; None values inherit this centre.
-    "channel_clock": None,
-}
-
-CLOCK_FONT_NAMES = {
-    "simple": "ساده",
-    "bold": "Bold",
-    "sans_bold": "سن ضخیم",
-    "light": "Light",
-    "monospace": "Monospace",
-    "digital": "Digital",
-    "elegant": "Elegant",
-    "compact": "Compact",
-    "minimal": "Minimal",
-    "custom": "Custom",
-}
-
-CLOCK_FORMAT_NAMES = {
-    "24": "24 ساعته",
-    "12": "12 ساعته",
-    "24_seconds": "24 ساعته + ثانیه",
-    "12_seconds": "12 ساعته + ثانیه",
-}
-
-CLOCK_TIMEZONE_PRESETS = [
-    ("Asia/Baku", "Baku"),
-    ("Asia/Tehran", "Tehran"),
-    ("Europe/Berlin", "Berlin"),
-    ("Europe/London", "London"),
-    ("America/New_York", "New York"),
-    ("Asia/Tokyo", "Tokyo"),
-    ("UTC", "UTC"),
-]
-
-CLOCK_DIGIT_NAMES = {
-    "latin": "انگلیسی",
-    "persian": "فارسی",
-    "arabic": "عربی",
-}
 
 def _clock_json(value, fallback):
     if isinstance(value, dict):
@@ -8217,6 +8260,9 @@ async def clock_record(user_id: int):
     )
 
 async def clock_get_settings(user_id: int):
+    cached = _panel_cache_get(_clock_settings_cache, int(user_id))
+    if cached is not None:
+        return json.loads(json.dumps(cached))
     defaults = clock_default_config()
     row = await clock_record(user_id)
     if not row:
@@ -8236,9 +8282,13 @@ async def clock_get_settings(user_id: int):
     defaults["channel_clock"] = channel_clock_normalize_section(
         defaults.get("channel_clock"))
     defaults["channels"] = channel_clock_normalize(defaults.get("channels"))
+    _panel_cache_put(
+        _clock_settings_cache, int(user_id),
+        json.loads(json.dumps(defaults, ensure_ascii=False)))
     return defaults
 
 async def clock_save_settings(user_id: int, config: dict):
+    _clock_settings_cache.pop(int(user_id), None)
     if db_pool is None:
         return
     clean = clock_default_config()
@@ -10345,6 +10395,9 @@ async def presence_record(user_id: int):
     )
 
 async def presence_get_settings(user_id: int):
+    cached = _panel_cache_get(_presence_settings_cache, int(user_id))
+    if cached is not None:
+        return json.loads(json.dumps(cached))
     row = await presence_record(user_id)
     if not row:
         cfg = _presence_v2_defaults()
@@ -10360,7 +10413,11 @@ async def presence_get_settings(user_id: int):
                 int(user_id), json.dumps(cfg, ensure_ascii=False)
             )
         return cfg
-    return _presence_v2_normalize(_presence_json(row["config"], {}))
+    cfg = _presence_v2_normalize(_presence_json(row["config"], {}))
+    _panel_cache_put(
+        _presence_settings_cache, int(user_id),
+        json.loads(json.dumps(cfg, ensure_ascii=False)))
+    return cfg
 
 async def _presence_v2_sync_relational(user_id: int, config: dict):
     if db_pool is None:
@@ -10443,6 +10500,7 @@ async def _presence_v2_sync_relational(user_id: int, config: dict):
                 )
 
 async def presence_save_settings(user_id: int, config: dict):
+    _presence_settings_cache.pop(int(user_id), None)
     if db_pool is None:
         return
     clean = _presence_v2_normalize(config)
@@ -11618,64 +11676,31 @@ Heartbeat : {"سالم" if heartbeat_ok else "—"}</blockquote>
 {rich_button_row(rich_button("› بروزرسانی", "prs_refresh", "primary"))}
 {rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}"""
 
+
 async def salf_settings_text(user_id: int):
     row, clock_config, presence_config = await asyncio.gather(
-        db_user(str(user_id)),
+        db_user_cached(str(user_id)),
         clock_get_settings(user_id),
         presence_get_settings(user_id),
     )
-
     connected = bool(row["account_connected"]) if row else False
     enabled = bool(row["salf_enabled"]) if row else False
     clock_enabled = bool(clock_config.get("enabled"))
     presence_enabled = bool(
         presence_config.get("online_enabled") or presence_config.get("typing_enabled")
     )
-    target_count = len(presence_config.get("targets") or [])
-    active_modules = int(clock_enabled) + int(presence_enabled)
-    trial_active = bool(
-        row
-        and row["trial_expires_at"] is not None
-        and row["trial_expires_at"] > datetime.now(row["trial_expires_at"].tzinfo)
-    )
-
     return f"""<b>Sᴀʟғ1 · تنظیمات سلف</b>
 
-{RICH_DIVIDER}
+حساب تلگرام : {"متصل" if connected else "متصل نیست"}
+سلف : {"روشن" if enabled else "خاموش"}
+ساعت پروفایل : {"روشن" if clock_enabled else "خاموش"}
+وضعیت حضور : {"روشن" if presence_enabled else "خاموش"}
 
-◈ وضعیت سرویس
+[[RICH_DIVIDER]]
 
-اکانت : {"【 متصل 】" if connected else "【 متصل نیست 】"}
-سلف : {"【 فعال 】" if enabled else "【 خاموش 】"}
-تست رایگان : {"【 فعال 】" if trial_active else "【 غیرفعال 】"}
-
-{RICH_DIVIDER}
-
-◈ قابلیت‌های فعال
-
-ساعت : {"【 فعال 】" if clock_enabled else "【 خاموش 】"}
-مرکز حضور : {"【 فعال 】" if presence_enabled else "【 خاموش 】"}
-مقصدهای حضور : 【 {target_count} 】
-ماژول‌های فعال : 【 {active_modules} 】
-
-{RICH_DIVIDER}
-
-◈ موتور سرویس
-
-Session : {"● پایدار" if connected else "○ قطع"}
-موتور ساعت : {"● آماده" if clock_enabled else "○ خاموش"}
-موتور حضور : {"● آماده" if presence_enabled else "○ خاموش"}
-ذخیره تنظیمات : {"● فعال" if row else "○ بدون داده"}
-
-{RICH_DIVIDER}
-
-◈ راهنما
-
-این صفحه مرکز وضعیت SALF1 است. برای تنظیم قابلیت‌ها وارد «قابلیت‌های سلف» شوید. وضعیت هر ماژول، مقصدها و موتورهای فعال از همین صفحه قابل مشاهده است.
-
-{RICH_DIVIDER}
-
+<blockquote>برای تغییر هر قابلیت وارد بخش قابلیت‌های سلف شوید.</blockquote>
 """
+
 
 def salf_settings_markup():
     return {"inline_keyboard": [
@@ -13147,84 +13172,46 @@ async def handle_member_automation_event_safe(event, customer_id: str):
         print(f"Member automation event failed for {customer_key(customer_id)}: {type(exc).__name__}: {exc}", flush=True)
 
 
+
 async def self_features_text(user_id: int):
-    clock_config = await clock_get_settings(user_id)
-    presence_config = await presence_get_settings(user_id)
+    clock_config, presence_config, par_settings = await asyncio.gather(
+        clock_get_settings(user_id),
+        presence_get_settings(user_id),
+        _par_settings(str(user_id)),
+    )
     clock_enabled = bool(clock_config.get("enabled"))
     presence_enabled = bool(
         presence_config.get("online_enabled") or presence_config.get("activity_enabled")
     )
-    par_settings = await _par_settings(str(user_id))
     par_enabled = bool(par_settings.get("enabled"))
-    active_count = int(clock_enabled) + int(presence_enabled) + int(par_enabled)
     return f"""<b>Sᴀʟғ1 · قابلیت‌های سلف</b>
 
-{RICH_DIVIDER}
+ساعت پروفایل : {"روشن" if clock_enabled else "خاموش"}
+وضعیت حضور : {"روشن" if presence_enabled else "خاموش"}
+پاسخ خودکار پیام خصوصی : {"روشن" if par_enabled else "خاموش"}
 
-◈ وضعیت قابلیت‌ها
+[[RICH_DIVIDER]]
 
-ساعت : {"【 فعال 】" if clock_enabled else "【 خاموش 】"}
-وضعیت حضور : {"【 فعال 】" if presence_enabled else "【 خاموش 】"}
-پاسخ خودکار پیوی : {"【 فعال 】" if par_enabled else "【 خاموش 】"}
-انیمیشن : 【 آماده 】
-ترجمه : 【 آماده 】
-حذف پیام : 【 آماده 】
-تگ اعضا : 【 آماده 】
-دانلود رسانه : 【 آماده 】
-سرچ آهنگ : 【 آماده 】
-ویدیو گرد : 【 آماده 】
-قابلیت‌های فعال : 【 {active_count} 】
+<blockquote>قابلیت موردنظر را انتخاب کنید. تنظیم هر قابلیت داخل همان بخش انجام می‌شود.</blockquote>
 
-{RICH_DIVIDER}
+[[RICH_DIVIDER]]
 
-◈ ماژول ساعت
-
-وضعیت : {"● آماده" if clock_enabled else "○ خاموش"}
-منطقه زمانی : {html.escape(str(clock_config.get("timezone") or "UTC"))}
-قالب : {html.escape(CLOCK_FORMAT_NAMES.get(str(clock_config.get("format")), "24 ساعته + ثانیه"))}
-مقصدهای پروفایل : {sum(1 for key in ("destination_name", "destination_bio", "destination_last_name") if clock_config.get(key))}
-
-{RICH_DIVIDER}
-
-◈ ماژول وضعیت حضور
-
-آنلاین بودن : {"● فعال" if presence_config.get("online_enabled") else "○ خاموش"}
-فعالیت داخل چت : {"● فعال" if presence_config.get("activity_enabled") else "○ خاموش"}
-مقصدهای فعال : {sum(1 for target in (presence_config.get("targets") or []) if target.get("enabled", True))}
-منطقه زمانی : {html.escape(str(presence_config.get("timezone") or "UTC"))}
-
-{RICH_DIVIDER}
-
-ساعت و وضعیت حضور مستقل از یکدیگر اجرا می‌شوند.
-
-{RICH_DIVIDER}
-
-◈ پاسخ‌گوی خودکار
-
-قوانین پاسخ‌گویی مستقل برای هر گروه؛ عبارت محرک و متن پاسخ را از همین بخش مدیریت کنید.
-
-{RICH_DIVIDER}
-
-{rich_button_row(rich_button("› ساعت", "clock"), rich_button("› وضعیت حضور", "presence"))}
-{rich_button_row(rich_button("› پاسخ‌گوی خودکار", "auto_reply", "success"), rich_button("› پاسخ خودکار پیوی", "par_main", "success"))}
-
-◈ خوشامدگویی و تعامل اعضا
-
-خوشامدگویی خودکار اعضای جدید و ارسال یادآوری با تگ عضو روی پیام پین‌شده هر گروه.
-
-{rich_button_row(rich_button("› خوشامدگویی و تعامل اعضا", "member_automation", "success"))}
-{rich_button_row(rich_button("› انیمیشن", "anim", "success"), rich_button("› ترجمه", "tr_main", "success"))}
-{rich_button_row(rich_button("› حذف پیام", "delete_reply", "success"), rich_button("› تگ اعضا", "tag_members", "success"))}
-{rich_button_row(rich_button("› دانلود رسانه", "download_media", "success"), rich_button("› سرچ آهنگ", "music_search", "success"))}
-{rich_button_row(rich_button("› ویدیو گرد", "video_note", "success"), rich_button("› حضور پایدار در کال", "call_presence"))}
-{rich_button_row(rich_button("‹ بازگشت", "panel_self", "primary"))}
+{rich_button_row(rich_button("› ساعت پروفایل", "clock"), rich_button("› وضعیت حضور", "presence"))}
+{rich_button_row(rich_button("› پاسخ خودکار گروه", "auto_reply"), rich_button("› پاسخ خودکار پیام خصوصی", "par_main"))}
+{rich_button_row(rich_button("› خوشامدگویی گروه", "member_automation"))}
+{rich_button_row(rich_button("› انیمیشن", "anim"), rich_button("› ترجمه", "tr_main"))}
+{rich_button_row(rich_button("› حذف پیام", "delete_reply"), rich_button("› منشن اعضا", "tag_members"))}
+{rich_button_row(rich_button("› دانلود رسانه", "download_media"), rich_button("› جستجوی آهنگ", "music_search"))}
+{rich_button_row(rich_button("› ویدیوی گرد", "video_note"), rich_button("› حضور در تماس صوتی", "call_presence"))}
+{rich_button_row(rich_button("‹ بازگشت", "panel", "primary"), rich_button("› بستن پنل", "panel_close", "primary"))}
 """
+
 
 async def call_presence_page(user_id: int, note: str = ""):
     if call_presence_controller is None:
-        return """<b>Sᴀʟғ1 · حضور پایدار در کال</b>
+        return """<b>Sᴀʟғ1 · حضور در تماس صوتی</b>
 
-<blockquote>موتور حضور در کال آماده نیست. وضعیت پایگاه داده و نصب وابستگی‌ها را بررسی کنید.</blockquote>
+<blockquote>این بخش در دسترس نیست. کمی بعد دوباره تلاش کنید.</blockquote>
 
 """ + rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))
 
@@ -13818,45 +13805,39 @@ async def clock_save_profile(user_id: int):
     config["profiles"] = profiles[-10:]
     await clock_save_settings(user_id, config)
 
+
 async def salf_panel_text(user_id: int):
     row, health = await asyncio.gather(
-        db_user(str(user_id)),
+        db_user_cached(str(user_id)),
         account_health_snapshot(str(user_id), force=False),
     )
-
     connected = bool(health.get("account_connected"))
     enabled = bool(row["salf_enabled"]) if row else False
     unlimited = bool(row and row["unlimited"]) or await is_owner_account(
-        str(user_id),
-        health.get("username"),
+        str(user_id), health.get("username"),
     )
     balance = int(row["tron_balance"]) if row else 0
-
     balance_text = UNLIMITED_TRON_DISPLAY if unlimited else f"{balance:,} جم"
-    bot_presence = {
-        "present": "● حاضر",
-        "absent": "○ حاضر نیست",
-    }.get(health.get("bot_presence"), "■ در حال بررسی")
+    name = row["first_name"] if row else health.get("username") or "کاربر"
+    if not connected:
+        guide = "حساب تلگرام شما هنوز متصل نیست. برای شروع وارد مدیریت سلف شوید و حساب خود را متصل کنید."
+    elif not enabled:
+        guide = "حساب شما متصل است. سلف خاموش است. برای روشن کردن سلف وارد مدیریت سلف شوید."
+    else:
+        guide = "سلف روشن است. بخش موردنظر را از دکمه‌های زیر انتخاب کنید."
+    return f"""<b>Sᴀʟғ1 · پنل سلف</b>
 
-    return f"""<b>Sᴀʟғ1 · Cᴏᴍᴍᴀɴᴅ Cᴇɴᴛᴇʀ</b>
-
-نام : {html.escape(str(row["first_name"] if row else health.get("username") or "کاربر"))}
+نام : {html.escape(str(name))}
 شناسه : {user_id}
-اکانت : {"● متصل" if connected else "○ متصل نیست"}
-بات : {bot_presence}
-سلف : {"● فعال" if enabled else "○ خاموش"}
-پلن : {"نامحدود" if unlimited else "رایگان"}
+حساب تلگرام : {"متصل" if connected else "متصل نیست"}
+سلف : {"روشن" if enabled else "خاموش"}
+طرح : {"نامحدود" if unlimited else "رایگان"}
 زمان باقی‌مانده : {"∞" if unlimited else trial_remaining_text(row)}
 موجودی : {balance_text}
-وضعیت سیستم : {"پایدار" if health.get("state") == "healthy" else "در حال بررسی"}
-وضعیت Worker : آنلاین
-مصرف فعال : {"∞ / بدون کسر" if unlimited else "1 جم / دقیقه"}
 
 [[RICH_DIVIDER]]
 
-◈ دسترسی سرویس
-
-پنل مستقل از اعتبار سلف است؛ تمام تنظیمات حتی در حالت «سلف خاموش» از همین مرکز مدیریت می‌شوند.
+<blockquote>{guide}</blockquote>
 """
 
 
@@ -13933,45 +13914,34 @@ def salf_panel_markup():
 
 
 async def referral_text(user_id: int):
-    row = await db_user(str(user_id))
+    row = await db_user_cached(str(user_id))
     if not row:
-        return "⛂ اطلاعات حساب شما آماده نیست. /start را دوباره بزنید.", None
-
+        return "اطلاعات حساب شما آماده نیست. دوباره شروع را بزنید.", None
     summary = await referral_summary(user_id)
     invite = (
         f"https://t.me/{bot_username}?start=ref_{user_id}"
         if bot_username
-        else "لینک دعوت پس از اتصال نام کاربری بات فعال می‌شود."
+        else "پیوند دعوت پس از آماده شدن نام کاربری ربات فعال می‌شود."
     )
-    text = f"""
-<b>◈ الماس ترون رایگان</b>
+    text = f"""<b>Sᴀʟғ1 · دعوت دوستان</b>
 
-⛂ - با دعوت دوستانت برای هر رفرال معتبر جم ترون دریافت کن.
-
-[[RICH_DIVIDER]]
-
-<b>◈ شرایط رفرال</b>
-
-⛂ - ورود از لینک دعوت شما
-⛂ - اتصال اکانت تلگرام
-⛂ - عضویت در کانال رسمی
-
-<b>◈ پاداش رفرال</b>
-
-⛂ - رفرال 01 تا 05  ›  20 ترون
-⛂ - رفرال 06 تا 10  ›  30 ترون
-⛂ - رفرال 11 تا 20  ›  40 ترون
-⛂ - رفرال 21+        ›  50 ترون
+دعوت معتبر : {summary["count"]}
+پاداش دعوت 1 تا 5 : 20 جم
+پاداش دعوت 6 تا 10 : 30 جم
+پاداش دعوت 11 تا 20 : 40 جم
+پاداش دعوت 21 به بالا : 50 جم
 
 [[RICH_DIVIDER]]
 
-⌁ لینک دعوت اختصاصی :
+<blockquote>با دعوت هر دوست جم دریافت کنید. دوست شما باید از پیوند دعوت وارد شود و حساب تلگرام خود را متصل کند. هر 1 جم برابر 1 دقیقه استفاده از سلف است.</blockquote>
+
+[[RICH_DIVIDER]]
+
+پیوند دعوت شما.
 {html.escape(invite)}
-
-⌁ هر 1 ترون = 1 دقیقه استفاده
-⌁ رفرال معتبر = <b>{summary["count"]}</b>
 """
     return text, {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "home"}]]}
+
 
 
 
@@ -14108,13 +14078,24 @@ async def process_bot_message(message: dict):
                 referrer = None
 
         await ensure_bot_user(user_id, username, first_name, referrer)
+        _ensured_user_cache[user_id] = (
+            time.monotonic(), str(username or ""), str(first_name or ""))
         bot_states.pop(user_id, None)
         # /start, /start panel (deep link from the redirect notice) and
         # the main menu all open the same panel screen.
         await bot_send(chat["id"], await mini_main_text(user_id, first_name), main_menu_markup())
         return
 
-    await ensure_bot_user(user_id, username, first_name)
+    ensured = _ensured_user_cache.get(user_id)
+    if not (
+        ensured
+        and time.monotonic() - ensured[0] < 300
+        and ensured[1] == str(username or "")
+        and ensured[2] == str(first_name or "")
+    ):
+        await ensure_bot_user(user_id, username, first_name)
+        _ensured_user_cache[user_id] = (
+            time.monotonic(), str(username or ""), str(first_name or ""))
 
     # Dual-entry panel architecture:
     # - connected self account: ANYWHERE
@@ -14888,6 +14869,19 @@ async def process_inline_query(inline_query: dict):
     )
 
 
+async def _prefetch_panel_pages(user_id: int):
+    """Warm the short caches for the pages opened next from the panel."""
+    try:
+        await asyncio.gather(
+            salf_settings_text(user_id),
+            self_features_text(user_id),
+            mini_manage_text(user_id),
+            return_exceptions=True,
+        )
+    except Exception:
+        pass
+
+
 async def process_callback(callback_query: dict):
     callback_id = callback_query.get("id")
     message = callback_query.get("message") or {}
@@ -14997,8 +14991,31 @@ async def process_callback(callback_query: dict):
         )
         return
 
+    if data == "panel_close":
+        await bot_edit(
+            chat_id, message_id,
+            "<b>Sᴀʟғ1 · پنل سلف</b>\n\nپنل بسته شد. "
+            "برای باز کردن دوباره بنویسید پنل.",
+        )
+        return
+
+    if data == "panel_account":
+        await bot_edit(
+            chat_id, message_id,
+            await mini_manage_text(user_id), manage_menu_markup(),
+        )
+        return
+
+    if data in {"panel_automation", "panel_protection",
+                "panel_tools", "panel_system"}:
+        # Old panel buttons from before the menu redesign. They open
+        # the real feature list instead of doing nothing.
+        await bot_edit(chat_id, message_id, await self_features_text(user_id))
+        return
+
     if data == "panel":
         await bot_edit(chat_id, message_id, await salf_panel_text(user_id), salf_panel_markup())
+        _spawn_callback_task(_prefetch_panel_pages(user_id))
         return
 
     if data == "panel_self":
@@ -15092,8 +15109,8 @@ async def process_callback(callback_query: dict):
         if not session or int(session["customer_id"]) != user_id:
             await bot_edit(
                 chat_id, message_id,
-                "<b>Sᴀʟғ1 · سرچ آهنگ</b>\n\nاین پلی‌لیست منقضی شده است. "
-                "دوباره بنویسید «سرچ آهنگ» و نام خواننده یا آهنگ را بیاورید.")
+                "<b>Sᴀʟғ1 · جستجوی آهنگ</b>\n\nاین پلی‌لیست منقضی شده است. "
+                "دوباره بنویسید جستجوی آهنگ و نام خواننده یا آهنگ را بیاورید.")
             return
         if inline_message_id:
             await update_music_session(
@@ -17367,21 +17384,17 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         return
 
     if data == "support":
-        support_text = """
-<b>◈ پشتیبانی</b>
+        support_text = """<b>Sᴀʟғ1 · پشتیبانی</b>
 
-⛂ - برای ارتباط با پشتیبانی سلف از طریق دکمه زیر اقدام کنید.
-
-⌁ پاسخ‌گویی و پیگیری درخواست‌ها از همین مسیر انجام می‌شود.
+<blockquote>برای ارتباط با پشتیبانی فروهر سلف دکمه زیر را بزنید.</blockquote>
 """
         await bot_edit(chat_id, message_id, support_text, support_markup())
         return
 
     if data == "channel":
-        channel_text = """
-<b>◈ کانال پرشین سلف</b>
+        channel_text = """<b>Sᴀʟғ1 · کانال فروهر سلف</b>
 
-⛂ - آخرین اخبار بروزرسانی‌ ها و اطلاعیه‌ ها را در کانال دنبال کنید.
+<blockquote>خبرهای تازه و اطلاعیه‌های فروهر سلف در کانال منتشر می‌شود.</blockquote>
 """
         await bot_edit(chat_id, message_id, channel_text, channel_markup())
         return
@@ -17390,7 +17403,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         await bot_edit(
             chat_id,
             message_id,
-            "⛂ آدرس کانال پرشین هنوز در تنظیمات این نسخه ثبت نشده است.",
+            "آدرس کانال فروهر سلف هنوز ثبت نشده است.",
             main_menu_markup(),
         )
         return
@@ -17662,7 +17675,7 @@ LOGIN_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Persian Self — Secure Login</title>
+<title>FarvahrSelf Secure Login</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;color:#f4f4f5;font-family:Arial,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px;background:radial-gradient(900px 600px at 85% -10%,rgba(56,189,248,.35),transparent 60%),radial-gradient(800px 600px at 0% 110%,rgba(168,85,247,.32),transparent 60%),linear-gradient(160deg,#070a14,#0b0c0f 55%,#120a1e)}
@@ -17685,7 +17698,7 @@ button:active{transform:scale(.985)}
 </head>
 <body>
 <div class="card">
-<h1>◈ Persian Self — ورود امن</h1>
+<h1>◈ فروهر سلف. ورود امن</h1>
 <div class="sub">ورود اکانت از این پنل انجام می‌شود. کد ورود و رمز دو مرحله‌ای را داخل چت تلگرام ارسال نکنید.</div>
 
 <section id="phoneStep">

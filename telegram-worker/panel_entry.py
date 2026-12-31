@@ -67,17 +67,18 @@ def unified_panel_markup(button_factory=None) -> dict:
 
     return {
         "inline_keyboard": [
-            [btn("› حساب کاربری", "panel_account", "account"),
+            [btn("› حساب من", "panel_account", "account"),
              btn("› تنظیمات سلف", "panel_self", "self")],
-            [btn("› اتوماسیون", "panel_automation", "automation"),
-             btn("› محافظت", "panel_protection", "protection")],
-            [btn("› ابزارها", "panel_tools", "tools"),
-             btn("› سیستم", "panel_system", "system")],
+            [btn("› قابلیت‌های سلف", "self_features", "automation"),
+             btn("› دانلود رسانه", "download_media", "tools")],
+            [btn("› جستجوی آهنگ", "music_search", "tools"),
+             btn("› ساعت پروفایل", "clock", "system")],
             [btn("› مدیریت سلف", "manage"),
-             btn("› الماس رایگان", "referral")],
-            [btn("› شاپ جم", "shop"),
+             btn("› دعوت دوستان", "referral")],
+            [btn("› خرید جم", "shop"),
              btn("› پشتیبانی", "support")],
-            [btn("› کانال رسمی", "channel")],
+            [btn("› کانال فروهر سلف", "channel")],
+            [btn("› بستن پنل", "panel_close")],
         ]
     }
 
@@ -142,25 +143,40 @@ def bind_rich_button_data(text: str, owner_id: int) -> str:
     )
 
 
+def _rich_button_dict(match) -> dict:
+    attrs = match.group(0).split(">", 1)[0]
+    data_match = re.search(r'\bdata="([^"]+)"', attrs)
+    style_match = re.search(r'\bstyle="(primary|success|danger)"', attrs)
+    button = {
+        "text": re.sub(r"<[^>]+>", "", match.group(2)).strip(),
+        "callback_data": data_match.group(1) if data_match else match.group(1),
+    }
+    if style_match:
+        button["style"] = style_match.group(1)
+    return button
+
+
 def extract_rich_buttons(text: str) -> dict | None:
-    """Inline keyboard equivalent of Rich Message button rows, if any."""
+    """Inline keyboard equivalent of Rich Message button rows, if any.
+
+    The glass style of each in text button is carried over so the
+    outside keyboard and the rich card show the same colors.
+    """
     source = str(text or "")
     rows = []
     row_spans = []
     for row_match in _RICH_BUTTON_ROW_RE.finditer(source):
         row_spans.append(row_match.span())
         row = [
-            {"text": re.sub(r"<[^>]+>", "", label).strip(),
-             "callback_data": data}
-            for data, label in _RICH_BUTTON_RE.findall(row_match.group(1))
+            _rich_button_dict(match)
+            for match in _RICH_BUTTON_RE.finditer(row_match.group(1))
         ]
         if row:
             rows.append(row)
     loose = [
-        {"text": re.sub(r"<[^>]+>", "", label).strip(), "callback_data": data}
+        _rich_button_dict(match)
         for match in _RICH_BUTTON_RE.finditer(source)
         if not any(start <= match.start() < end for start, end in row_spans)
-        for data, label in [match.groups()]
     ]
     rows.extend([button] for button in loose)
     return {"inline_keyboard": rows} if rows else None

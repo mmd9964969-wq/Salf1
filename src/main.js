@@ -35,23 +35,23 @@ const state = {
 const copy = {
   fa:{
     brand:"Fᴀʀᴠᴀʜʀ Sᴇʟғ",
-    management:"مدیریت اکانت",
+    management:"مدیریت حساب",
     login:"ورود",
     identifier:"شماره تلفن یا نام کاربری تلگرام",
-    identifierHint:"برای اتصال اولیه، شماره را با فرمت بین‌المللی وارد کن.",
+    identifierHint:"شماره را با کد کشور وارد کنید.",
     continue:"ادامه",
     codeTitle:"کد تأیید",
-    codeText:"کد ارسال‌شده توسط تلگرام را وارد کن.",
-    code:"کد ۶ رقمی",
+    codeText:"کد ارسال شده از تلگرام را وارد کنید.",
+    code:"کد 6 رقمی",
     resend:"ارسال مجدد",
     verify:"تأیید کد",
     twofaTitle:"تأیید دو مرحله‌ای",
-    twofaText:"لایه دوم امنیت اکانت را کامل کن.",
+    twofaText:"رمز دو مرحله‌ای حساب خود را وارد کنید.",
     twofa:"رمز دو مرحله‌ای",
     masterSetup:"رمز اصلی",
-    masterSetupText:"رمز اصلی دائمی را فقط یک‌بار برای این اکانت تنظیم کن.",
+    masterSetupText:"رمز اصلی را فقط یک بار برای این حساب تنظیم کنید.",
     masterLogin:"ورود مستقیم",
-    masterLoginText:"رمز اصلی را وارد کن تا مستقیماً وارد حساب شوی.",
+    masterLoginText:"رمز اصلی را وارد کنید تا وارد حساب شوید.",
     master:"رمز اصلی دائمی",
     masterConfirm:"تکرار رمز اصلی",
     save:"ثبت رمز اصلی",
@@ -59,24 +59,24 @@ const copy = {
     biometric:"فعال‌سازی ورود زیستی",
     back:"بازگشت",
     security:"رمزنگاری امن فعال است",
-    verifying:"هویت در حال تأیید...",
-    shield:"سپر امنیتی فعال شد",
-    access:"دسترسی مجاز شد",
-    ready:"درگاه احراز هویت آماده است",
-    success:"ورود با موفقیت انجام شد",
+    verifying:"هویت در حال تأیید است.",
+    shield:"ورود امن فعال شد.",
+    access:"دسترسی مجاز شد.",
+    ready:"ورود امن آماده است.",
+    success:"ورود با موفقیت انجام شد.",
     invalid:"اطلاعات ورود معتبر نیست.",
     mismatch:"دو رمز یکسان نیستند.",
-    passwordRule:"حداقل ۶ کاراکتر؛ شامل حرف بزرگ، حرف کوچک و عدد",
-    masterRule:"حداقل ۱۲ کاراکتر · حرف بزرگ · حرف کوچک · عدد · نماد",
-    scene:"میدان کیهانی /",
-    footer1:"سازنده : Jawati",
-    footer2:"تیم : Farvahr team",
-    footer3:"کانال ما : @FarvahrSelf",
+    passwordRule:"حداقل 6 کاراکتر. حرف بزرگ و حرف کوچک و عدد لازم است.",
+    masterRule:"حداقل 12 کاراکتر. حرف بزرگ و حرف کوچک و عدد و نماد لازم است.",
+    scene:"فروهر سلف",
+    footer1:"سازنده Jawati",
+    footer2:"تیم فروهر",
+    footer3:"کانال فروهر سلف @FarvahrSelf",
     languages:["فارسی","English","العربية","中文","Español","Français","Deutsch"]
   },
   en:{
     brand:"Fᴀʀᴠᴀʜʀ Sᴇʟғ",
-    management:"مدیریت اکانت",
+    management:"مدیریت حساب",
     login:"ENTER",
     identifier:"Telegram phone number or username",
     identifierHint:"Use an international phone number for the first connection.",
@@ -210,13 +210,13 @@ function pageHtml(bodyOnly = false) {
   } else if (state.stage === "entry") {
     const gatewayCopy = state.lang === "fa"
       ? {
-          title: "درگاه ورود امن",
+          title: "اتصال حساب تلگرام",
           subtitle: "اتصال اکانت از طریق کانال امن فروهر سلف انجام می‌شود.",
           channel: "کانال امنیتی",
           channelValue: "آماده",
           session: "نشست",
           sessionValue: "در انتظار ورود",
-          integrity: "اعتبار درگاه",
+          integrity: "وضعیت اتصال",
           integrityValue: "تأیید شده",
           system: "سامانه",
           systemValue: "FARVAHR SELF WEB",
@@ -225,7 +225,7 @@ function pageHtml(bodyOnly = false) {
           existingHint: "برای اکانت ساخته‌شده",
           fresh: "اتصال اکانت جدید",
           freshHint: "اتصال و ساخت دسترسی",
-          live: "در حال آماده‌سازی کانال امن..."
+          live: "در حال آماده‌سازی اتصال امن."
         }
       : {
           title: "SECURE ACCESS GATE",
@@ -365,16 +365,16 @@ function pageHtml(bodyOnly = false) {
       '<div class="auth-stage dashboard-stage">' +
         '<div class="stage-mark">FARVAHR SELF MANAGEMENT</div>' +
         '<div class="success-core">♛</div>' +
-        '<h1>' + (state.lang==="fa" ? "قلمرو آماده است" : "THE REALM IS READY") + '</h1>' +
+        '<h1>' + (state.lang==="fa" ? "حساب شما آماده است." : "THE REALM IS READY") + '</h1>' +
         '<p class="stage-subtitle">' + (state.account?.name || state.account?.username || "") + '</p>' +
         '<div class="dashboard-line"><span>TELEGRAM ID</span><strong>' + (state.account?.id ?? state.account?.telegram_user_id ?? "—") + '</strong></div>' +
         '<div class="dashboard-line"><span>USERNAME</span><strong>' + (state.account?.username ? "@" + state.account.username : "—") + '</strong></div>' +
         '<div class="dashboard-line"><span>SECURITY</span><strong>MASTER · SESSION PROTECTED</strong></div>' +
-        '<div class="dashboard-actions"><button class="royal-button compact" id="openGems" type="button"><span class="button-light"></span><span class="button-label">◈ خرید جم</span><span class="button-mark">↗</span></button><button class="ghost-action" id="registerBiometric" type="button">◈ ' + t("biometric") + '</button><button class="ghost-action" id="logoutButton" type="button">' + (state.lang==="fa" ? "خروج از قلمرو" : "SIGN OUT") + '</button></div>' +
+        '<div class="dashboard-actions"><button class="royal-button compact" id="openGems" type="button"><span class="button-light"></span><span class="button-label">◈ خرید جم</span><span class="button-mark">↗</span></button><button class="ghost-action" id="registerBiometric" type="button">◈ ' + t("biometric") + '</button><button class="ghost-action" id="logoutButton" type="button">' + (state.lang==="fa" ? "خروج از حساب" : "SIGN OUT") + '</button></div>' +
       '</div>';
   } else if(state.stage === "gems") {
     body =
-      '<div class="auth-stage gem-stage"><button class="stage-back" id="backButton" type="button">← بازگشت</button><div class="stage-mark">GEM MARKET / 05</div><h1>بسته‌های جم</h1><p class="stage-subtitle">قلمرو خود را با بسته مصرفی انتخاب کن.</p><div class="gem-grid">' +
+      '<div class="auth-stage gem-stage"><button class="stage-back" id="backButton" type="button">← بازگشت</button><div class="stage-mark">GEM MARKET / 05</div><h1>بسته‌های جم</h1><p class="stage-subtitle">بسته موردنظر را انتخاب کنید.</p><div class="gem-grid">' +
       state.gemPackages.map((p,i)=>'<button class="gem-card" data-gem="'+p.code+'" type="button"><span class="gem-index">0'+(i+1)+'</span><strong>'+p.name+'</strong><b>'+p.gems.toLocaleString("fa-IR")+' جم</b><small>1 جم / دقیقه</small><i>↗</i></button>').join("") +
       '</div></div>';
   } else if(state.stage === "gem_detail") {
@@ -383,7 +383,7 @@ function pageHtml(bodyOnly = false) {
       '<div class="auth-stage gem-detail-stage"><button class="stage-back" id="backButton" type="button">← بازگشت</button><div class="stage-mark">GEM PACKAGE</div><h1>◈ Fᴀʀᴠᴀʜʀ Sᴇʟғ Bᴏᴛ · Gᴇᴍ Pᴀᴄᴋᴀɢᴇ</h1><div class="gem-copy"><h3>مـشـخـصـات بـسـتـه</h3><p>⛂ - بسته : '+p.name+'<br>⛂ - مقدار : '+p.gems.toLocaleString("fa-IR")+' جم<br>⛂ - مصرف : 1 جم / دقیقه<br>⛂ - مدت استفاده : '+p.duration+'<br>⛂ - نوع : بسته مصرفی</p><hr><h3>نـحـوه مـصـرف</h3><p>هر 1 دقیقه فعالیت سلف برابر با 1 جم مصرف است.<br><br>⛂ - سلف فعال : مصرف جم<br>⛂ - سلف خاموش : بدون مصرف<br>⛂ - اکانت متصل نباشد : بدون مصرف<br>⛂ - موجودی 0 جم : توقف مصرف و فعالیت</p><hr><h3>مـوجـودی و مـصـرف</h3><p>موجودی حساب شما به‌ صورت خودکار از مقدار جم مصرف‌ شده کسر میشود.<br><br>⛂ - موجودی هیچ‌ وقت منفی نمیشود.<br>⛂ - مصرف فقط هنگام فعالیت سلف انجام میشود.<br>⛂ - با پایان موجودی مصرف متوقف میشود.<br>⛂ - مقدار باقی‌ مانده از طریق بخش «موجودی من» قابل مشاهده است.</p><hr><h3>شـرایـط بـسـتـه</h3><p>⛂ - جم پس از تایید خرید به حساب اضافه میشود.<br>⛂ - قبل از تایید پرداخت موجودی تغییر نمیکند.<br>⛂ - بسته بر اساس مقدار جم تعریف شده است.<br>⛂ - استفاده از جم فقط برای سرویس‌های فعال انجام میشود.<br>⛂ - انتقال یا تبدیل جم به وجه نقد ، در صورت فعال نبودن این قابلیت ، امکان‌ پذیر نیست.</p><hr><h3>هـشـدار مـوجـودی</h3><p>⛂ - موجودی کم : هشدار شارژ حساب<br>⛂ - موجودی 0 : توقف مصرف<br>⛂ - بدون موجودی : ادامه فعالیت نیازمند شارژ حساب است.</p><hr><h3>پـس از خـریـد</h3><p>پس از تأیید پرداخت مقدار جم خریداری‌ شده به موجودی حساب شما اضافه میشود و میتوانید از آن برای فعال نگه‌ داشتن سرویس استفاده کنید.</p><hr><p><strong>نکته :</strong> مدت قابل استفاده به میزان مصرف سلف بستگی دارد؛ فعال بودن مداوم سلف باعث مصرف مداوم جم میشود.</p></div><button class="royal-button" id="payGem" type="button"><span class="button-light"></span><span class="button-label">پرداخت</span><span class="button-mark">↗</span></button></div>';
   } else if(state.stage === "receipt") {
     const r=state.receipt||{};
-    body='<div class="auth-stage receipt-stage"><div class="stage-mark">RECEIPT / 06</div><h1>رسید خرید جم</h1><div class="receipt-box"><span>کد رسید</span><strong>'+r.code+'</strong><span>بسته</span><strong>'+r.name+'</strong><span>مقدار</span><strong>'+Number(r.gems||0).toLocaleString("fa-IR")+' جم</strong><span>وضعیت</span><strong>در انتظار پرداخت</strong></div><div class="payment-gates"><button class="glass-gate" data-method="online" type="button"><b>درگاه آنلاین</b><small>فعلاً اسکلت درگاه</small></button><button class="glass-gate" data-method="card" type="button"><b>کارت به کارت</b><small>فعلاً اسکلت درگاه</small></button></div><button class="ghost-action" id="backToGems" type="button">بازگشت به بسته‌ها</button></div>';
+    body='<div class="auth-stage receipt-stage"><div class="stage-mark">RECEIPT / 06</div><h1>رسید خرید جم</h1><div class="receipt-box"><span>کد رسید</span><strong>'+r.code+'</strong><span>بسته</span><strong>'+r.name+'</strong><span>مقدار</span><strong>'+Number(r.gems||0).toLocaleString("fa-IR")+' جم</strong><span>وضعیت</span><strong>در انتظار پرداخت</strong></div><div class="payment-gates"><button class="glass-gate" data-method="online" type="button"><b>پرداخت آنلاین</b><small>پرداخت آنلاین هنوز فعال نیست.</small></button><button class="glass-gate" data-method="card" type="button"><b>کارت به کارت</b><small>پرداخت آنلاین هنوز فعال نیست.</small></button></div><button class="ghost-action" id="backToGems" type="button">بازگشت به بسته‌ها</button></div>';
   } else {
     body =
         '<div class="auth-stage success-stage">' +
@@ -394,7 +394,7 @@ function pageHtml(bodyOnly = false) {
         '<button class="ghost-action" id="registerBiometric" type="button">◈ ' + t("biometric") + '</button>' +
         '<div class="identity-chip"><span>TELEGRAM ID</span><strong>' + (state.account?.id ?? state.account?.telegram_user_id ?? "—") + '</strong></div>' +
         '<div class="identity-chip"><span>USERNAME</span><strong>' + (state.account?.username ? "@" + state.account.username : (state.lang==="fa" ? "ندارد" : "NONE")) + '</strong></div>' +
-        '<button class="ghost-action" id="enterPanel" type="button">' + (state.lang==="fa" ? "ورود به قلمرو" : "ENTER THE REALM") + ' ↗</button>' +
+        '<button class="ghost-action" id="enterPanel" type="button">' + (state.lang==="fa" ? "ورود به پنل" : "ENTER THE REALM") + ' ↗</button>' +
       '</div>' +
       '</div>';
   }
@@ -546,7 +546,7 @@ function startGatewayTicker() {
   if (state.stage !== "entry") return;
 
   const messages = state.lang === "fa"
-    ? ["در حال آماده‌سازی کانال امن...","بررسی وضعیت درگاه...","هماهنگ‌سازی نشست...","کانال امن آماده است."]
+    ? ["در حال آماده‌سازی اتصال امن.","بررسی وضعیت اتصال.","آماده‌سازی حساب.","اتصال امن آماده است."]
     : ["Preparing secure channel...","Checking gate status...","Synchronizing session...","Secure channel ready."];
 
   let index = 0;
@@ -809,7 +809,7 @@ function bindCommon() {
     try{
       await postJson("/api/gems/payment-method",{receipt_code:state.receipt?.code,method:btn.dataset.method});
       state.paymentStatus=btn.dataset.method;
-      showToast(btn.dataset.method==="online"?"درگاه آنلاین فعلاً اسکلت است.":"درگاه کارت به کارت فعلاً اسکلت است.");
+      showToast(btn.dataset.method==="online"?"پرداخت آنلاین هنوز فعال نیست.":"پرداخت کارت به کارت هنوز فعال نیست.");
     }catch(error){showToast(error.message||t("invalid"));}
   }));
   document.querySelector("#backToGems")?.addEventListener("click",()=>{state.stage="gems";render();});
