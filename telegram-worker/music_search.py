@@ -425,7 +425,7 @@ def result_label(index: int, item: dict) -> str:
     artist = str(item.get("artist") or "").strip()
     title = str(item.get("title") or "").strip()
     name = f"{artist} - {title}" if artist and artist != title else title
-    return f"{index + 1}. {name[:70]} · {format_duration(item.get('duration'))}"
+    return f"{index + 1}. {name[:70]} . {format_duration(item.get('duration'))}"
 
 
 def playlist_lines(session: dict, page: int) -> list[str]:
@@ -453,7 +453,7 @@ def playlist_lines(session: dict, page: int) -> list[str]:
             details.append(channel)
         lines.append(
             f"{index + 1}. <b>{html.escape(title)}</b>\n"
-            + " · ".join(html.escape(part) for part in details if part))
+            + " . ".join(html.escape(part) for part in details if part))
     return lines
 
 

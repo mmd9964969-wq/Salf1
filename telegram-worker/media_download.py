@@ -343,7 +343,7 @@ def format_size(total_bytes: int, approx: bool = False) -> str:
 def quality_option_label(option: dict) -> str:
     size = format_size(int(option.get("bytes") or 0),
                        bool(option.get("approx")))
-    return f"{int(option.get('height') or 0)}p · {size}"
+    return f"{int(option.get('height') or 0)}p . {size}"
 
 
 def _format_bytes_estimate(fmt: dict, duration: float) -> tuple[int, bool]:
@@ -1221,7 +1221,7 @@ def _story_item_result(items: list[dict], url: str, workdir: str,
         if audio:
             audios.append({"path": str(audio),
                            "bytes": audio.stat().st_size})
-    quality = (" · ".join(v["quality"] for v in variants)
+    quality = (" . ".join(v["quality"] for v in variants)
                if variants else "کیفیت اصلی")
     total = (sum(v["bytes"] for v in variants) if variants
              else sum(p.stat().st_size for p in files))
@@ -1671,7 +1671,7 @@ def _x_fallback_download(url: str, workdir: str,
         "title": "",
         "uploader": uploader,
         "description": str(tweet.get("text") or "").strip(),
-        "quality": (" · ".join(v["quality"] for v in variants)
+        "quality": (" . ".join(v["quality"] for v in variants)
                     if variants else "کیفیت اصلی"),
         "total_bytes": (sum(v["bytes"] for v in variants) if variants
                         else sum(p.stat().st_size for p in files)),
@@ -1823,7 +1823,7 @@ def _download_sync_ytdlp(url: str, workdir: str,
                                    "bytes": grabbed.stat().st_size})
                     break
     if variants:
-        quality = " · ".join(v["quality"] for v in variants)
+        quality = " . ".join(v["quality"] for v in variants)
     else:
         quality = "کیفیت اصلی"
     total = (sum(v["bytes"] for v in variants)

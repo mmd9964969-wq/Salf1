@@ -114,7 +114,7 @@ def test_playlist_text_is_readable_without_crowded_labels():
          "duration": 295},
     ]}
     lines = playlist_lines(session, 0)
-    assert lines == ["1. <b>Hello</b>\nAdele · 4:55"]
+    assert lines == ["1. <b>Hello</b>\nAdele . 4:55"]
     assert "خواننده :" not in lines[0]
     assert "مدت :" not in lines[0]
     assert "منبع :" not in lines[0]

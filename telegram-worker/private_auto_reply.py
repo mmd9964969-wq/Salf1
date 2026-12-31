@@ -26,23 +26,26 @@ DEFAULT_COOLDOWN_SECONDS = 3600
 MAX_MESSAGE_AGE_SECONDS = 300
 
 COMMANDS = {
-    "پاسخ خودکار پیوی": ("status", None),
-    "وضعیت پاسخ خودکار پیوی": ("status", None),
-    "تنظیمات پاسخ خودکار پیوی": ("settings", None),
+    "پاسخ خودکار پیام خصوصی": ("status", None),
+    "وضعیت پاسخ خودکار پیام خصوصی": ("status", None),
+    "تنظیمات پاسخ خودکار پیام خصوصی": ("settings", None),
     "تنظیم متن پاسخ خودکار": ("set_text", None),
+    "فعال کردن پاسخ خودکار پیام خصوصی": ("enable", None),
+    "غیرفعال کردن پاسخ خودکار پیام خصوصی": ("disable", None),
+    "فهرست استثنا": ("exception_list", None),
+    "حذف داده پاسخ خودکار پیام خصوصی": ("delete_ask", None),
+    "تأیید حذف داده پاسخ خودکار پیام خصوصی": ("delete_confirm", None),
+    "پاسخ خودکار پیوی": ("status", None),
     "فعال کردن پاسخ خودکار پیوی": ("enable", None),
     "غیرفعال کردن پاسخ خودکار پیوی": ("disable", None),
-    "فهرست استثنای پاسخ خودکار پیوی": ("exception_list", None),
-    "حذف داده پاسخ خودکار پیوی": ("delete_ask", None),
-    "تأیید حذف داده پاسخ خودکار پیوی": ("delete_confirm", None),
 }
 
 _COOLDOWN_RE = re.compile(
-    r"^فاصله پاسخ خودکار پیوی (15|30|60) دقیقه$"
-    r"|^فاصله پاسخ خودکار پیوی (3|12|24) ساعت$"
+    r"^فاصله پاسخ خودکار پیام خصوصی (15|30|60) دقیقه$"
+    r"|^فاصله پاسخ خودکار پیام خصوصی (3|12|24) ساعت$"
 )
 _EXCEPTION_RE = re.compile(
-    r"^(حذف )?استثنای پاسخ خودکار پیوی (@?[A-Za-z0-9_]{3,64}|\d{3,20})$"
+    r"^(حذف )?استثنای پاسخ خودکار پیام خصوصی (@?[A-Za-z0-9_]{3,64}|\d{3,20})$"
 )
 
 
@@ -57,7 +60,7 @@ def normalize_command(value: str) -> str:
 
 def parse_command(value: str) -> tuple[str, Any] | None:
     """Return (action, argument) for an exact official command, else None."""
-    text = normalize_command(value)
+    text = normalize_command(value).replace("پاسخ خودکار پیوی", "پاسخ خودکار پیام خصوصی")
     if text in COMMANDS:
         return COMMANDS[text]
     match = _COOLDOWN_RE.match(text)
@@ -220,7 +223,7 @@ def status_text(settings: dict[str, Any], stats: dict[str, Any] | None = None,
     }.get(owner_state,
           "وضعیت آنلاین بودن روشن نیست و پاسخ خودکار ارسال نمی‌شود.")
     lines = [
-        "<b>پاسخ خودکار پیوی</b>",
+        "<b>پاسخ خودکار پیام خصوصی</b>",
         "",
         "فقط وقتی آفلاین باشید به پیام خصوصی تازه پاسخ داده می‌شود.",
         "وقتی آنلاین باشید هیچ پاسخی ارسال نمی‌شود.",
@@ -237,7 +240,7 @@ def status_text(settings: dict[str, Any], stats: dict[str, Any] | None = None,
         lines.extend(["", "برای تنظیم متن بنویسید.", "تنظیم متن پاسخ خودکار"])
     elif not enabled:
         lines.extend(["", "برای روشن کردن بنویسید.",
-                      "فعال کردن پاسخ خودکار پیوی"])
+                      "فعال کردن پاسخ خودکار پیام خصوصی"])
     return "\n".join(lines)
 
 
@@ -249,7 +252,7 @@ def settings_text(settings: dict[str, Any],
                                  or DEFAULT_COOLDOWN_SECONDS))
     exception_line = "، ".join(exceptions or []) or "خالی"
     return (
-        "<b>تنظیمات پاسخ خودکار پیوی</b>\n\n"
+        "<b>تنظیمات پاسخ خودکار پیام خصوصی</b>\n\n"
         f"وضعیت | {'روشن' if enabled else 'خاموش'}\n"
         f"متن پاسخ | {html.escape(text) if text else 'تنظیم نشده است'}\n"
         f"فاصله پاسخ دوباره | {cooldown}\n"
@@ -259,12 +262,12 @@ def settings_text(settings: dict[str, Any],
         f"فهرست استثنا | {html.escape(exception_line)}\n\n"
         "دستورها را همین جا در پیام‌های ذخیره‌شده بنویسید.\n"
         "تنظیم متن پاسخ خودکار\n"
-        "فعال کردن پاسخ خودکار پیوی\n"
-        "غیرفعال کردن پاسخ خودکار پیوی\n"
-        "فاصله پاسخ خودکار پیوی 60 دقیقه\n"
-        "استثنای پاسخ خودکار پیوی @username\n"
-        "حذف استثنای پاسخ خودکار پیوی @username\n"
-        "وضعیت پاسخ خودکار پیوی"
+        "فعال کردن پاسخ خودکار پیام خصوصی\n"
+        "غیرفعال کردن پاسخ خودکار پیام خصوصی\n"
+        "فاصله پاسخ خودکار پیام خصوصی 60 دقیقه\n"
+        "استثنای پاسخ خودکار پیام خصوصی @username\n"
+        "حذف استثنای پاسخ خودکار پیام خصوصی @username\n"
+        "وضعیت پاسخ خودکار پیام خصوصی"
     )
 
 

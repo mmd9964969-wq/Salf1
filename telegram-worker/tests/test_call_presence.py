@@ -19,7 +19,7 @@ class CallPresenceControllerTests(unittest.TestCase):
         self.assertEqual(format_duration(7 * 86400), "۷ روز")
 
     def test_waiting_status_has_persian_label(self):
-        self.assertIn("کال", CallPresenceController.status_label("waiting"))
+        self.assertIn("تماس صوتی", CallPresenceController.status_label("waiting"))
 
     def test_unknown_status_uses_safe_fallback(self):
         self.assertEqual(

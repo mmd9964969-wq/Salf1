@@ -353,6 +353,30 @@ def rich_button_row(*buttons: str, align: str = "center") -> str:
     return f'<tg-button-row align="{alignment}">{"".join(items)}</tg-button-row>'
 
 
+def capability_page(title, intro, rows=(), guide="", buttons=(), extra=""):
+    """One FarvahrBot style page for every self capability.
+
+    Centred bold title and short intro, divider, full width
+    specification and value table, divider, clean guide note.
+    Buttons are glass buttons below the message. They are carried
+    in the page source only so the sender can extract them and
+    strip them from the rich text.
+    """
+    lines = [f"<b>Sᴀʟғ1 · {title}</b>", ""]
+    if intro:
+        lines.extend([str(intro), ""])
+    lines.extend([RICH_DIVIDER, ""])
+    for label, value in rows or ():
+        lines.append(f"{label} : {value}")
+    if rows:
+        lines.append("")
+    if extra:
+        lines.extend([str(extra), ""])
+    if guide:
+        lines.extend([RICH_DIVIDER, "", f"<blockquote>{guide}</blockquote>", ""])
+    lines.extend(str(button) for button in buttons or () if button)
+    return "\n".join(lines).strip()
+
 
 def _clean_rich_inline(value: str) -> str:
     source = str(value or "").strip()
@@ -377,9 +401,10 @@ def _clean_rich_data_line(value: str):
     source = __import__("re").sub(r"^\s*⛂\s*", "", source)
     source = __import__("re").sub(r"^\s*★\s*", "", source)
     source = source.replace(" - ", " ", 1)
-    if " : " not in source:
+    separator = " : " if " : " in source else " | " if " | " in source else None
+    if separator is None:
         return None
-    label, data = source.split(" : ", 1)
+    label, data = source.split(separator, 1)
     label = _clean_rich_inline(label)
     data = _clean_rich_inline(data)
     if not label or not data:
@@ -426,6 +451,17 @@ def _rich_message_html_uncached(text: str) -> str:
     parts: list[str] = []
     data_rows: list[tuple[str, str]] = []
     list_items: list[str] = []
+    pending_title = ""
+
+    def flush_title(intro=""):
+        nonlocal pending_title
+        if not pending_title:
+            return
+        rows = f'<tr><td align="center"><b>{pending_title}</b></td></tr>'
+        if intro:
+            rows += f'<tr><td align="center">{intro}</td></tr>'
+        parts.append(f"<table compact>{rows}</table>")
+        pending_title = ""
 
     def flush_table():
         nonlocal data_rows
@@ -463,12 +499,14 @@ def _rich_message_html_uncached(text: str) -> str:
             continue
 
         if line in {RICH_DIVIDER, "<hr/>"}:
+            flush_title()
             flush_table()
             flush_list()
             parts.append("<hr/>")
             continue
 
         if line.startswith("<blockquote>") and line.endswith("</blockquote>"):
+            flush_title()
             flush_table()
             flush_list()
             parts.append(line)
@@ -477,6 +515,7 @@ def _rich_message_html_uncached(text: str) -> str:
         # Native Telegram Rich Message button rows must not be converted into
         # ordinary paragraphs; preserve their callback/style attributes.
         if line.startswith("<tg-button-row") or line.startswith("<tg-button "):
+            flush_title()
             flush_table()
             flush_list()
             parts.append(line)
@@ -487,13 +526,10 @@ def _rich_message_html_uncached(text: str) -> str:
             if inner:
                 flush_table()
                 flush_list()
-                if not parts:
-                    parts.append(
-                        "<table compact><tr>"
-                        f'<td align="center"><b>{inner}</b></td>'
-                        "</tr></table>"
-                    )
+                if not parts and not pending_title:
+                    pending_title = inner
                 else:
+                    flush_title()
                     parts.append(f'<h2 align="center">{inner}</h2>')
             continue
 
@@ -507,6 +543,7 @@ def _rich_message_html_uncached(text: str) -> str:
 
         data = _clean_rich_data_line(line)
         if data:
+            flush_title()
             flush_list()
             data_rows.append(data)
             continue
@@ -521,10 +558,14 @@ def _rich_message_html_uncached(text: str) -> str:
         cleaned = re.sub(r"^\s*[⛂★]\s*", "", line)
         cleaned = _clean_rich_inline(cleaned)
         if cleaned:
+            if pending_title:
+                flush_title(cleaned)
+                continue
             flush_table()
             flush_list()
             parts.append(f'<p align="right">{cleaned}</p>')
 
+    flush_title()
     flush_table()
     flush_list()
 
@@ -1984,14 +2025,10 @@ async def reward_referral(telegram_user_id: int) -> bool:
 
     await bot_send(
         int(referrer),
-        f"""◈ الماس رایگان
-
-یک رفرال معتبر با موفقیت ثبت شد.
-
-⛂ پاداش شما : <b>{reward_tron} ترون</b>
-⛂ شماره رفرال : <b>{referral_number:02d}</b>
-⛂ این پاداش فقط یک‌بار برای هر کاربر جدید ثبت می‌شود."""
-    )
+        capability_page("دعوت دوستان", "یک دعوت معتبر ثبت شد.",
+            [("پاداش شما", f"{reward_tron} جم"),
+             ("شماره دعوت", referral_number)],
+            "این پاداش برای هر کاربر تازه فقط یک بار ثبت می‌شود.")    )
     return True
 
 
@@ -2313,7 +2350,7 @@ async def start_customer_login(customer_id: str, phone: str, force_resend: bool 
                 "delivery": pending_code_delivery.get(customer_id, "Telegram"),
                 "delivery_message": pending_code_delivery.get(
                     customer_id,
-                    "کد قبلاً برای اکانت تلگرام ارسال شده است."
+                    "کد قبلاً برای حساب تلگرام ارسال شده است."
                 ),
             }
 
@@ -2391,7 +2428,7 @@ async def start_customer_login(customer_id: str, phone: str, force_resend: bool 
         delivery_map = {
             "SentCodeTypeApp": (
                 "Telegram App",
-                "کد به پیام تلگرامی اکانت شما ارسال شده است؛ چت Telegram را بررسی کنید."
+                "کد به پیام تلگرام حساب شما فرستاده شد. پیام‌های تلگرام را بررسی کنید."
             ),
             "SentCodeTypeSms": (
                 "SMS",
@@ -2414,7 +2451,7 @@ async def start_customer_login(customer_id: str, phone: str, force_resend: bool 
             sent_type,
             (
                 "Telegram",
-                "کد توسط Telegram ارسال شده است؛ Telegram و پیامک شماره را بررسی کنید."
+                "کد فرستاده شد. پیام‌های تلگرام و پیامک شماره را بررسی کنید."
             )
         )
 
@@ -2668,7 +2705,7 @@ async def charge_customer_minute(customer_id: str):
     enabled_cache[customer_id] = False
     await bot_send(
         user_id,
-        "◈ سالف متوقف شد\n\nاعتبار مصرفی شما به پایان رسید.\n\n⛂ مصرف فعال : 1 جم ترون / دقیقه\n⛂ برای ادامه، ترون اضافه کنید یا از رفرال‌ها جم بگیرید."
+        capability_page("سلف متوقف شد", "موجودی شما تمام شده است.", [("مصرف سلف روشن", "1 جم در دقیقه")], "برای ادامه حساب را شارژ کنید یا دوست دعوت کنید.")
     )
 
 
@@ -2733,9 +2770,7 @@ async def billing_loop():
                     enabled_cache[str(user_id)] = False
                     await bot_send(
                         user_id,
-                        "◈ سالف متوقف شد\n\nاعتبار مصرفی شما به پایان رسید.\n\n"
-                        "⛂ مصرف فعال : 1 جم ترون / دقیقه\n"
-                        "⛂ برای ادامه، ترون اضافه کنید یا از رفرال‌ها جم بگیرید."
+                        capability_page("سلف متوقف شد", "موجودی شما تمام شده است.", [("مصرف سلف روشن", "1 جم در دقیقه")], "برای ادامه حساب را شارژ کنید یا دوست دعوت کنید.")
                     )
         except Exception as exc:
             print(f"Billing loop error: {type(exc).__name__}: {exc}")
@@ -3700,23 +3735,23 @@ async def handle_sticker_command(event, customer_id: str):
         print(f"Sticker reply lookup failed for {customer_key(customer_id)}: {type(exc).__name__}")
         source = None
     if source is None:
-        await report("ابتدا روی پیام موردنظر ریپلای کن، سپس دستور «ساخت استیکر» را بفرست.")
+        await report("روی پیام مورد نظر پاسخ بدهید و بنویسید ساخت استیکر.")
         return
 
     source_id = getattr(source, "id", None)
     if bool(getattr(source, "noforwards", False)):
-        await report("این پیام دارای محدودیت محتوای محافظت‌شده است و امکان تبدیل آن وجود ندارد.", source_id)
+        await report("این پیام محافظت شده است و به استیکر تبدیل نمی‌شود.", source_id)
         return
     client = getattr(event, "client", None) or clients.get(str(customer_id))
     if client is None or not client.is_connected():
-        await report("اتصال اکانت سلف فعال نیست. ابتدا اتصال اکانت را بررسی کن.", source_id)
+        await report("حساب سلف متصل نیست. اول اتصال حساب را بررسی کنید.", source_id)
         return
 
     max_source_bytes = 16 * 1024 * 1024
     source_file = getattr(source, "file", None)
     source_size = getattr(source_file, "size", None) or 0
     if source_size and int(source_size) > max_source_bytes:
-        await report("حجم رسانه پیام بیشتر از ۱۶ مگابایت است و قابل پردازش نیست.", source_id)
+        await report("حجم رسانه بیشتر از 16 مگابایت است.", source_id)
         return
     document = getattr(source, "document", None)
     mime = str(getattr(source_file, "mime_type", None) or getattr(document, "mime_type", None) or "").lower()
@@ -3728,7 +3763,7 @@ async def handle_sticker_command(event, customer_id: str):
     is_image = bool(getattr(source, "photo", None)) or (mime.startswith("image/") and not is_animated)
     message_text = str(getattr(source, "raw_text", "") or "").strip()
     if not (is_animated or is_image or message_text):
-        await report("محتوای این پیام پشتیبانی نمی‌شود. متن، عکس، استیکر ثابت، ایموجی و GIF قابل پردازش هستند.", source_id)
+        await report("این پیام به استیکر تبدیل نمی‌شود. متن و عکس و استیکر ثابت و ایموجی و فایل متحرک پذیرفته می‌شود.", source_id)
         return
 
     media = None
@@ -3736,17 +3771,17 @@ async def handle_sticker_command(event, customer_id: str):
         try:
             media = await asyncio.wait_for(client.download_media(source, bytes), timeout=45)
         except asyncio.TimeoutError:
-            await report("دریافت رسانه بیش از حد طول کشید. دوباره تلاش کن.", source_id)
+            await report("دریافت رسانه طول کشید. دوباره تلاش کنید.", source_id)
             return
         except Exception as exc:
             print(f"Sticker download failed for {customer_key(customer_id)}: {type(exc).__name__}")
-            await report("رسانه پیام قابل دریافت نیست؛ ممکن است حذف شده یا دسترسی آن محدود باشد.", source_id)
+            await report("رسانه دریافت نمی‌شود. شاید حذف شده باشد.", source_id)
             return
         if not media:
-            await report("دریافت رسانه پیام ناموفق بود. پیام دیگری را انتخاب کن.", source_id)
+            await report("رسانه دریافت نشد. پیام دیگری را انتخاب کنید.", source_id)
             return
         if len(media) > max_source_bytes:
-            await report("حجم رسانه پیام بیشتر از ۱۶ مگابایت است و قابل پردازش نیست.", source_id)
+            await report("حجم رسانه بیشتر از 16 مگابایت است.", source_id)
             return
 
     sender = None
@@ -4246,14 +4281,14 @@ async def _par_apply_action(customer_id: str, action: str, arg=None):
     if action == "enable":
         if not str(settings.get("reply_text") or "").strip():
             return (
-                "<b>پاسخ خودکار پیوی فعال نشد.</b>\n\n"
+                "<b>پاسخ خودکار پیام خصوصی فعال نشد.</b>\n\n"
                 "نخست متن پاسخ را تنظیم کنید.\n\n"
                 "تنظیم متن پاسخ خودکار"
             ), None
         settings["enabled"] = True
         await _par_save(customer_id, settings)
         return (
-            "<b>پاسخ خودکار پیوی فعال شد.</b>\n\n"
+            "<b>پاسخ خودکار پیام خصوصی فعال شد.</b>\n\n"
             "فقط وقتی آفلاین باشید به پیام خصوصی تازه با متن تنظیم‌شده "
             "پاسخ داده می‌شود.\n"
             "وقتی آنلاین باشید هیچ پاسخی ارسال نمی‌شود."
@@ -4262,20 +4297,20 @@ async def _par_apply_action(customer_id: str, action: str, arg=None):
         settings["enabled"] = False
         await _par_save(customer_id, settings)
         return (
-            "<b>پاسخ خودکار پیوی غیرفعال شد.</b>\n\n"
+            "<b>پاسخ خودکار پیام خصوصی غیرفعال شد.</b>\n\n"
             "پاسخ خودکاری ارسال نمی‌شود. متن تنظیم‌شده نگه داشته می‌شود."
         ), None
     if action == "cooldown":
         settings["cooldown_seconds"] = int(arg)
         await _par_save(customer_id, settings)
         return (
-            "<b>فاصله پاسخ خودکار پیوی تنظیم شد.</b>\n\n"
+            "<b>فاصله پاسخ خودکار پیام خصوصی تنظیم شد.</b>\n\n"
             f"فاصله پاسخ دوباره | {par_cooldown_text(int(arg))}"
         ), None
     if action == "exception_add":
         added = await par_add_exception(db_pool, int(customer_id), str(arg))
         return (
-            "<b>استثنای پاسخ خودکار پیوی ثبت شد.</b>\n\n"
+            "<b>استثنای پاسخ خودکار پیام خصوصی ثبت شد.</b>\n\n"
             f"استثنا | {html.escape(str(arg))}"
             if added else
             "<b>این استثنا از قبل ثبت شده است.</b>\n\n"
@@ -4285,7 +4320,7 @@ async def _par_apply_action(customer_id: str, action: str, arg=None):
         removed = await par_remove_exception(
             db_pool, int(customer_id), str(arg))
         return (
-            "<b>استثنای پاسخ خودکار پیوی حذف شد.</b>\n\n"
+            "<b>استثنای پاسخ خودکار پیام خصوصی حذف شد.</b>\n\n"
             f"استثنا | {html.escape(str(arg))}"
             if removed else
             "<b>این استثنا در فهرست نبود.</b>\n\n"
@@ -4295,30 +4330,30 @@ async def _par_apply_action(customer_id: str, action: str, arg=None):
         exceptions = await par_list_exceptions(db_pool, int(customer_id))
         listing = "\n".join(html.escape(item) for item in exceptions)
         return (
-            "<b>فهرست استثنای پاسخ خودکار پیوی</b>\n\n"
+            "<b>فهرست استثنا</b>\n\n"
             + (listing or "فهرست استثنا خالی است.")
         ), None
     if action == "delete_ask":
         _par_delete_pending.add(str(customer_id))
         return (
-            "<b>حذف داده پاسخ خودکار پیوی</b>\n\n"
+            "<b>حذف داده پاسخ خودکار پیام خصوصی</b>\n\n"
             "متن و تنظیم و آمار و فهرست استثنا پاک می‌شود و قابلیت "
             "خاموش می‌شود.\n"
             "پیام‌های ارسال‌شده قبلی حذف نمی‌شوند.\n\n"
             "برای تأیید بنویسید.\n"
-            "تأیید حذف داده پاسخ خودکار پیوی"
+            "تأیید حذف داده پاسخ خودکار پیام خصوصی"
         ), None
     if action == "delete_confirm":
         if str(customer_id) not in _par_delete_pending:
             return (
-                "<b>حذف داده پاسخ خودکار پیوی</b>\n\n"
-                "نخست بنویسید.\nحذف داده پاسخ خودکار پیوی"
+                "<b>حذف داده پاسخ خودکار پیام خصوصی</b>\n\n"
+                "نخست بنویسید.\nحذف داده پاسخ خودکار پیام خصوصی"
             ), None
         _par_delete_pending.discard(str(customer_id))
         await par_delete_data(db_pool, int(customer_id))
         _par_settings_cache.pop(str(customer_id), None)
         return (
-            "<b>داده پاسخ خودکار پیوی حذف شد.</b>\n\n"
+            "<b>داده پاسخ خودکار پیام خصوصی حذف شد.</b>\n\n"
             "قابلیت خاموش شد."
         ), None
     return None, None
@@ -4371,7 +4406,7 @@ async def handle_private_auto_reply_command(event, customer_id: str,
                 + ("قابلیت روشن است و فقط هنگام آفلاین بودن ارسال می‌شود."
                    if settings.get("enabled") else
                    "برای روشن کردن بنویسید.\n"
-                   "فعال کردن پاسخ خودکار پیوی"))
+                   "فعال کردن پاسخ خودکار پیام خصوصی"))
             _par_log("text_saved", customer_id)
             return True
         else:
@@ -4681,28 +4716,18 @@ async def private_auto_reply_view(user_id: int, note: str = "") -> str:
         "online": "آنلاین هستید. پاسخ خودکار اکنون ارسال نمی‌شود.",
         "offline": "آفلاین هستید. پاسخ خودکار آماده ارسال است.",
     }.get(state, "وضعیت آنلاین بودن روشن نیست. پاسخ خودکار ارسال نمی‌شود.")
-    lines = [
-        "<b>Sᴀʟғ1 · پاسخ خودکار پیوی</b>",
-        "",
-        "فقط وقتی آفلاین باشید به پیام خصوصی تازه پاسخ داده می‌شود.",
-        "وقتی آنلاین باشید هیچ پاسخی ارسال نمی‌شود.",
-        "",
-        f"وضعیت | {'روشن' if enabled else 'خاموش'}",
-        f"متن پاسخ | {html.escape(text) if text else 'تنظیم نشده است'}",
-        f"فاصله پاسخ دوباره | {par_cooldown_text(int(settings.get('cooldown_seconds') or 3600))}",
-        f"پاسخ امروز | {int(stats.get('sent_today') or 0)}",
-        f"فهرست استثنا | {html.escape('، '.join(exceptions) or 'خالی')}",
-        "",
-        owner_line,
-    ]
+    guide = owner_line
     if state == "online" and await _par_presence_forces_online(str(user_id)):
-        lines.extend([
-            "",
-            "آنلاین بودن سلف روشن است. تا وقتی حساب آنلاین دیده شود "
-            "پاسخ خودکار ارسال نمی‌شود.",
-        ])
+        guide += " آنلاین بودن سلف روشن است و تا وقتی حساب آنلاین دیده شود پاسخی ارسال نمی‌شود."
     if note:
-        lines.extend(["", html.escape(note)])
+        guide += " " + html.escape(note)
+    rows = [
+        ("پاسخ خودکار", "روشن" if enabled else "خاموش"),
+        ("متن پاسخ", html.escape(text) if text else "تنظیم نشده است"),
+        ("فاصله پاسخ دوباره", par_cooldown_text(int(settings.get('cooldown_seconds') or 3600))),
+        ("پاسخ امروز", int(stats.get('sent_today') or 0)),
+        ("فهرست استثنا", html.escape(" و ".join(exceptions) or "خالی")),
+    ]
     toggle = (
         rich_button("› غیرفعال کردن", "par_toggle", "danger") if enabled
         else rich_button("› فعال کردن", "par_toggle", "success"))
@@ -4715,7 +4740,10 @@ async def private_auto_reply_view(user_id: int, note: str = "") -> str:
         rich_button_row(rich_button("› بروزرسانی وضعیت", "par_refresh")),
         rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")),
     ]
-    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
+    return capability_page(
+        "پاسخ خودکار پیام خصوصی",
+        "فقط وقتی آفلاین باشید به پیام خصوصی تازه پاسخ داده می‌شود.",
+        rows, guide, buttons)
 
 
 async def private_auto_reply_cooldown_view(user_id: int) -> str:
@@ -4734,32 +4762,31 @@ async def private_auto_reply_cooldown_view(user_id: int) -> str:
             for seconds in pair)))
     rows.append(rich_button_row(
         rich_button("‹ بازگشت", "par_main", "primary")))
-    return (
-        "<b>Sᴀʟғ1 · فاصله پاسخ دوباره</b>\n\n"
-        "به هر شخص در این فاصله فقط یک پاسخ خودکار می‌رود.\n\n"
-        + "\n".join(rows))
+    return capability_page(
+        "فاصله پاسخ دوباره",
+        "به هر شخص در این فاصله فقط یک پاسخ خودکار می‌رود.",
+        [("فاصله فعلی", par_cooldown_text(current))],
+        "فاصله دلخواه را انتخاب کنید.", rows)
 
 
 async def private_auto_reply_exceptions_view(user_id: int,
                                              note: str = "") -> str:
     exceptions = await par_list_exceptions(db_pool, int(user_id))
     listing = "\n".join(html.escape(item) for item in exceptions)
-    lines = [
-        "<b>Sᴀʟғ1 · فهرست استثنای پاسخ خودکار پیوی</b>",
-        "",
-        "شخص داخل این فهرست هیچ پاسخ خودکاری نمی‌گیرد.",
-        "",
-        listing or "فهرست استثنا خالی است.",
-    ]
+    guide = "شخص داخل این فهرست هیچ پاسخ خودکاری نمی‌گیرد."
     if note:
-        lines.extend(["", html.escape(note)])
+        guide += " " + html.escape(note)
     buttons = [
         rich_button_row(
             rich_button("› افزودن استثنا", "par_exception_add", "success"),
             rich_button("› حذف استثنا", "par_exception_remove", "danger")),
         rich_button_row(rich_button("‹ بازگشت", "par_main", "primary")),
     ]
-    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
+    return capability_page(
+        "فهرست استثنا",
+        "این اشخاص پاسخ خودکار نمی‌گیرند.",
+        [("تعداد استثنا", len(exceptions))],
+        guide, buttons, extra=listing or "فهرست استثنا خالی است.")
 
 
 
@@ -4860,15 +4887,12 @@ def _anim_rows(buttons: list[str]) -> list[str]:
 async def animation_home_view(user_id: int, note: str = "") -> str:
     settings = await _anim_settings(str(user_id))
     custom = await anim_list_custom(db_pool, user_id)
-    lines = ["<b>Sᴀʟғ1 · انیمیشن</b>", "",
-             "دسته را انتخاب کنید. برای اجرای مستقیم بنویسید.",
-             "انیمیشن عشق", "",
-             f"دسته‌ها | {len(ANIM_CATEGORIES)}",
-             f"انیمیشن | {len(ANIM_ITEMS)}",
-             f"انیمیشن من | {len(custom)}",
-             f"سرعت | {_anim_speed_label(settings['speed_ms'])}"]
+    guide = "دسته را انتخاب کنید. برای اجرای مستقیم بنویسید انیمیشن عشق."
     if note:
-        lines.extend(["", html.escape(note)])
+        guide += " " + html.escape(note)
+    rows_data = [("دسته‌ها", len(ANIM_CATEGORIES)), ("انیمیشن‌ها", len(ANIM_ITEMS)),
+            ("انیمیشن‌های من", len(custom)),
+            ("سرعت", _anim_speed_label(settings['speed_ms']))]
     buttons = [rich_button(f"› {name}", f"anim_cat:{index}:0")
                for index, name in enumerate(ANIM_CATEGORIES)]
     rows = _anim_rows(buttons)
@@ -4878,7 +4902,8 @@ async def animation_home_view(user_id: int, note: str = "") -> str:
                                 rich_button("› انیمیشن اخیر", "anim_recent")))
     rows.append(rich_button_row(rich_button("› تنظیمات انیمیشن", "anim_settings")))
     rows.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
-    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+    return capability_page("انیمیشن", "پیام شما فریم به فریم حرکت می‌کند.",
+                           rows_data, guide, rows)
 
 
 async def animation_category_view(user_id: int, category_index: int,
@@ -4888,8 +4913,7 @@ async def animation_category_view(user_id: int, category_index: int,
     pages = max(1, (len(items) + 9) // 10)
     page = min(max(0, page), pages - 1)
     shown = items[page * 10:(page + 1) * 10]
-    lines = [f"<b>Sᴀʟғ1 · انیمیشن {html.escape(ANIM_CATEGORIES[category_index])}</b>",
-             "", "انیمیشن مورد نظر را انتخاب کنید."]
+    guide = "انیمیشن مورد نظر را انتخاب کنید."
     rows = _anim_rows([rich_button(f"› {i['name']}", f"anim_item:{i['id']}")
                        for i in shown])
     nav = []
@@ -4900,7 +4924,12 @@ async def animation_category_view(user_id: int, category_index: int,
     if nav:
         rows.append(rich_button_row(*nav))
     rows.append(rich_button_row(rich_button("‹ بازگشت", "anim", "primary")))
-    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+    return capability_page(
+        f"انیمیشن {html.escape(ANIM_CATEGORIES[category_index])}",
+        "انیمیشن‌های این دسته را ببینید.",
+        [("دسته", html.escape(ANIM_CATEGORIES[category_index])),
+         ("صفحه", f"{page + 1} از {pages}"),
+         ("تعداد انیمیشن", len(items))], guide, rows)
 
 
 async def animation_item_view(user_id: int, item_id: str, note: str = "") -> str:
@@ -4910,12 +4939,12 @@ async def animation_item_view(user_id: int, item_id: str, note: str = "") -> str
     favorites = await anim_list_favorites(db_pool, user_id)
     is_fav = any(f["id"] == item_id for f in favorites)
     settings = await _anim_settings(str(user_id))
-    lines = [f"<b>Sᴀʟғ1 · انیمیشن {html.escape(item['name'])}</b>", "",
-             f"دسته | {html.escape(item['category'])}",
-             f"دستور | {html.escape(item['command'])}",
-             f"سرعت | {_anim_speed_label(settings['speed_ms'])}"]
+    guide = "برای اجرا دکمه اجرای انیمیشن را بزنید."
     if note:
-        lines.extend(["", html.escape(note)])
+        guide += " " + html.escape(note)
+    rows_data = [("دسته", html.escape(item['category'])),
+                 ("دستور", html.escape(item['command'])),
+                 ("سرعت", _anim_speed_label(settings['speed_ms']))]
     rows = [rich_button_row(rich_button("› اجرای انیمیشن", f"anim_run:{item_id}", "success"))]
     rows.append(rich_button_row(
         rich_button("› حذف از محبوب" if is_fav else "› افزودن به محبوب",
@@ -4926,17 +4955,18 @@ async def animation_item_view(user_id: int, item_id: str, note: str = "") -> str
     rows.append(rich_button_row(rich_button("› سرعت سریع", f"anim_speed:550:{item_id}")))
     rows.append(rich_button_row(
         rich_button("‹ بازگشت", f"anim_cat:{item['category_index']}:0", "primary")))
-    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+    return capability_page(f"انیمیشن {html.escape(item['name'])}",
+                           "این انیمیشن آماده اجراست.", rows_data, guide, rows)
 
 
 async def animation_settings_view(user_id: int, note: str = "") -> str:
     settings = await _anim_settings(str(user_id))
-    lines = ["<b>Sᴀʟғ1 · تنظیمات انیمیشن</b>", "",
-             f"سرعت | {_anim_speed_label(settings['speed_ms'])}",
-             f"تکرار | {settings['repeat_count']} بار",
-             f"قاب پایانی | {'می‌ماند' if settings['keep_final'] else 'حذف می‌شود'}"]
+    guide = "سرعت و تکرار انیمیشن را اینجا تنظیم کنید."
     if note:
-        lines.extend(["", html.escape(note)])
+        guide += " " + html.escape(note)
+    rows_data = [("سرعت", _anim_speed_label(settings['speed_ms'])),
+                 ("تکرار", f"{settings['repeat_count']} بار"),
+                 ("قاب پایانی", "می‌ماند" if settings['keep_final'] else "حذف می‌شود")]
     rows = [
         rich_button_row(rich_button("› سرعت آرام", "anim_set_speed:1000"),
                         rich_button("› سرعت معمولی", "anim_set_speed:800")),
@@ -4951,7 +4981,8 @@ async def animation_settings_view(user_id: int, note: str = "") -> str:
         rich_button_row(rich_button("› حذف داده انیمیشن", "anim_delete", "danger")),
         rich_button_row(rich_button("‹ بازگشت", "anim", "primary")),
     ]
-    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+    return capability_page("تنظیمات انیمیشن", "نحوه اجرای انیمیشن را تنظیم کنید.",
+                           rows_data, guide, rows)
 
 
 async def animation_list_view(user_id: int, kind: str, note: str = "") -> str:
@@ -4976,13 +5007,14 @@ async def animation_list_view(user_id: int, kind: str, note: str = "") -> str:
         rows = _anim_rows([rich_button(f"› {name}", f"anim_recent_run:{index}")
                            for index, name in enumerate(recent)])
         empty = "هنوز انیمیشنی اجرا نشده است."
-    lines = [f"<b>Sᴀʟғ1 · {title}</b>", ""]
-    if not rows or (kind != "mine" and len(rows) == 0):
-        lines.append(empty)
+    guide = "انیمیشن مورد نظر را انتخاب کنید."
     if note:
-        lines.extend(["", html.escape(note)])
+        guide += " " + html.escape(note)
+    extra = empty if not rows else ""
     rows.append(rich_button_row(rich_button("‹ بازگشت", "anim", "primary")))
-    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+    return capability_page(title, "فهرست انیمیشن‌های شما اینجاست.",
+                           [("تعداد", max(0, len(rows) - 1))], guide, rows,
+                           extra=extra)
 
 
 async def animation_custom_view(user_id: int, custom_id: int,
@@ -4990,17 +5022,18 @@ async def animation_custom_view(user_id: int, custom_id: int,
     item = await anim_get_custom(db_pool, user_id, custom_id)
     if not item:
         return await animation_list_view(user_id, "mine", "این انیمیشن پیدا نشد.")
-    lines = [f"<b>Sᴀʟғ1 · انیمیشن {html.escape(item['name'])}</b>", "",
-             f"دستور | انیمیشن {html.escape(item['name'])}",
-             f"قاب‌ها | {len(item['frames'])}"]
+    guide = "برای اجرا دکمه اجرای انیمیشن را بزنید."
     if note:
-        lines.extend(["", html.escape(note)])
+        guide += " " + html.escape(note)
+    rows_data = [("دستور", f"انیمیشن {html.escape(item['name'])}"),
+                 ("تعداد قاب", len(item['frames']))]
     rows = [
         rich_button_row(rich_button("› اجرای انیمیشن", f"anim_custom_run:{custom_id}", "success")),
         rich_button_row(rich_button("› حذف انیمیشن", f"anim_custom_del:{custom_id}", "danger")),
         rich_button_row(rich_button("‹ بازگشت", "anim_mine", "primary")),
     ]
-    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+    return capability_page(f"انیمیشن {html.escape(item['name'])}",
+                           "این انیمیشن ساخته خود شماست.", rows_data, guide, rows)
 
 
 async def _anim_state_input(user_id: int, text: str):
@@ -5237,7 +5270,7 @@ async def handle_animation_callback(data: str, user_id: int,
         await bot_edit(chat_id, message_id, await animation_item_view(
             user_id, item["id"],
             "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok
-            else "اکانت متصل نیست."))
+            else "حساب متصل نیست."))
         return True
     if data.startswith("anim_fav:"):
         item_id = data.split(":", 1)[1]
@@ -5318,7 +5351,7 @@ async def handle_animation_callback(data: str, user_id: int,
         ok = await _anim_run_saved(str(user_id), item["name"], item["frames"])
         await bot_edit(chat_id, message_id, await animation_custom_view(
             user_id, item["id"],
-            "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok else "اکانت متصل نیست."))
+            "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok else "حساب متصل نیست."))
         return True
     if data.startswith("anim_custom_del:"):
         await anim_delete_custom(db_pool, user_id, int(data.split(":", 1)[1]))
@@ -5342,12 +5375,12 @@ async def handle_animation_callback(data: str, user_id: int,
             payload = parsed[1]
             ok = await _anim_run_saved(str(user_id), payload["name"],
                                        payload["frames"], payload.get("kind", ""))
-            note = "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok else "اکانت متصل نیست."
+            note = "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok else "حساب متصل نیست."
         else:
             custom = await anim_get_custom(db_pool, user_id, name)
             if custom:
                 ok = await _anim_run_saved(str(user_id), custom["name"], custom["frames"])
-                note = "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok else "اکانت متصل نیست."
+                note = "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok else "حساب متصل نیست."
             else:
                 note = "این انیمیشن پیدا نشد."
         await bot_edit(chat_id, message_id,
@@ -5377,16 +5410,13 @@ def _tr_language_buttons(prefix: str) -> list[str]:
 
 async def translation_home_view(user_id: int, note: str = "") -> str:
     settings = await _tr_settings(str(user_id))
-    lines = ["<b>Sᴀʟғ1 · ترجمه</b>", "",
-             "متن را به 7 زبان ترجمه کنید.",
-             "ترجمه به انگلیسی سلام", "",
-             f"زبان پیش فرض : {tr_language_name(settings['default_target'])}",
-             "نمایش متن اصلی : "
-             + ("روشن" if settings.get("show_original") else "خاموش"),
-             f"ترجمه امروز : {settings.get('today_count', 0)}",
-             f"ترجمه کل : {settings.get('total_count', 0)}"]
+    guide = "برای ترجمه بنویسید ترجمه به انگلیسی سلام."
     if note:
-        lines.extend(["", html.escape(note)])
+        guide += " " + html.escape(note)
+    rows_data = [("زبان پیش‌فرض", tr_language_name(settings['default_target'])),
+                 ("نمایش متن اصلی", "روشن" if settings.get("show_original") else "خاموش"),
+                 ("ترجمه امروز", settings.get('today_count', 0)),
+                 ("ترجمه کل", settings.get('total_count', 0))]
     rows = [rich_button_row(rich_button("› ترجمه متن", "tr_input", "success"),
                             rich_button("› زبان پیش فرض", "tr_default"))]
     rows.append(rich_button_row(
@@ -5394,20 +5424,22 @@ async def translation_home_view(user_id: int, note: str = "") -> str:
         rich_button("› حذف داده ترجمه", "tr_delete", "danger")))
     rows.append(rich_button_row(rich_button("‹ بازگشت", "self_features",
                                             "primary")))
-    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+    return capability_page("ترجمه", "متن را به 7 زبان ترجمه کنید.",
+                           rows_data, guide, rows)
 
 
 async def translation_default_view(user_id: int, note: str = "") -> str:
     settings = await _tr_settings(str(user_id))
-    lines = ["<b>Sᴀʟғ1 · زبان پیش فرض ترجمه</b>", "",
-             "زبان مقصد پیش فرض را انتخاب کنید.", "",
-             f"زبان فعلی : {tr_language_name(settings['default_target'])}"]
+    guide = "زبان مقصد پیش‌فرض را انتخاب کنید."
     if note:
-        lines.extend(["", html.escape(note)])
+        guide += " " + html.escape(note)
     rows = _tr_language_buttons("tr_set_default")
     rows.append(rich_button_row(rich_button("‹ بازگشت", "tr_main",
                                             "primary")))
-    return "\n".join(lines) + "\n\n" + "\n".join(rows)
+    return capability_page(
+        "زبان پیش‌فرض ترجمه", "ترجمه بدون نام زبان به این زبان انجام می‌شود.",
+        [("زبان فعلی", tr_language_name(settings['default_target']))],
+        guide, rows)
 
 
 async def translation_result_view(user_id: int, original: str,
@@ -5606,7 +5638,7 @@ async def handle_translation_callback(data: str, user_id: int,
         if not last:
             note = "نخست یک متن ترجمه کنید."
         elif client is None or not client.is_connected():
-            note = "اکانت متصل نیست."
+            note = "حساب متصل نیست."
         else:
             await client.send_message("me", last["translated"])
             note = "ترجمه به پیام های ذخیره شده ارسال شد."
@@ -5695,7 +5727,7 @@ async def handle_self_command(event, customer_id: str, text: str):
             client = clients.get(str(user_id))
             if client is None or not client.is_connected():
                 bot_states.pop(user_id, None)
-                await bot_send(chat["id"], "<b>Sᴀʟғ1 · مقصد حضور</b>\n\nاکانت متصل نیست.")
+                await bot_send(chat["id"], "<b>Sᴀʟғ1 · مقصد حضور</b>\n\nحساب متصل نیست.")
                 return
             value = text.strip()
             if not value or len(value) > 200:
@@ -5897,7 +5929,7 @@ async def handle_self_command(event, customer_id: str, text: str):
             await bot_send(chat["id"], await animation_home_view(
                 user_id,
                 "انیمیشن در پیام‌های ذخیره‌شده اجرا شد." if ok
-                else "اکانت متصل نیست."))
+                else "حساب متصل نیست."))
             return
         if reply:
             await bot_send(chat["id"], await animation_home_view(user_id, reply))
@@ -6046,7 +6078,7 @@ async def handle_self_command(event, customer_id: str, text: str):
 
     if not is_owner:
         await self_respond(event, 
-            "⛂ این دستور فقط توسط مالک اکانت قابل اجراست.",
+            "این دستور فقط برای صاحب حساب است.",
             parse_mode="html",
         )
         return True
@@ -6059,14 +6091,12 @@ async def handle_self_command(event, customer_id: str, text: str):
         enabled = True if unlimited else bool(row["salf_enabled"]) if row else False
         trial_text = "∞" if unlimited else ("فعال" if trial and trial > datetime.now(trial.tzinfo) else "پایان‌یافته")
         await self_respond(event, 
-            f"""<b>◈ موجودی SALF1</b>
-
-⛂ موجودی : <b>{balance:,} جم ترون</b>
-⛂ مصرف : 1 جم / دقیقه
-⛂ سلف : {"● روشن" if enabled else "○ خاموش"}
-⛂ تست 24 ساعته : {trial_text}
-""",
-            parse_mode="html",
+            capability_page("موجودی", "جم باقی‌مانده حساب شما اینجاست.",
+                [("موجودی", f"{balance:,} جم"),
+                 ("مصرف سلف روشن", "1 جم در دقیقه"),
+                 ("سلف", "روشن" if enabled else "خاموش"),
+                 ("آزمایش 24 ساعته", trial_text)],
+                "هر دقیقه فعالیت سلف 1 جم مصرف می‌کند."),            parse_mode="html",
         )
         return True
 
@@ -6077,13 +6107,11 @@ async def handle_self_command(event, customer_id: str, text: str):
         unlimited = bool(live_status.get("unlimited"))
         enabled = True if unlimited else bool(row["salf_enabled"]) if row else False
         await self_respond(event, 
-            f"""<b>◈ وضعیت SALF1</b>
-
-⛂ اکانت : {"● متصل" if connected else "○ متصل نیست"}
-⛂ سرویس : {"● روشن" if enabled else "○ خاموش"}
-⛂ رویدادها : {"فعال" if enabled else "متوقف"}
-""",
-            parse_mode="html",
+            capability_page("وضعیت سلف", "وضعیت حساب و سلف شما اینجاست.",
+                [("حساب تلگرام", "متصل" if connected else "متصل نیست"),
+                 ("سلف", "روشن" if enabled else "خاموش"),
+                 ("قابلیت‌ها", "روشن" if enabled else "متوقف")],
+                "برای تغییر وضعیت پنل را باز کنید."),            parse_mode="html",
         )
         return True
 
@@ -6091,7 +6119,7 @@ async def handle_self_command(event, customer_id: str, text: str):
         row = await db_user(customer_id)
         if not row or not bool(row["account_connected"]):
             await self_respond(event, 
-                "⛂ ابتدا اکانت را از مینی‌بات SALF1 وارد کنید.",
+                "اول حساب تلگرام را از مدیریت سلف متصل کنید.",
                 parse_mode="html",
             )
             return True
@@ -6100,20 +6128,20 @@ async def handle_self_command(event, customer_id: str, text: str):
         unlimited = await is_owner_account(customer_id)
         if not unlimited and not trial_active and balance <= 0:
             await self_respond(event, 
-                "⛂ اعتبار کافی نیست. ابتدا ترون دریافت کنید.",
+                "موجودی کافی نیست. اول حساب را شارژ کنید.",
                 parse_mode="html",
             )
             return True
         await set_salf_enabled(customer_id, True)
         await self_respond(event, 
-            "● SALF1 روشن شد.\n⛂ اجرای قابلیت‌های متصل از این لحظه فعال است.",
+            "سلف روشن شد. قابلیت‌های شما از این لحظه کار می‌کند.",
             parse_mode="html",
         )
         return True
 
     await set_salf_enabled(customer_id, False)
     await self_respond(event, 
-        "○ SALF1 خاموش شد.\n⛂ اجرای قابلیت‌های خودکار متوقف شد.",
+        "سلف خاموش شد. قابلیت‌های خودکار متوقف شد.",
         parse_mode="html",
     )
     return True
@@ -6124,24 +6152,16 @@ async def handle_self_command(event, customer_id: str, text: str):
 # «حذف دوطرفه» (for everyone). The command message is removed too and
 # no text reply is ever sent. Logic in delete_reply.py.
 # ---------------------------------------------------------------------------
+
 def delete_reply_view() -> str:
-    return f"""<b>Sᴀʟғ1 · حذف پیام</b>
-
-{RICH_DIVIDER}
-
-روی پیام موردنظر ریپلای کنید و یکی از این دستورها را بنویسید.
-
-حذف | پیام فقط برای شما حذف می‌شود.
-حذف دوطرفه | پیام برای همه حذف می‌شود.
-
-پیام دستور هم خودش حذف می‌شود و هیچ پاسخ متنی ارسال نمی‌شود.
-در سوپرگروه و کانال حذف فقط برای شما در تلگرام وجود ندارد و دستور «حذف» پیام را برای دیگران دست نمی‌زند.
-
-{RICH_DIVIDER}
-
-{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
-"""
-
+    return capability_page(
+        "حذف پیام",
+        "پیام را بدون هیچ پاسخ متنی حذف کنید.",
+        [("حذف", "پیام فقط برای شما حذف می‌شود."),
+         ("حذف دوطرفه", "پیام برای همه حذف می‌شود."),
+         ("پیام دستور", "خودش هم حذف می‌شود.")],
+        "روی پیام مورد نظر ریپلای کنید و دستور را بنویسید. در سوپرگروه و کانال حذف فقط برای شما وجود ندارد.",
+        [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))])
 
 async def handle_delete_reply_command(event, customer_id: str,
                                       text: str) -> bool:
@@ -6205,27 +6225,16 @@ async def handle_delete_reply_command(event, customer_id: str,
 tag_runs: dict[tuple[str, int], asyncio.Event] = {}
 
 
+
 def tag_members_view() -> str:
-    return f"""<b>Sᴀʟғ1 · تگ اعضا</b>
-
-{RICH_DIVIDER}
-
-داخل گروه یکی از این دستورها را بنویسید.
-
-تگ همه | همه اعضا تگ می‌شوند.
-تگ مدیران | فقط مدیران گروه تگ می‌شوند.
-توقف تگ | تگ در حال انجام متوقف می‌شود.
-
-بعد از دستور می‌توانید متن هم بنویسید. مثال : تگ همه سلام بچه‌ها.
-اگر روی پیامی ریپلای کنید و دستور را بنویسید، تگ‌ها روی همان پیام می‌آیند.
-اعضا در چند پیام و با فاصله تگ می‌شوند تا حساب محدود نشود.
-ربات‌ها و حساب‌های حذف‌شده تگ نمی‌شوند.
-
-{RICH_DIVIDER}
-
-{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
-"""
-
+    return capability_page(
+        "منشن اعضا",
+        "اعضای گروه را با یک دستور منشن کنید.",
+        [("تگ همه", "همه اعضا منشن می‌شوند."),
+         ("تگ مدیران", "فقط مدیران گروه منشن می‌شوند."),
+         ("توقف تگ", "منشن در حال انجام متوقف می‌شود.")],
+        "داخل گروه دستور را بنویسید. بعد از دستور می‌توانید متن هم بنویسید. اگر روی پیامی ریپلای کنید منشن‌ها روی همان پیام می‌آیند. ربات‌ها و حساب‌های حذف‌شده منشن نمی‌شوند.",
+        [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))])
 
 async def _tag_edit_note(client, entity, message_id: int, text: str):
     try:
@@ -6754,42 +6763,27 @@ async def handle_download_command(event, customer_id: str, text: str) -> bool:
             _download_wakeup.set()
     return True
 
+
 async def download_media_page(user_id: int):
-    stats=await download_stats(db_pool, user_id)
-    return f"""<b>Sᴀʟғ1 · دانلود رسانه</b>
-
-{RICH_DIVIDER}
-
-◈ وضعیت قابلیت
-
-وضعیت : 【 آماده 】
-کیفیت : 【 انتخاب کیفیت با حجم 】
-مقصد : 【 پیام‌های ذخیره‌شده 】
-دانلود موفق : 【 {stats["sent"]} 】
-دانلود ناموفق : 【 {stats["failed"]} 】
-در صف : 【 {stats["pending"]} 】
-
-{RICH_DIVIDER}
-
-◈ راهنمای دستور
-
-در هر گفتگو بنویسید «دانلود» و بعد از آن لینک اینستاگرام یا یوتیوب یا تیک‌تاک یا ایکس را بگذارید. روی پیامی که لینک دارد هم می‌توانید ریپلای کنید و فقط بنویسید «دانلود». پیام دستور حذف می‌شود و برای ویدیو، پیام انتخاب کیفیت با حجم هر کیفیت در پیام‌های ذخیره‌شده می‌آید. فقط کیفیت انتخاب‌شده، همراه کپشن و صدای ویدیو به صورت فایل آهنگ، در پیام‌های ذخیره‌شده ذخیره می‌شود. عکس و آلبوم عکس با بالاترین وضوح اصلی می‌آید.
-
-نمونه ریلز : دانلود https://www.instagram.com/reel/...
-نمونه استوری : دانلود https://www.instagram.com/stories/username/123456789/
-نمونه یوتیوب : دانلود https://www.youtube.com/watch?v=...
-نمونه تیک‌تاک : دانلود https://www.tiktok.com/@username/video/123456789
-نمونه ایکس : دانلود https://x.com/username/status/123456789
-نمونه چندلینکی : دانلود لینک اول لینک دوم لینک سوم
-
-پست عکس و ویدیو و ریلز و آلبوم و استوری عمومی اینستاگرام، ویدیو و شورتس یوتیوب، ویدیو و اسلایدشوی عکس عمومی تیک‌تاک و عکس و ویدیو و گیف و چندرسانه‌ای عمومی ایکس پشتیبانی می‌شود. لینک کوتاه اشتراکی تیک‌تاک و ایکس هم پذیرفته می‌شود. چند لینک از پلتفرم‌های مختلف را می‌توانید در یک پیام بفرستید؛ برای هر ویدیو انتخاب کیفیت جدا در پیام‌های ذخیره‌شده می‌آید و دانلودها موازی انجام می‌شوند. محتوای خصوصی و حذف‌شده و محدود به منطقه و محتوایی که فقط با ورود نشان داده می‌شود دانلود نمی‌شود و رمز و کوکی گرفته نمی‌شود.
-
-{RICH_DIVIDER}
-
-{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
-"""
-
-
+    stats = await download_stats(db_pool, user_id)
+    extra = "\n".join([
+        "<code>دانلود https://www.instagram.com/reel/ABC123/</code>",
+        "<code>دانلود https://www.youtube.com/watch?v=VIDEO_ID</code>",
+        "<code>دانلود https://www.tiktok.com/@username/video/123456789</code>",
+        "<code>دانلود https://x.com/username/status/123456789</code>",
+    ])
+    return capability_page(
+        "دانلود رسانه",
+        "عکس و ویدیو را با لینک دانلود کنید.",
+        [("وضعیت", "آماده"),
+         ("کیفیت ویدیو", "انتخاب کیفیت با حجم"),
+         ("مقصد", "پیام‌های ذخیره‌شده"),
+         ("دانلود موفق", stats["sent"]),
+         ("دانلود ناموفق", stats["failed"]),
+         ("در صف", stats["pending"])],
+        "بنویسید دانلود و لینک را بگذارید. پیام دستور حذف می‌شود. برای ویدیو انتخاب کیفیت در پیام‌های ذخیره‌شده می‌آید و فقط همان کیفیت با کپشن و صدای جدا ذخیره می‌شود. چند لینک را هم می‌توانید در یک پیام بفرستید. محتوای خصوصی دانلود نمی‌شود.",
+        [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))],
+        extra=extra)
 
 # ---------------------------------------------------------------------------
 # Music search: «سرچ آهنگ <خواننده یا آهنگ>» anywhere, and reply
@@ -6805,39 +6799,26 @@ _music_last_search: dict[str, float] = {}
 _music_seen: set[tuple[str, int, int]] = set()
 
 
+
 async def music_search_page(user_id: int):
     stats = await music_stats(db_pool, user_id)
-    return f"""<b>Sᴀʟғ1 · جستجوی آهنگ</b>
-
-{RICH_DIVIDER}
-
-◈ وضعیت قابلیت
-
-وضعیت : 【 آماده 】
-منبع جستجو : 【 یوتیوب 】
-کیفیت ارسال : 【 MP3 با بالاترین کیفیت موجود 】
-آهنگ ارسال‌شده : 【 {stats["sent"]} 】
-ناموفق : 【 {stats["failed"]} 】
-در صف : 【 {stats["pending"]} 】
-
-{RICH_DIVIDER}
-
-◈ راهنمای دستور
-
-در هر گفتگو بنویسید جستجوی آهنگ و بعد نام خواننده یا آهنگ را بیاورید. پلی‌لیست نتیجه‌ها با دکمه همان‌جا باز می‌شود و با انتخاب هر آهنگ، فایل کامل آن در همان گفتگو ارسال می‌شود.
-
-نمونه : جستجوی آهنگ جواد عباسی
-نمونه : جستجوی آهنگ Adele Hello
-
-برای نسخه کامل یک تکه آهنگ، روی ویس یا فایل صوتی یا ویدیوی دارای صدا ریپلای کنید و بنویسید ادامه آهنگ. سلف از نام و خواننده و کپشن و مشخصات فایل آهنگ را شناسایی می‌کند. اگر شناسایی قطعی نباشد گزینه‌های نزدیک با دکمه نشان داده می‌شوند تا خودتان انتخاب کنید.
-
-دکمه‌های پلی‌لیست فقط برای صاحب سلف کار می‌کنند و در پیام خصوصی و گروه و کانال و پیام‌های ذخیره‌شده قابل استفاده‌اند.
-
-{RICH_DIVIDER}
-
-{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
-"""
-
+    extra = "\n".join([
+        "<code>جستجوی آهنگ جواد عباسی</code>",
+        "<code>جستجوی آهنگ Adele Hello</code>",
+        "<code>ادامه آهنگ</code>",
+    ])
+    return capability_page(
+        "جستجوی آهنگ",
+        "آهنگ را پیدا کنید و فایل کامل آن را بگیرید.",
+        [("وضعیت", "آماده"),
+         ("منبع جستجو", "یوتیوب"),
+         ("کیفیت ارسال", "MP3 با بالاترین کیفیت موجود"),
+         ("آهنگ ارسال‌شده", stats["sent"]),
+         ("ناموفق", stats["failed"]),
+         ("در صف", stats["pending"])],
+        "بنویسید جستجوی آهنگ و نام خواننده یا آهنگ را بیاورید. پلی‌لیست همان‌جا باز می‌شود. برای نسخه کامل روی ویس یا فایل صوتی ریپلای کنید و بنویسید ادامه آهنگ. دکمه‌ها فقط برای صاحب سلف کار می‌کنند.",
+        [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))],
+        extra=extra)
 
 def _music_playlist_text(session: dict, page: int | None = None,
                          note: str = "") -> str:
@@ -7358,30 +7339,16 @@ async def music_loop():
 # the same chat as a round video note. Command deleted, error only in
 # Saved Messages. Logic in video_note.py.
 # ---------------------------------------------------------------------------
+
 def video_note_view() -> str:
-    return f"""<b>Sᴀʟғ1 · ویدیو گرد</b>
-
-{RICH_DIVIDER}
-
-◈ وضعیت قابلیت
-
-وضعیت : 【 آماده 】
-مقصد : 【 همان گفتگو 】
-حداکثر مدت : 【 60 ثانیه 】
-
-{RICH_DIVIDER}
-
-◈ راهنمای دستور
-
-روی ویدیو ریپلای کنید و بنویسید «ویدیو گرد». پیام دستور حذف می‌شود و همان ویدیو به صورت پیام ویدیویی گرد در همان گفتگو ارسال می‌شود.
-
-ویدیو از وسط به صورت مربع بریده می‌شود. اگر ویدیو بلندتر از 60 ثانیه باشد فقط 60 ثانیه اول ارسال می‌شود.
-
-{RICH_DIVIDER}
-
-{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}
-"""
-
+    return capability_page(
+        "ویدیوی گرد",
+        "ویدیو را به پیام ویدیویی گرد تبدیل کنید.",
+        [("وضعیت", "آماده"),
+         ("مقصد", "همان گفتگو"),
+         ("حداکثر مدت", "60 ثانیه")],
+        "روی ویدیو ریپلای کنید و بنویسید ویدیوی گرد. پیام دستور حذف می‌شود. ویدیو از وسط مربع بریده می‌شود و اگر بلندتر از 60 ثانیه باشد فقط بخش اول ارسال می‌شود.",
+        [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))])
 
 async def handle_video_note_command(event, customer_id: str, text: str) -> bool:
     if not getattr(event, "out", False) or not is_video_note_command(text):
@@ -7874,14 +7841,9 @@ async def balance_text(user_id: int):
     hours, _ = divmod(rem, 60)
 
     if balance == 0:
-        return """<b>Sᴀʟғ1 · موجودی</b>
-
-موجودی : 0 جم
-
-[[RICH_DIVIDER]]
-
-<blockquote>موجودی شما تمام شده است. برای ادامه سلف را شارژ کنید.</blockquote>
-""", balance_markup()
+        return capability_page("موجودی", "جم باقی‌مانده حساب شما اینجاست.",
+            [("موجودی", "0 جم")],
+            "موجودی شما تمام شده است. برای ادامه حساب را شارژ کنید."), balance_markup()
 
     warning = balance <= 144
     guide = (
@@ -7889,20 +7851,15 @@ async def balance_text(user_id: int):
         if warning else
         "هر 1 دقیقه فعالیت سلف 1 جم مصرف می‌کند."
     )
-    return f"""<b>Sᴀʟғ1 · موجودی</b>
-
-موجودی : {balance:,} جم
-زمان قابل استفاده : {days} روز و {hours} ساعت
-
-[[RICH_DIVIDER]]
-
-<blockquote>{guide}</blockquote>
-""", balance_markup()
+    return capability_page("موجودی", "جم باقی‌مانده حساب شما اینجاست.",
+        [("موجودی", f"{balance:,} جم"),
+         ("زمان قابل استفاده", f"{days} روز و {hours} ساعت")],
+        guide), balance_markup()
 
 
 async def consumption_history_text(user_id: int):
     if db_pool is None:
-        return "<b>◈ Sᴀʟғ1 · Cᴏɴsᴜᴍᴘᴛɪᴏɴ</b>\n\n⛂ - تاریخچه مصرف در دسترس نیست.", balance_markup()
+        return capability_page("تاریخچه مصرف", "مصرف جم حساب شما اینجاست.", [("وضعیت", "در دسترس نیست")], "کمی بعد دوباره تلاش کنید."), balance_markup()
     await ensure_admin_ledger_table()
     rows = await db_pool.fetch(
         """select amount, balance_after, created_at
@@ -7910,23 +7867,16 @@ async def consumption_history_text(user_id: int):
            where target_user_id = $1 and action = 'consumption'
            order by id desc limit 20""", user_id)
     total = sum(abs(int(row["amount"])) for row in rows)
-    return f"""<b>◈ Sᴀʟғ1 · Cᴏɴsᴜᴍᴘᴛɪᴏɴ</b>
-
-تـاریـخـچـه مـصـرف
-
-⛂ - آخرین ۲۰ مصرف : {len(rows)} رکورد
-⛂ - مجموع مصرف ثبت‌شده : {total:,} جم
-
-[[RICH_DIVIDER]]
-
-⛂ - مصرف فعال : 1 جم / دقیقه
-
-[[RICH_DIVIDER]]""", balance_markup()
+    return capability_page("تاریخچه مصرف", "مصرف جم حساب شما اینجاست.",
+        [("آخرین مصرف‌ها", f"{len(rows)} مورد"),
+         ("مجموع مصرف", f"{total:,} جم"),
+         ("مصرف سلف روشن", "1 جم در دقیقه")],
+        "هر دقیقه فعالیت سلف 1 جم مصرف می‌کند."), balance_markup()
 
 
 async def transactions_text(user_id: int):
     if db_pool is None:
-        return "<b>◈ Sᴀʟғ1 · Tʀᴀɴsᴀᴄᴛɪᴏɴs</b>\n\n⛂ - تراکنش‌ها در دسترس نیست.", balance_markup()
+        return capability_page("تراکنش‌ها", "شارژ و مصرف جم شما اینجاست.", [("وضعیت", "در دسترس نیست")], "کمی بعد دوباره تلاش کنید."), balance_markup()
     await ensure_admin_ledger_table()
     rows = await db_pool.fetch(
         """select amount, balance_after, action, created_at
@@ -7934,37 +7884,36 @@ async def transactions_text(user_id: int):
            where target_user_id = $1
            order by id desc limit 20""", user_id)
     if not rows:
-        body = "⛂ - هنوز تراکنشی برای نمایش ثبت نشده است."
+        body = "هنوز تراکنشی ثبت نشده است."
     else:
         body = "\n".join(
-            f"⛂ - {'+' if int(row['amount']) >= 0 else ''}{int(row['amount']):,} جم · {html.escape(str(row['action']))}"
+            f"{int(row['amount']):,} جم {html.escape(str(row['action']))}"
             for row in rows[:10]
         )
-    return f"""<b>◈ Sᴀʟғ1 · Tʀᴀɴsᴀᴄᴛɪᴏɴs</b>
-
-{body}
-
-[[RICH_DIVIDER]]""", balance_markup()
+    return capability_page("تراکنش‌ها", "شارژ و مصرف جم شما اینجاست.",
+        [("تعداد تراکنش", len(rows))],
+        "آخرین تراکنش‌های حساب شما در ادامه آمده است.",
+        extra=body), balance_markup()
 
 
 def manage_menu_markup(connected: bool = False, enabled: bool = False):
     keyboard = [
         [
-            {"text": "اتصال اکانت ›", "callback_data": "login"},
-            {"text": "وضعیت اکانت ›", "callback_data": "account_status"},
+            {"text": "اتصال حساب ›", "callback_data": "login"},
+            {"text": "وضعیت حساب ›", "callback_data": "account_status"},
         ],
     ]
 
     if connected:
         keyboard.extend([
             [
-                {"text": "خاموش کردن سلف ›" if enabled else "روشن کردن سلف ›",
+                {"text": "› خاموش کردن سلف" if enabled else "› روشن کردن سلف",
                  "callback_data": "disable" if enabled else "enable"},
-                {"text": "وضعیت سلف ›", "callback_data": "status"},
+                {"text": "› وضعیت سلف", "callback_data": "status"},
             ],
         ])
         keyboard.append([
-            {"text": "خروج اکانت ›", "callback_data": "disconnect"},
+            {"text": "قطع اتصال حساب ›", "callback_data": "disconnect"},
         ])
 
     keyboard.append([{"text": "‹ بازگشت", "callback_data": "home"}])
@@ -8035,9 +7984,27 @@ def normalize_markup(markup: dict | None) -> dict | None:
                 "باز کردن پنل ورود",
             )):
                 button["style"] = "success"
-    for row in normalized.get("inline_keyboard", []):
+    rows = normalized.get("inline_keyboard", [])
+    has_close = any("بستن پنل" in str(b.get("text") or "")
+                    for row in rows for b in row)
+    if not has_close:
+        for row in rows:
+            back = next((b for b in row
+                         if "بازگشت" in str(b.get("text") or "")), None)
+            if back is None:
+                continue
+            close = {"text": "› بستن پنل", "callback_data": "panel_close",
+                     "style": "primary"}
+            if len(row) == 1:
+                row.insert(0, close)
+            else:
+                row.remove(back)
+                rows.append([close, back])
+            break
+    for row in rows:
         labels = [str(button.get("text") or "") for button in row]
-        if len(row) == 2 and any("بازگشت" in x for x in labels)                 and any("بستن پنل" in x for x in labels):
+        if len(row) == 2 and any("بازگشت" in x for x in labels) \
+                and any("بستن پنل" in x for x in labels):
             row.sort(key=lambda b: 0 if "بستن پنل" in str(b.get("text") or "") else 1)
     return normalized
 
@@ -8281,17 +8248,12 @@ async def mini_manage_text(user_id: int):
         guide = "حساب شما متصل است. برای شروع سلف را روشن کنید."
     else:
         guide = "سلف روشن است و آماده استفاده است."
-    return f"""<b>Sᴀʟғ1 · مدیریت سلف</b>
-
-حساب تلگرام : {"متصل" if connected else "متصل نیست"}
-سلف : {"روشن" if enabled else "خاموش"}
-طرح : {"نامحدود" if unlimited else "رایگان"}
-موجودی : {"∞" if unlimited else f"{balance:,} جم"}
-
-[[RICH_DIVIDER]]
-
-<blockquote>{guide}</blockquote>
-"""
+    return capability_page(
+        "مدیریت سلف", "اتصال حساب و روشن بودن سلف را مدیریت کنید.",
+        [("حساب تلگرام", "متصل" if connected else "متصل نیست"),
+         ("سلف", "روشن" if enabled else "خاموش"),
+         ("طرح", "نامحدود" if unlimited else "رایگان"),
+         ("موجودی", "∞" if unlimited else f"{balance:,} جم")], guide)
 
 
 
@@ -9331,33 +9293,26 @@ def cch_main_text(config):
     for entry in channels[:10]:
         mode = "فقط ساعت" if entry.get("mode") == CHANNEL_CLOCK_ONLY \
             else "کنار اسم کانال"
-        state = "فعال" if entry.get("enabled") else "خاموش"
+        state = "روشن" if entry.get("enabled") else "خاموش"
         line = (f"{html.escape(_cch_channel_label(entry, channels))} : "
-                f"{state} · {mode}")
+                f"{state} {mode}")
         if entry.get("last_error"):
-            line += f" · {html.escape(str(entry['last_error']))}"
+            line += f" {html.escape(str(entry['last_error']))}"
         lines.append(line)
     channel_text = "\n".join(lines) if lines else (
         "کانال قابل ویرایشی پیدا نشد. سلف باید متصل باشد و در کانال "
         "سازنده باشید یا دسترسی «تغییر اطلاعات کانال» داشته باشید.")
-    return f"""<b>Sᴀʟғ1 · ساعت کانال</b>
-
-<b>وضعیت بخش</b>
-
-ساعت کانال : {"فعال" if active else "خاموش"}
-کانال ثبت‌شده : {len(channels)}
-کانال فعال : {active}
-زمان محلی : {html.escape(time_text)}
-فونت : {CLOCK_FONT_NAMES.get(str(cfg.get("font")), "ساده")}
-منطقه زمانی : {html.escape(str(cfg.get("timezone") or "UTC"))}
-
-<b>کانال‌ها</b>
-
-{channel_text}
-
-راهنما
-
-کانال‌های شما خودکار شناسایی می‌شوند. کانال را انتخاب کنید و ساعت همان کانال را روشن کنید. داخل خود کانال هم می‌توانید بنویسید «ساعت کانال روشن»."""
+    return capability_page(
+        "ساعت کانال",
+        "ساعت را در اسم کانال نشان می‌دهد.",
+        [("ساعت کانال", "روشن" if active else "خاموش"),
+         ("کانال ثبت‌شده", len(channels)),
+         ("کانال روشن", active),
+         ("زمان محلی", html.escape(time_text)),
+         ("فونت", CLOCK_FONT_NAMES.get(str(cfg.get("font")), "ساده")),
+         ("منطقه زمانی", html.escape(str(cfg.get("timezone") or "UTC")))],
+        "کانال را انتخاب کنید و ساعت همان کانال را روشن کنید. داخل کانال هم می‌توانید بنویسید ساعت کانال روشن.",
+        extra=channel_text)
 
 
 def cch_main_markup(config):
@@ -9371,7 +9326,7 @@ def cch_main_markup(config):
         [_cch_btn("› قالب ساعت", "cch:page:fmt:g"),
          _cch_btn("› فونت ساعت", "cch:page:font:g")],
         [_cch_btn("› ظاهر و فرمت", "cch:page:app:g"),
-         _cch_btn("› متن هوشمند", "cch:page:tpl:g")],
+         _cch_btn("› قالب متن ساعت", "cch:page:tpl:g")],
         [_cch_btn("› زمان‌بندی", "cch:page:sched:g"),
          _cch_btn("› فاصله بروزرسانی", "cch:page:eng:g")],
         [_cch_btn("› پیش‌نمایش", "cch:page:prev:g"),
@@ -9385,7 +9340,7 @@ def cch_main_markup(config):
     ]}
 
 
-async def cch_page_text(user_id, page, scope):
+async def _cch_page_text_inner(user_id, page, scope):
     config = await clock_get_settings(user_id)
     section = clock_channel_section(config)
     channels = clock_channels(config)
@@ -9397,7 +9352,7 @@ async def cch_page_text(user_id, page, scope):
     next_title, _e2, _l2 = cch_render(config, sample, minute_offset=1)
     scope_name = ("همه کانال‌ها" if scope is None else
                   _cch_channel_label(entry, channels) if entry else "کانال")
-    head = f"<b>Sᴀʟғ1 · ساعت کانال</b>\n\nمحدوده : {html.escape(scope_name)}\n"
+    head = ("<b>Sᴀʟғ1 · ساعت کانال</b>\n\nساعت را در اسم کانال نشان می‌دهد.\n\n[[RICH_DIVIDER]]\n\n" f"محدوده : {html.escape(scope_name)}\n")
     if page == "status":
         client = clients.get(str(user_id))
         connected = bool(client and client.is_connected())
@@ -9476,7 +9431,7 @@ async def cch_page_text(user_id, page, scope):
 قالب : {"12 ساعته" if str(eff.get('format') or '').startswith('12') else "24 ساعته"}
 اعداد : {CLOCK_DIGIT_NAMES.get(str(eff.get('digits')), 'انگلیسی')}
 جداکننده ساعت و دقیقه : {html.escape(str(eff.get('separator') or ':'))}
-نمایش AM و PM : {"فعال" if eff.get('show_ampm', True) else "خاموش"}
+نشان صبح و عصر : {"روشن" if eff.get('show_ampm', True) else "خاموش"}
 پیش‌نمایش : {html.escape(title)}
 
 ثانیه در عنوان کانال نمایش داده نمی‌شود، چون تغییر عنوان کانال محدودیت سخت دارد و بروزرسانی ثانیه‌ای محدودیت تلگرام می‌سازد."""
@@ -9488,13 +9443,13 @@ async def cch_page_text(user_id, page, scope):
 همان فونت‌های موجود ساعت پروفایل به کار می‌روند و فونت تازه‌ای ساخته نمی‌شود."""
     if page == "app":
         def on(key):
-            return "فعال" if eff.get(key) else "خاموش"
+            return "روشن" if eff.get(key) else "خاموش"
         return head + f"""
 نمایش شهر : {on('show_city')}
 نمایش منطقه زمانی : {on('show_timezone')}
 نمایش تاریخ : {on('show_date')}
 نمایش روز هفته : {on('show_day')}
-نمایش AM و PM : {"فعال" if eff.get('show_ampm', True) else "خاموش"}
+نشان صبح و عصر : {"روشن" if eff.get('show_ampm', True) else "خاموش"}
 پیش‌نمایش : {html.escape(title)}
 
 ترتیب نمایش ثابت است: ساعت، روز، تاریخ، شهر."""
@@ -9567,6 +9522,14 @@ Cache : {"فعال" if section.get('cache', True) else "خاموش"}
     return cch_main_text(config)
 
 
+
+async def cch_page_text(user_id, page, scope):
+    text = await _cch_page_text_inner(user_id, page, scope)
+    if "<blockquote>" not in text:
+        text = text.rstrip() + "\n\n[[RICH_DIVIDER]]\n\n<blockquote>تنظیم مورد نظر را انتخاب کنید. تغییر فقط برای همین محدوده ذخیره می‌شود.</blockquote>"
+    return text
+
+
 def cch_page_markup(page, scope, config):
     section = clock_channel_section(config)
     channels = clock_channels(config)
@@ -9604,7 +9567,7 @@ def cch_page_markup(page, scope, config):
              _cch_btn("› قالب ساعت", f"cch:page:fmt:{s}")],
             [_cch_btn("› فونت ساعت", f"cch:page:font:{s}"),
              _cch_btn("› ظاهر و فرمت", f"cch:page:app:{s}")],
-            [_cch_btn("› متن هوشمند", f"cch:page:tpl:{s}"),
+            [_cch_btn("› قالب متن ساعت", f"cch:page:tpl:{s}"),
              _cch_btn("› زمان‌بندی", f"cch:page:sched:{s}")],
             [_cch_btn("› ویرایش اسم اصلی", f"cch:act:base_edit:{s}")],
             [_cch_btn("› پیش‌نمایش", f"cch:page:prev:{s}"),
@@ -9640,7 +9603,7 @@ def cch_page_markup(page, scope, config):
     elif page == "tz":
         rows = [[_cch_btn(city, f"cch:act:tz:{s}:{i}")]
                 for i, (_tz, city) in enumerate(CLOCK_TIMEZONE_PRESETS)]
-        rows.append([_cch_btn("› ورود منطقه IANA",
+        rows.append([_cch_btn("› ورود منطقه زمانی",
                               f"cch:act:tz_custom:{s}")])
         rows.append([_cch_btn("استفاده از ساعت پروفایل",
                               f"cch:act:inherit:{s}:timezone")])
@@ -10794,8 +10757,8 @@ def _presence_v2_error_code(exc):
 
 def _presence_v2_error_text(code):
     return {
-        "SESSION_DISCONNECTED":"اتصال اکانت تلگرام قطع شده است.",
-        "ACCOUNT_NOT_AUTHORIZED":"احراز هویت اکانت معتبر نیست.",
+        "SESSION_DISCONNECTED":"اتصال حساب تلگرام قطع شده است.",
+        "ACCOUNT_NOT_AUTHORIZED":"احراز هویت حساب معتبر نیست.",
         "DESTINATION_INVALID":"مقصد معتبر نیست.",
         "DESTINATION_FORBIDDEN":"دسترسی به مقصد مجاز نیست.",
         "TELEGRAM_FLOOD_WAIT":"تلگرام موقتاً نرخ درخواست را محدود کرده است.",
@@ -11182,55 +11145,55 @@ def _presence_v2_windows_text(windows,limit=8):
         lines.append(f"{i}. {days or 'همه روزها'} · {w.get('start','00:00')} → {w.get('end','23:59')}")
     return "\n".join(lines) if lines else "بدون بازه"
 
+
 async def presence_activity_page(user_id):
-    cfg=await presence_get_settings(user_id)
-    r=presence_runtime_stats.setdefault(str(user_id),{})
-    current=[v for k,v in presence_current_actions.items() if k.startswith(f"{int(user_id)}:")]
-    item=current[0] if current else None
-    scenario=_presence_v2_scenario(cfg,item or {}) or {}
-    hb=r.get("heartbeat_at")
-    hb_ok=bool(hb and (datetime.now(timezone.utc)-hb).total_seconds()<=12)
-    return f"""<b>Sᴀʟғ1 · فعالیت داخل چت</b>
+    cfg = await presence_get_settings(user_id)
+    r = presence_runtime_stats.setdefault(str(user_id), {})
+    current = [v for k, v in presence_current_actions.items() if k.startswith(f"{int(user_id)}:")]
+    item = current[0] if current else None
+    scenario = _presence_v2_scenario(cfg, item or {}) or {}
+    hb = r.get("heartbeat_at")
+    hb_ok = bool(hb and (datetime.now(timezone.utc) - hb).total_seconds() <= 12)
+    buttons = [
+        rich_button_row(rich_button("› فعال" if cfg.get("activity_enabled") else "› غیرفعال", "prs_activity_toggle", "success" if cfg.get("activity_enabled") else "danger")),
+        rich_button_row(rich_button("› پویا", "prs_activity_dynamic", "primary"), rich_button("› سناریو", "prs_activity_scenario", "primary")),
+        rich_button_row(rich_button("› سناریوها", "prs_scenarios", "primary")),
+        rich_button_row(rich_button("› مقصدها", "prs_destinations", "primary")),
+        rich_button_row(rich_button("› زمان‌بندی فعالیت", "prs_schedule_activity", "primary")),
+        rich_button_row(rich_button("› بروزرسانی", "prs_activity_refresh", "primary")),
+        rich_button_row(rich_button("‹ بازگشت", "presence", "primary")),
+    ]
+    return capability_page(
+        "فعالیت داخل چت",
+        "حضور حساب را داخل گفتگو نشان می‌دهد.",
+        [("فعالیت", "روشن" if cfg.get("activity_enabled") else "خاموش"),
+         ("حالت", "پویا" if cfg.get("activity_mode") == "dynamic" else "سناریو"),
+         ("سناریو", html.escape(str(scenario.get("name") or "انتخاب نشده است"))),
+         ("مقصدهای فعال", sum(1 for t in cfg.get("targets") or [] if t.get("enabled", True))),
+         ("فعالیت اکنون", html.escape(str(item.get("label"))) if item else "بدون فعالیت"),
+         ("مقصد اکنون", html.escape(str(item.get("peer"))) if item else "ندارد"),
+         ("بررسی خودکار", "سالم" if hb_ok else "در انتظار")],
+        "برای هر مقصد یک فعالیت اجرا می‌شود. بیرون از برنامه فعالیت متوقف است و هیچ پیام واقعی ارسال نمی‌شود.",
+        buttons)
 
-<blockquote><b>وضعیت</b>
-فعال : {"بله" if cfg.get("activity_enabled") else "خیر"}
-حالت : {"پویا" if cfg.get("activity_mode")=="dynamic" else "سناریو"}
-سناریو : {html.escape(str(scenario.get("name") or "—"))}
-مقصدهای فعال : {sum(1 for t in cfg.get("targets") or [] if t.get("enabled",True))}</blockquote>
-
-<blockquote><b>لحظه‌ای</b>
-اکنون : {html.escape(str(item.get("label"))) if item else "بدون فعالیت"}
-مقصد : {html.escape(str(item.get("peer"))) if item else "—"}
-بررسی خودکار : {"سالم" if hb_ok else "—"}</blockquote>
-
-<blockquote><b>قواعد اجرا</b>
-یک Action برای هر مقصد
-توقف خارج از برنامه
-Rate Limit امن
-بدون ارسال پیام واقعی</blockquote>
-
-{rich_button_row(rich_button("فعال" if cfg.get("activity_enabled") else "غیرفعال","prs_activity_toggle","success" if cfg.get("activity_enabled") else "danger"))}
-{rich_button_row(rich_button("› پویا","prs_activity_dynamic","primary"),rich_button("› سناریو","prs_activity_scenario","primary"))}
-{rich_button_row(rich_button("› سناریوها","prs_scenarios","primary"))}
-{rich_button_row(rich_button("› مقصدها","prs_destinations","primary"))}
-{rich_button_row(rich_button("› زمان‌بندی فعالیت","prs_schedule_activity","primary"))}
-{rich_button_row(rich_button("› بروزرسانی","prs_activity_refresh","primary"))}
-{rich_button_row(rich_button("‹ بازگشت","presence","primary"))}"""
 
 async def presence_timezone_page(user_id):
-    cfg=await presence_get_settings(user_id)
-    return f"""<b>Sᴀʟғ1 · منطقه زمانی</b>
+    cfg = await presence_get_settings(user_id)
+    buttons = [
+        rich_button_row(*[
+            rich_button(tz, f"prs_tz_{tz.replace('/', '_')}", "success" if str(cfg.get("timezone")) == tz else "primary")
+            for tz in PRESENCE_V2_TZ
+        ]),
+        rich_button_row(rich_button("› ورود منطقه زمانی", "prs_tz_custom", "primary")),
+        rich_button_row(rich_button("‹ بازگشت", "prs_online", "primary")),
+    ]
+    return capability_page(
+        "منطقه زمانی",
+        "برنامه حضور با این منطقه زمانی اجرا می‌شود.",
+        [("منطقه فعلی", f"<code>{html.escape(str(cfg.get('timezone') or 'UTC'))}</code>")],
+        "منطقه مورد نظر را انتخاب کنید. برای ورود دستی نام منطقه را مثل Asia/Tehran بنویسید.",
+        buttons)
 
-<blockquote><b>منطقه فعلی</b>
-<code>{html.escape(str(cfg.get("timezone") or "UTC"))}</code>
-تمام Scheduleهای وضعیت حضور بر اساس این منطقه اجرا می‌شوند.</blockquote>
-
-{rich_button_row(*[
-    rich_button(tz,f"prs_tz_{tz.replace('/','_')}","success" if str(cfg.get("timezone"))==tz else "primary")
-    for tz in PRESENCE_V2_TZ
-])}
-{rich_button_row(rich_button("› ورود منطقه IANA","prs_tz_custom","primary"))}
-{rich_button_row(rich_button("‹ بازگشت","prs_online","primary"))}"""
 
 async def presence_schedule_page(user_id, engine):
     config = await presence_get_settings(user_id)
@@ -11241,160 +11204,166 @@ async def presence_schedule_page(user_id, engine):
         if not config.get("online_schedule_enabled") or not config.get("online_windows"):
             windows = "برنامه‌ای ثبت نشده است."
         active = _presence_v2_engine_active(config, "online", local)
-        return f"""<b>Sᴀʟғ1 · برنامه هفتگی حضور</b>
-
-<blockquote><b>وضعیت برنامه</b>
-فعال : {"بله" if config.get("online_enabled") and config.get("online_schedule_enabled") else "خیر"}
-منطقه زمانی : <code>{html.escape(str(config.get("timezone") or "UTC"))}</code>
-وضعیت اکنون : {"داخل بازه" if active else "خارج از بازه"}</blockquote>
-
-<blockquote><b>بازه‌های ثبت‌شده</b>
-{html.escape(windows)}</blockquote>
-
-{rich_button_row(rich_button("› تنظیم یا جایگزینی برنامه", "prs_online_schedule", "success"))}
-{rich_button_row(rich_button("› توقف برنامه آنلاین", "prs_schedule_clear_online", "danger"))}
-{rich_button_row(rich_button("‹ بازگشت", "presence", "primary"))}"""
-
+        return capability_page(
+            "برنامه هفتگی حضور",
+            "حساب فقط در ساعت‌های انتخاب شده آنلاین می‌شود.",
+            [("برنامه", "روشن" if config.get("online_enabled") and config.get("online_schedule_enabled") else "خاموش"),
+             ("منطقه زمانی", f"<code>{html.escape(str(config.get('timezone') or 'UTC'))}</code>"),
+             ("وضعیت اکنون", "داخل بازه" if active else "خارج از بازه")],
+            "برای تغییر ساعت‌ها تنظیم برنامه هفتگی را بزنید.",
+            [rich_button_row(rich_button("› تنظیم برنامه هفتگی", "prs_online_schedule", "success")),
+             rich_button_row(rich_button("› توقف برنامه", "prs_schedule_clear_online", "danger")),
+             rich_button_row(rich_button("‹ بازگشت", "presence", "primary"))],
+            extra=html.escape(windows))
     windows = _presence_v2_windows_text(config.get("activity_windows") or [], 10)
-    return f"""<b>Sᴀʟғ1 · زمان‌بندی فعالیت</b>
+    return capability_page(
+        "زمان‌بندی فعالیت",
+        "فعالیت داخل چت در این ساعت‌ها اجرا می‌شود.",
+        [("فعالیت", "روشن" if config.get("activity_enabled") else "خاموش"),
+         ("زمان‌بندی", "روشن" if config.get("activity_schedule_enabled") else "خاموش"),
+         ("منطقه زمانی", f"<code>{html.escape(str(config.get('timezone') or 'UTC'))}</code>")],
+        "بازه تازه را اضافه کنید یا برنامه را پاک کنید.",
+        [rich_button_row(rich_button("› افزودن بازه", "prs_schedule_add_activity", "primary")),
+         rich_button_row(rich_button("› پاک‌سازی برنامه", "prs_schedule_clear_activity", "danger")),
+         rich_button_row(rich_button("‹ بازگشت", "prs_activity", "primary"))],
+        extra=html.escape(windows if config.get("activity_windows") else "برنامه‌ای ثبت نشده است."))
 
-<blockquote><b>تنظیمات</b>
-فعالیت : {"فعال" if config.get("activity_enabled") else "غیرفعال"}
-زمان‌بندی : {"فعال" if config.get("activity_schedule_enabled") else "خاموش"}
-منطقه زمانی : <code>{html.escape(str(config.get("timezone") or "UTC"))}</code></blockquote>
-
-<blockquote><b>بازه‌ها</b>
-{html.escape(windows if config.get("activity_windows") else "برنامه‌ای ثبت نشده است.")}</blockquote>
-
-{rich_button_row(rich_button("› افزودن بازه", "prs_schedule_add_activity", "primary"))}
-{rich_button_row(rich_button("› پاک‌سازی برنامه", "prs_schedule_clear_activity", "danger"))}
-{rich_button_row(rich_button("‹ بازگشت", "prs_activity", "primary"))}"""
 
 async def presence_exceptions_page(user_id):
-    cfg=await presence_get_settings(user_id)
-    lines=[]
+    cfg = await presence_get_settings(user_id)
+    lines = []
     for item in (cfg.get("exceptions") or [])[:12]:
-        mode={"off":"خاموش","on":"فعال","window":f"{item.get('start','00:00')} → {item.get('end','23:59')}"}.get(str(item.get("mode")),"خاموش")
-        engine={"all":"همه","online":"آنلاین","activity":"فعالیت"}.get(str(item.get("engine") or "all"),"همه")
-        lines.append(f"{item.get('date')} · {engine} · {mode}")
-    return f"""<b>Sᴀʟғ1 · استثناها</b>
+        mode = {"off": "خاموش", "on": "روشن", "window": f"{item.get('start', '00:00')} تا {item.get('end', '23:59')}"}.get(str(item.get("mode")), "خاموش")
+        engine = {"all": "همه", "online": "آنلاین", "activity": "فعالیت"}.get(str(item.get("engine") or "all"), "همه")
+        lines.append(f"{item.get('date')} {engine} {mode}")
+    return capability_page(
+        "استثناهای حضور",
+        "برای روزهای خاص قانون جدا بگذارید.",
+        [("تعداد استثنا", len(cfg.get("exceptions") or []))],
+        "استثنا همیشه بر برنامه عادی اولویت دارد.",
+        [rich_button_row(rich_button("› افزودن استثنا", "prs_exception_add", "primary")),
+         rich_button_row(rich_button("› پاک‌سازی", "prs_exception_clear", "danger")),
+         rich_button_row(rich_button("› بروزرسانی", "prs_exception_refresh", "primary")),
+         rich_button_row(rich_button("‹ بازگشت", "presence", "primary"))],
+        extra=html.escape("\n".join(lines) if lines else "استثنایی ثبت نشده است."))
 
-<blockquote><b>قانون</b>
-استثناء همیشه بر برنامه عادی اولویت دارد.</blockquote>
-
-<blockquote><b>فهرست</b>
-{html.escape(chr(10).join(lines) if lines else "استثنایی ثبت نشده است.")}</blockquote>
-
-{rich_button_row(rich_button("› افزودن استثناء","prs_exception_add","primary"))}
-{rich_button_row(rich_button("› پاک‌سازی","prs_exception_clear","danger"))}
-{rich_button_row(rich_button("› بروزرسانی","prs_exception_refresh","primary"))}
-{rich_button_row(rich_button("‹ بازگشت","presence","primary"))}"""
 
 async def presence_targets_page(user_id):
-    cfg=await presence_get_settings(user_id)
-    blocks=[]
-    for i,t in enumerate((cfg.get("targets") or [])[:20]):
-        blocks.append(
-            f"<b>{i+1}. {html.escape(str(t.get('title') or t.get('peer')))}</b>\n"
-            f"وضعیت : {'فعال' if t.get('enabled',True) else 'خاموش'}\n"
-            f"{rich_button_row(rich_button('فعال' if t.get('enabled',True) else 'غیرفعال',f'prs_destination_toggle_{i}','success' if t.get('enabled',True) else 'danger'),rich_button('حذف','prs_destination_remove_'+str(i),'danger'))}"
-        )
-    listing=("\n\n".join(blocks) if blocks else "مقصدی ثبت نشده است.")
-    return f"""<b>Sᴀʟғ1 · مقصدهای فعالیت</b>
+    cfg = await presence_get_settings(user_id)
+    blocks = []
+    buttons = []
+    for i, t in enumerate((cfg.get("targets") or [])[:20]):
+        blocks.append(f"{i + 1}. {html.escape(str(t.get('title') or t.get('peer')))} {'روشن' if t.get('enabled', True) else 'خاموش'}")
+        buttons.append(rich_button_row(
+            rich_button("› روشن" if t.get("enabled", True) else "› خاموش", f"prs_destination_toggle_{i}", "success" if t.get("enabled", True) else "danger"),
+            rich_button("› حذف", f"prs_destination_remove_{i}", "danger")))
+    buttons.extend([
+        rich_button_row(rich_button("› افزودن مقصد", "prs_destination_add", "primary")),
+        rich_button_row(rich_button("› بروزرسانی", "prs_destinations_refresh", "primary")),
+        rich_button_row(rich_button("‹ بازگشت", "prs_activity", "primary")),
+    ])
+    return capability_page(
+        "مقصدهای فعالیت",
+        "فعالیت داخل این گفتگوها نشان داده می‌شود.",
+        [("تعداد مقصد", len(cfg.get("targets") or []))],
+        "هر مقصد را جدا روشن یا خاموش کنید.",
+        buttons, extra="\n".join(blocks) if blocks else "مقصدی ثبت نشده است.")
 
-<blockquote>{listing}</blockquote>
-
-{rich_button_row(rich_button("› افزودن مقصد","prs_destination_add","primary"))}
-{rich_button_row(rich_button("› بروزرسانی","prs_destinations_refresh","primary"))}
-{rich_button_row(rich_button("‹ بازگشت","prs_activity","primary"))}"""
 
 async def presence_scenarios_page(user_id):
-    cfg=await presence_get_settings(user_id)
-    blocks=[]
-    for i,s in enumerate((cfg.get("scenarios") or [])[:15]):
-        sid=str(s.get("id") or "")
-        active=sid==str(cfg.get("active_scenario") or "")
-        buttons=rich_button_row(
-            rich_button("› فعال" if active else "› فعال‌سازی",f"prs_scenario_apply_{i}","success" if active else "primary"),
-            *([rich_button("حذف",f"prs_scenario_delete_{i}","danger")] if sid.startswith("custom_") else [])
-        )
-        blocks.append(f"<b>{i+1}. {html.escape(str(s.get('name') or 'سناریو'))}</b> · {'فعال' if active else 'آماده'}\n{buttons}")
-    return f"""<b>Sᴀʟғ1 · سناریوها</b>
+    cfg = await presence_get_settings(user_id)
+    blocks = []
+    buttons = []
+    for i, sc in enumerate((cfg.get("scenarios") or [])[:15]):
+        sid = str(sc.get("id") or "")
+        active = sid == str(cfg.get("active_scenario") or "")
+        blocks.append(f"{i + 1}. {html.escape(str(sc.get('name') or 'سناریو'))} {'فعال' if active else 'آماده'}")
+        row = [rich_button("› فعال" if active else "› فعال‌سازی", f"prs_scenario_apply_{i}", "success" if active else "primary")]
+        if sid.startswith("custom_"):
+            row.append(rich_button("› حذف", f"prs_scenario_delete_{i}", "danger"))
+        buttons.append(rich_button_row(*row))
+    buttons.extend([
+        rich_button_row(rich_button("› ساخت سناریو", "prs_scenario_new", "primary")),
+        rich_button_row(rich_button("› بروزرسانی", "prs_scenarios_refresh", "primary")),
+        rich_button_row(rich_button("‹ بازگشت", "prs_activity", "primary")),
+    ])
+    return capability_page(
+        "سناریوهای حضور",
+        "ترتیب فعالیت داخل چت را انتخاب کنید.",
+        [("تعداد سناریو", len(cfg.get("scenarios") or []))],
+        "حالت پویا فعالیت قبلی را پشت سر هم تکرار نمی‌کند.",
+        buttons, extra="\n".join(blocks) if blocks else "سناریویی ثبت نشده است.")
 
-<blockquote>{chr(10).join(blocks) if blocks else "سناریویی ثبت نشده است."}</blockquote>
-
-<blockquote>حالت پویا Action قبلی را پشت‌سرهم تکرار نمی‌کند.</blockquote>
-
-{rich_button_row(rich_button("› ساخت سناریو","prs_scenario_new","primary"))}
-{rich_button_row(rich_button("› بروزرسانی","prs_scenarios_refresh","primary"))}
-{rich_button_row(rich_button("‹ بازگشت","prs_activity","primary"))}"""
 
 async def presence_profiles_page(user_id):
-    cfg=await presence_get_settings(user_id)
-    blocks=[]
-    for i,p in enumerate((cfg.get("profiles") or [])[:12]):
-        active=str(p.get("id"))==str(cfg.get("active_profile") or "")
-        blocks.append(
-            f"<b>{i+1}. {html.escape(str(p.get('name') or 'پروفایل'))}</b> · {'فعال' if active else 'ذخیره‌شده'}\n"
-            + rich_button_row(
-                rich_button("› فعال‌سازی",f"prs_profile_apply_{i}","success" if active else "primary"),
-                rich_button("حذف",f"prs_profile_delete_{i}","danger")
-            )
-        )
-    return f"""<b>Sᴀʟғ1 · پروفایل‌های حضور</b>
+    cfg = await presence_get_settings(user_id)
+    blocks = []
+    buttons = []
+    for i, pr in enumerate((cfg.get("profiles") or [])[:12]):
+        active = str(pr.get("id")) == str(cfg.get("active_profile") or "")
+        blocks.append(f"{i + 1}. {html.escape(str(pr.get('name') or 'پروفایل'))} {'فعال' if active else 'ذخیره‌شده'}")
+        buttons.append(rich_button_row(
+            rich_button("› فعال‌سازی", f"prs_profile_apply_{i}", "success" if active else "primary"),
+            rich_button("› حذف", f"prs_profile_delete_{i}", "danger")))
+    buttons.extend([
+        rich_button_row(rich_button("› ذخیره وضعیت فعلی", "prs_profile_save", "primary")),
+        rich_button_row(rich_button("› پاک‌سازی", "prs_profile_clear", "danger")),
+        rich_button_row(rich_button("› بروزرسانی", "prs_profiles_refresh", "primary")),
+        rich_button_row(rich_button("‹ بازگشت", "presence", "primary")),
+    ])
+    return capability_page(
+        "پروفایل‌های حضور",
+        "تنظیمات حضور را ذخیره و دوباره اجرا کنید.",
+        [("تعداد پروفایل", len(cfg.get("profiles") or []))],
+        "پروفایل وضعیت آنلاین و فعالیت و برنامه و مقصدها را نگه می‌دارد.",
+        buttons, extra="\n".join(blocks) if blocks else "پروفایلی ذخیره نشده است.")
 
-<blockquote>{chr(10).join(blocks) if blocks else "پروفایلی ذخیره نشده است."}</blockquote>
-
-<blockquote>پروفایل وضعیت آنلاین، فعالیت، Schedule، Exception، مقصدها و سناریو را نگهداری می‌کند.</blockquote>
-
-{rich_button_row(rich_button("› ذخیره وضعیت فعلی","prs_profile_save","primary"))}
-{rich_button_row(rich_button("› پاک‌سازی","prs_profile_clear","danger"))}
-{rich_button_row(rich_button("› بروزرسانی","prs_profiles_refresh","primary"))}
-{rich_button_row(rich_button("‹ بازگشت","presence","primary"))}"""
 
 async def presence_advanced_page(user_id):
-    cfg=await presence_get_settings(user_id)
-    return f"""<b>Sᴀʟғ1 · تنظیمات پیشرفته</b>
+    cfg = await presence_get_settings(user_id)
+    def state(key):
+        return "روشن" if cfg.get(key) else "خاموش"
+    buttons = [
+        rich_button_row(rich_button("› محافظ محدودیت", "prs_adv_rate", "success" if cfg.get("rate_limit_guard") else "danger")),
+        rich_button_row(rich_button("› تلاش دوباره", "prs_adv_retry", "success" if cfg.get("retry") else "danger")),
+        rich_button_row(rich_button("› ثبت گزارش", "prs_adv_log", "success" if cfg.get("logging") else "danger")),
+        rich_button_row(rich_button("› نگهبان اجرا", "prs_adv_watchdog", "success" if cfg.get("watchdog") else "danger")),
+        rich_button_row(rich_button("› وضعیت اجرا", "prs_stats", "primary")),
+        rich_button_row(rich_button("› بروزرسانی", "prs_advanced_refresh", "primary")),
+        rich_button_row(rich_button("‹ بازگشت", "presence", "primary")),
+    ]
+    return capability_page(
+        "تنظیمات پیشرفته حضور",
+        "حفاظت اجرای وضعیت حضور را تنظیم کنید.",
+        [("محافظ محدودیت", state("rate_limit_guard")),
+         ("تلاش دوباره", state("retry")),
+         ("ثبت گزارش", state("logging")),
+         ("نگهبان اجرا", state("watchdog")),
+         ("فاصله امن فعالیت", "حداقل 3 ثانیه"),
+         ("بررسی خودکار", "هر 4 ثانیه"),
+         ("مقصد هم‌زمان", int(cfg.get("max_targets_per_cycle") or 8))],
+        "هیچ پیام واقعی با فعالیت داخل چت ارسال نمی‌شود.",
+        buttons)
 
-<blockquote><b>حفاظت</b>
-Rate Limit : {"فعال" if cfg.get("rate_limit_guard") else "خاموش"}
-Retry : {"فعال" if cfg.get("retry") else "خاموش"}
-Logging : {"فعال" if cfg.get("logging") else "خاموش"}
-Watchdog : {"فعال" if cfg.get("watchdog") else "خاموش"}</blockquote>
-
-<blockquote><b>محدودیت داخلی</b>
-فاصله امن Action : حداقل ۳ ثانیه
-بررسی خودکار : هر ۴ ثانیه
-مقصدهای هم‌زمان : {int(cfg.get("max_targets_per_cycle") or 8)}
-هیچ پیام واقعی توسط Activity Engine ارسال نمی‌شود.</blockquote>
-
-{rich_button_row(rich_button("Rate Limit","prs_adv_rate","success" if cfg.get("rate_limit_guard") else "danger"))}
-{rich_button_row(rich_button("Retry","prs_adv_retry","success" if cfg.get("retry") else "danger"))}
-{rich_button_row(rich_button("Logging","prs_adv_log","success" if cfg.get("logging") else "danger"))}
-{rich_button_row(rich_button("Watchdog","prs_adv_watchdog","success" if cfg.get("watchdog") else "danger"))}
-{rich_button_row(rich_button("› وضعیت اجرا","prs_stats","primary"))}
-{rich_button_row(rich_button("› بروزرسانی","prs_advanced_refresh","primary"))}
-{rich_button_row(rich_button("‹ بازگشت","presence","primary"))}"""
 
 async def presence_stats_page(user_id):
-    cfg=await presence_get_settings(user_id)
-    r=presence_runtime_stats.setdefault(str(user_id),{})
-    hb=r.get("heartbeat_at")
-    hb_ok=bool(hb and (datetime.now(timezone.utc)-hb).total_seconds()<=12)
-    return f"""<b>Sᴀʟғ1 · سلامت وضعیت حضور</b>
-
-<blockquote><b>Runtime</b>
-آنلاین : {html.escape(str(r.get("online_state") or "offline"))}
-Activity : {html.escape(str(r.get("activity_state") or "idle"))}
-Action : {html.escape(str(r.get("active_action") or "—"))}
-مقصد : {html.escape(str(r.get("destination_peer") or "—"))}
-بررسی خودکار : {"سالم" if hb_ok else "—"}</blockquote>
-
-<blockquote><b>خطا</b>
-{html.escape(_presence_v2_error_text(str(r.get("last_error_code") or "")))}</blockquote>
-
-{rich_button_row(rich_button("› بروزرسانی","prs_stats_refresh","primary"))}
-{rich_button_row(rich_button("‹ بازگشت","presence","primary"))}"""
+    r = presence_runtime_stats.setdefault(str(user_id), {})
+    hb = r.get("heartbeat_at")
+    hb_ok = bool(hb and (datetime.now(timezone.utc) - hb).total_seconds() <= 12)
+    online = {"online": "آنلاین", "offline": "آفلاین"}.get(str(r.get("online_state") or "offline"), "در انتظار")
+    activity = {"idle": "بدون فعالیت", "running": "در حال اجرا"}.get(str(r.get("activity_state") or "idle"), "در حال اجرا")
+    return capability_page(
+        "وضعیت اجرای حضور",
+        "سلامت وضعیت حضور را اینجا ببینید.",
+        [("آنلاین بودن", online),
+         ("فعالیت داخل چت", activity),
+         ("فعالیت اکنون", html.escape(str(r.get("active_action") or "بدون فعالیت"))),
+         ("مقصد اکنون", html.escape(str(r.get("destination_peer") or "ندارد"))),
+         ("بررسی خودکار", "سالم" if hb_ok else "در انتظار"),
+         ("خطا", html.escape(_presence_v2_error_text(str(r.get("last_error_code") or ""))))],
+        "اگر خطایی باشد همین‌جا نوشته می‌شود.",
+        [rich_button_row(rich_button("› بروزرسانی", "prs_stats_refresh", "primary")),
+         rich_button_row(rich_button("‹ بازگشت", "presence", "primary"))])
 
 async def presence_profile_save(user_id,name):
     cfg=await presence_get_settings(user_id)
@@ -11510,7 +11479,7 @@ async def presence_add_exception(user_id,raw):
 
 async def presence_target_add(user_id,peer_ref):
     client=clients.get(str(user_id))
-    if not client or not client.is_connected(): raise ValueError("اکانت متصل نیست.")
+    if not client or not client.is_connected(): raise ValueError("حساب متصل نیست.")
     entity=await client.get_entity(str(peer_ref).strip())
     if getattr(entity,"bot",False): raise ValueError("مقصد ربات پشتیبانی نمی‌شود.")
     class_name=entity.__class__.__name__
@@ -11564,68 +11533,77 @@ def _presence_v2_weekday_order():
     return [5, 6, 0, 1, 2, 3, 4]
 
 
+
 def presence_wizard_days_page(selected_days):
     selected = {int(d) for d in (selected_days or []) if str(d).isdigit() and int(d) in range(7)}
     buttons = [
         rich_button(
-            PRESENCE_V2_DAYS[day] + (" · انتخاب‌شده" if day in selected else ""),
+            PRESENCE_V2_DAYS[day] + (" انتخاب‌شده" if day in selected else ""),
             f"prs_wiz_day_{day}",
             "success" if day in selected else None,
         )
         for day in _presence_v2_weekday_order()
     ]
     rows = [rich_button_row(*buttons[i:i + 2]) for i in range(0, len(buttons), 2)]
-    return f"""<b>Sᴀʟғ1 · برنامه هفتگی حضور</b>
-
-<blockquote><b>مرحله ۱ از ۴ · انتخاب روزها</b>
-روزهایی را انتخاب کنید که اکانت باید آنلاین بماند.
-روزهای انتخاب‌شده : <b>{len(selected)} از ۷</b></blockquote>
-
-{chr(10).join(rows)}
-{rich_button_row(rich_button("› انتخاب همه روزها", "prs_wiz_all", "success" if len(selected) == 7 else None))}
-{rich_button_row(rich_button("› ادامه", "prs_wiz_continue", "success"))}
-{rich_button_row(rich_button("‹ بازگشت", "prs_wiz_cancel", "primary"))}"""
+    rows.extend([
+        rich_button_row(rich_button("› انتخاب همه روزها", "prs_wiz_all", "success" if len(selected) == 7 else None)),
+        rich_button_row(rich_button("› ادامه", "prs_wiz_continue", "success")),
+        rich_button_row(rich_button("‹ بازگشت", "prs_wiz_cancel", "primary")),
+    ])
+    return capability_page(
+        "برنامه هفتگی حضور",
+        "روزهای آنلاین بودن را انتخاب کنید.",
+        [("مرحله", "1 از 4"), ("روزهای انتخاب‌شده", f"{len(selected)} از 7")],
+        "روزهایی را انتخاب کنید که حساب باید آنلاین بماند.",
+        rows)
 
 
 def presence_wizard_time_page(stage, start_time="", error=""):
     if stage == "presence_wizard_start":
-        heading, instruction, progress, back = "ساعت شروع", "ساعت شروع بازه آنلاین‌بودن را وارد کنید.", "مرحله ۲ از ۴", "prs_wiz_edit_days"
+        heading = "ساعت شروع"
+        instruction = "ساعت شروع آنلاین بودن را وارد کنید."
+        progress = "2 از 4"
+        back = "prs_wiz_edit_days"
     else:
-        heading, instruction, progress, back = "ساعت پایان", "ساعت پایان را وارد کنید؛ پایان می‌تواند در روز بعد باشد.", "مرحله ۳ از ۴", "prs_wiz_back_start"
-    start_line = f"\nشروع انتخاب‌شده : <code>{html.escape(start_time)}</code>" if start_time else ""
-    error_line = f"\n\n<blockquote>{html.escape(error)}</blockquote>" if error else ""
-    return f"""<b>Sᴀʟғ1 · برنامه هفتگی حضور</b>
-
-<blockquote><b>{progress} · {heading}</b>
-{instruction}
-فرمت ۲۴ ساعته : <code>HH:MM</code>
-نمونه : <code>06:00</code>{start_line}{error_line}</blockquote>
-
-{rich_button_row(rich_button("‹ بازگشت", back, "primary"), rich_button("› لغو", "prs_wiz_cancel", "danger"))}"""
+        heading = "ساعت پایان"
+        instruction = "ساعت پایان را وارد کنید. پایان می‌تواند در روز بعد باشد."
+        progress = "3 از 4"
+        back = "prs_wiz_back_start"
+    rows = [("مرحله", progress), ("بخش", heading), ("نمونه", "<code>06:00</code>")]
+    if start_time:
+        rows.append(("ساعت شروع", f"<code>{html.escape(start_time)}</code>"))
+    guide = instruction + " ساعت را با قالب 24 ساعته بنویسید."
+    if error:
+        guide += " " + html.escape(error)
+    return capability_page(
+        "برنامه هفتگی حضور", instruction, rows, guide,
+        [rich_button_row(rich_button("‹ بازگشت", back, "primary"),
+                         rich_button("› لغو", "prs_wiz_cancel", "danger"))])
 
 
 def presence_wizard_confirm_page(days, start_time, end_time, timezone_name):
     selected = {int(d) for d in (days or [])}
-    names = "، ".join(PRESENCE_V2_DAYS[d] for d in _presence_v2_weekday_order() if d in selected)
+    names = " و ".join(PRESENCE_V2_DAYS[d] for d in _presence_v2_weekday_order() if d in selected)
     start_m = int(start_time[:2]) * 60 + int(start_time[3:])
     end_m = int(end_time[:2]) * 60 + int(end_time[3:])
     duration = (end_m - start_m) % 1440
     hours, minutes = divmod(duration, 60)
     duration_text = f"{hours} ساعت" + (f" و {minutes} دقیقه" if minutes else "")
     end_note = "روز بعد" if end_m < start_m else "همان روز"
-    return f"""<b>Sᴀʟғ1 · تأیید برنامه حضور</b>
-
-<blockquote><b>مرحله ۴ از ۴ · بررسی نهایی</b>
-روزها : <b>{html.escape(names)}</b>
-ساعت شروع : <code>{start_time}</code>
-ساعت پایان : <code>{end_time}</code>
-پایان بازه : {end_note}
-مدت بازه : <b>{duration_text}</b>
-منطقه زمانی : <code>{html.escape(str(timezone_name))}</code></blockquote>
-
-{rich_button_row(rich_button("‹ بازگشت", "prs_wiz_back_end", "primary"), rich_button("› ثبت برنامه", "prs_wiz_confirm", "success"))}
-{rich_button_row(rich_button("› لغو", "prs_wiz_cancel", "danger"))}"""
-
+    return capability_page(
+        "تأیید برنامه حضور",
+        "برنامه را بررسی و ثبت کنید.",
+        [("مرحله", "4 از 4"),
+         ("روزها", html.escape(names)),
+         ("ساعت شروع", f"<code>{start_time}</code>"),
+         ("ساعت پایان", f"<code>{end_time}</code>"),
+         ("پایان بازه", end_note),
+         ("مدت بازه", duration_text),
+         ("منطقه زمانی", f"<code>{html.escape(str(timezone_name))}</code>")],
+        "اگر ساعت‌ها درست است ثبت برنامه را بزنید.",
+        [rich_button_row(rich_button("‹ بازگشت", "prs_wiz_back_end", "primary"),
+                         rich_button("› ثبت برنامه", "prs_wiz_confirm", "success")),
+         rich_button_row(rich_button("› لغو", "prs_wiz_cancel", "danger"))])
 
 async def _presence_wizard_edit(user_id, text, fallback_chat_id=None):
     state = bot_states.get(int(user_id))
@@ -11802,31 +11780,32 @@ async def presence_page(user_id):
     always_style = "success" if enabled and mode in {"always", "manual"} else "primary"
     schedule_style = "success" if enabled and mode == "schedule" else "primary"
 
-    return f"""<b>Sᴀʟғ1 · وضعیت حضور</b>
-
-حساب تلگرام : {"متصل" if connected else "متصل نیست"}
-سلف : {"روشن" if salf_enabled else "خاموش"}
-آنلاین بودن : {"روشن" if enabled else "خاموش"}
-وضعیت اکنون : {html.escape(live_text)}
-حالت اجرا : {html.escape(mode_text)}
-منطقه زمانی : {html.escape(str(config.get("timezone") or "UTC"))}
-برنامه هفتگی : {html.escape(windows)}
-فعالیت جاری : {html.escape(str(action.get("label") or "بدون فعالیت")) if action else "بدون فعالیت"}
-
-[[RICH_DIVIDER]]
-
-<blockquote>حالت اجرا را انتخاب کنید. همیشه آنلاین حساب شما را آنلاین نگه می‌دارد. برنامه هفتگی فقط در ساعت‌های انتخاب شده آنلاین می‌کند.</blockquote>
-
-[[RICH_DIVIDER]]
-
-{rich_button_row(rich_button("› همیشه آنلاین", "prs_online_always", always_style))}
-{rich_button_row(rich_button("› تنظیم برنامه هفتگی", "prs_online_schedule", schedule_style))}
-{stop_button}
-{rich_button_row(rich_button("› فعالیت داخل چت", "prs_activity"), rich_button("› برنامه و استثناها", "prs_schedule"))}
-{rich_button_row(rich_button("› مقصدها", "prs_destinations"), rich_button("› پروفایل‌ها", "prs_profiles"))}
-{rich_button_row(rich_button("› منطقه زمانی", "prs_timezone"), rich_button("› تنظیمات پیشرفته", "prs_advanced"))}
-{rich_button_row(rich_button("› بروزرسانی", "prs_refresh"))}
-{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"), rich_button("› بستن پنل", "panel_close", "primary"))}"""
+    buttons = [
+        rich_button_row(rich_button("› همیشه آنلاین", "prs_online_always", always_style)),
+        rich_button_row(rich_button("› تنظیم برنامه هفتگی", "prs_online_schedule", schedule_style)),
+    ]
+    if stop_button:
+        buttons.append(stop_button)
+    buttons.extend([
+        rich_button_row(rich_button("› فعالیت داخل چت", "prs_activity"), rich_button("› برنامه و استثناها", "prs_schedule")),
+        rich_button_row(rich_button("› مقصدها", "prs_destinations"), rich_button("› پروفایل‌ها", "prs_profiles")),
+        rich_button_row(rich_button("› منطقه زمانی", "prs_timezone"), rich_button("› تنظیمات پیشرفته", "prs_advanced")),
+        rich_button_row(rich_button("› بروزرسانی", "prs_refresh")),
+        rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"), rich_button("› بستن پنل", "panel_close", "primary")),
+    ])
+    return capability_page(
+        "وضعیت حضور",
+        "حساب شما را آنلاین نگه می‌دارد.",
+        [("حساب تلگرام", "متصل" if connected else "متصل نیست"),
+         ("سلف", "روشن" if salf_enabled else "خاموش"),
+         ("آنلاین بودن", "روشن" if enabled else "خاموش"),
+         ("وضعیت اکنون", html.escape(live_text)),
+         ("حالت اجرا", html.escape(mode_text)),
+         ("منطقه زمانی", html.escape(str(config.get("timezone") or "UTC"))),
+         ("برنامه هفتگی", html.escape(windows)),
+         ("فعالیت جاری", html.escape(str(action.get("label") or "بدون فعالیت")) if action else "بدون فعالیت")],
+        "حالت اجرا را انتخاب کنید. همیشه آنلاین حساب را آنلاین نگه می‌دارد. برنامه هفتگی فقط در ساعت‌های انتخاب شده آنلاین می‌کند.",
+        buttons)
 
 
 async def salf_settings_text(user_id: int):
@@ -11842,6 +11821,10 @@ async def salf_settings_text(user_id: int):
         presence_config.get("online_enabled") or presence_config.get("typing_enabled")
     )
     return f"""<b>Sᴀʟғ1 · تنظیمات سلف</b>
+
+قابلیت‌های سلف داخل همین بخش است.
+
+[[RICH_DIVIDER]]
 
 حساب تلگرام : {"متصل" if connected else "متصل نیست"}
 سلف : {"روشن" if enabled else "خاموش"}
@@ -11866,40 +11849,37 @@ def salf_settings_markup():
 
 
 
+
 async def auto_reply_groups_view(user_id: int):
     client = clients.get(str(user_id))
+    back = [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))]
     if client is None or not client.is_connected():
-        return """<b>Sᴀʟғ1 · پاسخ‌گوی خودکار</b>
-
-<blockquote>برای انتخاب گروه، ابتدا اکانت تلگرام را متصل کنید.</blockquote>
-
-""" + rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))
+        return capability_page("پاسخ خودکار گروه", "به عبارت‌های انتخاب شده در گروه پاسخ می‌دهد.",
+            [("حساب تلگرام", "متصل نیست")],
+            "برای انتخاب گروه اول حساب تلگرام را متصل کنید.", back)
     groups = []
     try:
         async for dialog in client.iter_dialogs(limit=100):
             if not getattr(dialog, "is_group", False):
                 continue
-            group_id = int(dialog.id)
-            title = str(getattr(dialog, "name", "") or group_id).strip()[:48]
-            groups.append((group_id, title))
+            groups.append((int(dialog.id), str(getattr(dialog, "name", "") or dialog.id).strip()[:48]))
     except Exception as exc:
         print(f"Auto-reply group listing failed for {customer_key(str(user_id))}: {type(exc).__name__}")
-        return """<b>Sᴀʟғ1 · انتخاب گروه</b>
-
-<blockquote>فهرست گروه‌ها در دسترس نیست. اتصال اکانت را بررسی و دوباره تلاش کنید.</blockquote>
-
-""" + rich_button_row(rich_button("› تلاش دوباره", "ar_groups", "success"), rich_button("‹ بازگشت", "self_features", "primary"))
+        return capability_page("انتخاب گروه", "گروه پاسخ خودکار را انتخاب کنید.",
+            [("فهرست گروه‌ها", "در دسترس نیست")],
+            "اتصال حساب را بررسی کنید و دوباره تلاش کنید.",
+            [rich_button_row(rich_button("› تلاش دوباره", "ar_groups", "success"),
+                             rich_button("‹ بازگشت", "self_features", "primary"))])
     if not groups:
-        return """<b>Sᴀʟғ1 · انتخاب گروه</b>
-
-هیچ گروهی در فهرست گفت‌وگوهای اکانت پیدا نشد.
-
-""" + rich_button_row(rich_button("› تازه‌سازی", "ar_groups", "success"), rich_button("‹ بازگشت", "self_features", "primary"))
-    rows = []
-    for group_id, title in groups[:20]:
-        rows.append(rich_button_row(rich_button("› " + title, f"ar_group:{group_id}")))
+        return capability_page("انتخاب گروه", "گروه پاسخ خودکار را انتخاب کنید.",
+            [("تعداد گروه", 0)], "گروهی در گفتگوهای حساب پیدا نشد.",
+            [rich_button_row(rich_button("› تازه‌سازی", "ar_groups", "success"),
+                             rich_button("‹ بازگشت", "self_features", "primary"))])
+    rows = [rich_button_row(rich_button("› " + title, f"ar_group:{group_id}"))
+            for group_id, title in groups[:20]]
     rows.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
-    return "<b>Sᴀʟғ1 · انتخاب گروه</b>\n\nگروهی را انتخاب کنید تا قوانین پاسخ‌گویی همان گروه را مدیریت کنید.\n\n" + "\n".join(rows)
+    return capability_page("انتخاب گروه", "قانون‌های پاسخ هر گروه جدا تنظیم می‌شود.",
+        [("تعداد گروه", len(groups))], "گروه مورد نظر را انتخاب کنید.", rows)
 
 
 async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
@@ -11912,46 +11892,39 @@ async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
         except Exception:
             pass
     rules = await list_auto_reply_rules(db_pool, int(user_id), int(chat_id)) if db_pool is not None else []
-    lines = [
-        "<b>Sᴀʟғ1 · پاسخ‌گوی خودکار</b>",
-        "",
-        f"گروه : <b>{html.escape(title)}</b>",
-        f"شناسه : <code>{int(chat_id)}</code>",
-        f"قوانین ثبت‌شده : <b>{len(rules)}</b>",
-        "",
-    ]
-    if note:
-        lines.extend([f"<blockquote>{html.escape(note)}</blockquote>", ""])
-    if not rules:
-        lines.append("هنوز قانونی برای این گروه ثبت نشده است.")
+    extra_lines = []
     buttons = []
+    if not rules:
+        extra_lines.append("هنوز قانونی برای این گروه ثبت نشده است.")
     for rule in rules:
-        status = "فعال" if rule["enabled"] else "غیرفعال"
+        status = "روشن" if rule["enabled"] else "خاموش"
         mode = "عبارت دقیق" if rule["match_mode"] == "exact" else "شامل عبارت"
-        lines.extend([
-            f"<b>قانون {int(rule['id'])} · {status}</b>",
-            f"عبارت : <code>{html.escape(str(rule['trigger_text']))}</code>",
-            f"نوع تشخیص : {mode}",
-            f"پاسخ : {html.escape(str(rule['response_text'])[:220])}",
-            f"محدودیت : روزی یک پاسخ برای هر کاربر (از ساعت ۰۶:۰۰ ایران)",
+        extra_lines.extend([
+            f"قانون {int(rule['id'])} {status}",
+            f"عبارت {html.escape(str(rule['trigger_text']))}",
+            f"نوع تشخیص {mode}",
+            f"پاسخ {html.escape(str(rule['response_text'])[:220])}",
+            "محدودیت روزی یک پاسخ برای هر کاربر",
             "",
         ])
-        toggle_label = "› غیرفعال‌سازی" if rule["enabled"] else "› فعال‌سازی"
-        toggle_style = "danger" if rule["enabled"] else "success"
         buttons.append(rich_button_row(
             rich_button("› ویرایش", f"ar_edit:{int(chat_id)}:{int(rule['id'])}"),
-            rich_button(toggle_label, f"ar_toggle:{int(chat_id)}:{int(rule['id'])}", toggle_style),
-            rich_button("› حذف", f"ar_delete:{int(chat_id)}:{int(rule['id'])}", "danger"),
-        ))
+            rich_button("› خاموش کردن" if rule["enabled"] else "› روشن کردن",
+                        f"ar_toggle:{int(chat_id)}:{int(rule['id'])}",
+                        "danger" if rule["enabled"] else "success"),
+            rich_button("› حذف", f"ar_delete:{int(chat_id)}:{int(rule['id'])}", "danger")))
     buttons.insert(0, rich_button_row(rich_button("› افزودن قانون", f"ar_add:{int(chat_id)}", "success")))
     buttons.append(rich_button_row(
         rich_button("‹ بازگشت به گروه‌ها", "ar_groups", "primary"),
-        rich_button("‹ بازگشت", "self_features", "primary"),
-    ))
-    return "\n".join(lines) + "\n" + "\n".join(buttons)
-
-
-
+        rich_button("‹ بازگشت", "self_features", "primary")))
+    guide = "قانون تازه اضافه کنید یا قانون‌های این گروه را ویرایش کنید."
+    if note:
+        guide += " " + html.escape(note)
+    return capability_page(
+        "پاسخ خودکار گروه", "به عبارت‌های انتخاب شده در این گروه پاسخ می‌دهد.",
+        [("گروه", html.escape(title)), ("شناسه گروه", int(chat_id)),
+         ("قانون‌های ثبت‌شده", len(rules))],
+        guide, buttons, extra=chr(10).join(extra_lines).strip())
 
 def member_automation_is_group(entity) -> bool:
     if entity is None or bool(getattr(entity, "broadcast", False)):
@@ -11966,7 +11939,7 @@ def member_automation_is_group(entity) -> bool:
 async def member_automation_resolve_group(user_id: int, chat_id: int):
     client = clients.get(str(user_id))
     if client is None or not client.is_connected():
-        raise RuntimeError("ابتدا اکانت تلگرام را متصل کنید.")
+        raise RuntimeError("ابتدا حساب تلگرام را متصل کنید.")
     entity = await client.get_entity(int(chat_id))
     if not member_automation_is_group(entity):
         raise ValueError("این مقصد یک گروه خصوصی یا عمومی معتبر نیست.")
@@ -11978,69 +11951,42 @@ async def member_automation_resolve_group(user_id: int, chat_id: int):
     return client, entity, title
 
 
+
 async def member_automation_groups_view(user_id: int, page: int = 0):
     client = clients.get(str(user_id))
+    back = [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))]
     if client is None or not client.is_connected():
-        return (
-            "<b>Sᴀʟғ1 · خوشامدگویی و تعامل اعضا</b>\n\n"
-            "<blockquote>برای انتخاب گروه، ابتدا اکانت تلگرام را متصل کنید.</blockquote>\n\n"
-            + rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))
-        )
-
+        return capability_page("خوشامدگویی گروه", "به عضو تازه گروه خوشامد می‌گوید.",
+            [("حساب تلگرام", "متصل نیست")],
+            "برای انتخاب گروه اول حساب تلگرام را متصل کنید.", back)
     groups = []
     try:
         async for dialog in client.iter_dialogs():
             entity = getattr(dialog, "entity", None)
-            if not (
-                getattr(dialog, "is_group", False)
-                or getattr(entity, "megagroup", False)
-                or getattr(entity, "gigagroup", False)
-            ):
+            if not (getattr(dialog, "is_group", False) or getattr(entity, "megagroup", False)
+                    or getattr(entity, "gigagroup", False)):
                 continue
             if not member_automation_is_group(entity):
                 continue
-            group_id = int(dialog.id)
-            title = str(getattr(dialog, "name", "") or group_id).strip()[:52]
-            groups.append((group_id, title))
+            groups.append((int(dialog.id), str(getattr(dialog, "name", "") or dialog.id).strip()[:52]))
     except Exception as exc:
-        print(
-            f"Member automation group listing failed for {customer_key(str(user_id))}: "
-            f"{type(exc).__name__}"
-        )
-        return (
-            "<b>Sᴀʟғ1 · انتخاب گروه</b>\n\n"
-            "<blockquote>فهرست گروه‌ها در دسترس نیست. اتصال اکانت را بررسی و دوباره تلاش کنید.</blockquote>\n\n"
-            + rich_button_row(
-                rich_button("› تلاش دوباره", "ma_groups:0", "success"),
-                rich_button("‹ بازگشت", "self_features", "primary"),
-            )
-        )
-
+        print(f"Member automation group listing failed for {customer_key(str(user_id))}: {type(exc).__name__}")
+        return capability_page("انتخاب گروه", "گروه خوشامدگویی را انتخاب کنید.",
+            [("فهرست گروه‌ها", "در دسترس نیست")],
+            "اتصال حساب را بررسی کنید و دوباره تلاش کنید.",
+            [rich_button_row(rich_button("› تلاش دوباره", "ma_groups:0", "success"),
+                             rich_button("‹ بازگشت", "self_features", "primary"))])
     if not groups:
-        return (
-            "<b>Sᴀʟғ1 · انتخاب گروه</b>\n\n"
-            "در فهرست گفت‌وگوهای اکانت، گروه خصوصی یا عمومی پیدا نشد.\n\n"
-            + rich_button_row(
-                rich_button("› تازه‌سازی", "ma_groups:0", "success"),
-                rich_button("‹ بازگشت", "self_features", "primary"),
-            )
-        )
-
+        return capability_page("انتخاب گروه", "گروه خوشامدگویی را انتخاب کنید.",
+            [("تعداد گروه", 0)], "گروهی در گفتگوهای حساب پیدا نشد.",
+            [rich_button_row(rich_button("› تازه‌سازی", "ma_groups:0", "success"),
+                             rich_button("‹ بازگشت", "self_features", "primary"))])
     page_size = 8
     max_page = max(0, (len(groups) - 1) // page_size)
     page = max(0, min(int(page), max_page))
     start = page * page_size
-    rows = [
-        "<b>Sᴀʟғ1 · انتخاب گروه</b>",
-        "",
-        f"صفحه {page + 1} از {max_page + 1}",
-        "گروه خصوصی یا عمومی موردنظر را انتخاب کنید. تنظیمات هر گروه مستقل ذخیره می‌شود.",
-        "",
-    ]
-    buttons = [
-        rich_button_row(rich_button("› " + title, f"ma_group:{group_id}"))
-        for group_id, title in groups[start:start + page_size]
-    ]
+    buttons = [rich_button_row(rich_button("› " + title, f"ma_group:{group_id}"))
+               for group_id, title in groups[start:start + page_size]]
     navigation = []
     if page > 0:
         navigation.append(rich_button("‹ صفحه قبل", f"ma_groups:{page - 1}", "primary"))
@@ -12049,7 +11995,9 @@ async def member_automation_groups_view(user_id: int, page: int = 0):
     if navigation:
         buttons.append(rich_button_row(*navigation))
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
-    return "\n".join(rows) + "\n" + "\n".join(buttons)
+    return capability_page("انتخاب گروه", "تنظیمات هر گروه جدا ذخیره می‌شود.",
+        [("صفحه", f"{page + 1} از {max_page + 1}"), ("تعداد گروه", len(groups))],
+        "گروه مورد نظر را انتخاب کنید.", buttons)
 
 
 async def member_automation_group_view(user_id: int, chat_id: int, note: str = ""):
@@ -12057,15 +12005,10 @@ async def member_automation_group_view(user_id: int, chat_id: int, note: str = "
         _client, _entity, title = await member_automation_resolve_group(user_id, chat_id)
         settings = await get_member_automation_settings(db_pool, user_id, chat_id)
     except Exception as exc:
-        return (
-            "<b>Sᴀʟғ1 · تنظیمات خوشامدگویی</b>\n\n"
-            f"<blockquote>{html.escape(str(exc))}</blockquote>\n\n"
-            + rich_button_row(
-                rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"),
-                rich_button("‹ بازگشت", "self_features", "primary"),
-            )
-        )
-
+        return capability_page("خوشامدگویی گروه", "به عضو تازه گروه خوشامد می‌گوید.",
+            [("وضعیت", "در دسترس نیست")], html.escape(str(exc)),
+            [rich_button_row(rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"),
+                             rich_button("‹ بازگشت", "self_features", "primary"))])
     enabled = bool(settings.get("enabled"))
     welcome_enabled = bool(settings.get("welcome_enabled"))
     pin_enabled = bool(settings.get("pin_enabled"))
@@ -12074,54 +12017,44 @@ async def member_automation_group_view(user_id: int, chat_id: int, note: str = "
     except Exception:
         pinned_settings = {}
     pinned_ready = pinned_tag_is_configured(pinned_settings)
-    lines = [
-        "<b>Sᴀʟғ1 · خوشامدگویی و تعامل اعضا</b>",
+    extra = chr(10).join([
+        "متن خوشامدگویی",
+        html.escape(str(settings.get("welcome_text") or "تنظیم نشده است")[:260]),
         "",
-        f"گروه : <b>{html.escape(title)}</b>",
-        f"شناسه : <code>{int(chat_id)}</code>",
-        f"وضعیت کلی : <b>{'فعال' if enabled else 'خاموش'}</b>",
-        f"خوشامدگویی : <b>{'فعال' if welcome_enabled else 'خاموش'}</b>",
-        f"یادآوری روی پین : <b>{'فعال' if pin_enabled else 'خاموش'}</b>",
-        f"تگ پیام پین‌شده : <b>{'آماده' if pinned_ready else 'تنظیم نشده'}</b>",
-        "",
-    ]
-    if note:
-        lines.extend([f"<blockquote>{html.escape(note)}</blockquote>", ""])
-    lines.extend([
-        "<b>متن خوشامدگویی</b>",
-        f"<code>{html.escape(str(settings.get('welcome_text') or '')[:260])}</code>",
-        "",
-        "<b>متن یادآوری چالش</b>",
-        f"<code>{html.escape(str(settings.get('pin_text') or '')[:260])}</code>",
-        "",
-        "متغیر اجباری تگ : <code>{mention}</code>",
-        "اگر این متغیر را ننویسید، تگ قابل کلیک به انتهای پیام افزوده می‌شود.",
-        "یادآوری چالش به پیام پین‌شده فعلی گروه پاسخ داده می‌شود؛ پیام پین‌شده ویرایش نمی‌شود.",
+        "متن یادآوری پیام پین‌شده",
+        html.escape(str(settings.get("pin_text") or "تنظیم نشده است")[:260]),
     ])
-    master_label = "› غیرفعال‌سازی کلی" if enabled else "› فعال‌سازی کلی"
-    master_style = "danger" if enabled else "success"
-    welcome_label = "› خوشامدگویی: فعال" if welcome_enabled else "› خوشامدگویی: خاموش"
-    pin_label = "› یادآوری پین: فعال" if pin_enabled else "› یادآوری پین: خاموش"
+    guide = "متن خوشامدگویی و یادآوری پیام پین‌شده را اینجا تنظیم کنید."
+    if note:
+        guide += " " + html.escape(note)
     buttons = [
-        rich_button_row(rich_button(master_label, f"ma_toggle:{int(chat_id)}", master_style)),
+        rich_button_row(rich_button("› خاموش کردن همه" if enabled else "› روشن کردن همه",
+                                    f"ma_toggle:{int(chat_id)}",
+                                    "danger" if enabled else "success")),
         rich_button_row(
-            rich_button(welcome_label, f"ma_welcome_toggle:{int(chat_id)}", "success" if welcome_enabled else "danger"),
-            rich_button(pin_label, f"ma_pin_toggle:{int(chat_id)}", "success" if pin_enabled else "danger"),
-        ),
+            rich_button("› خوشامدگویی روشن" if welcome_enabled else "› خوشامدگویی خاموش",
+                        f"ma_welcome_toggle:{int(chat_id)}",
+                        "success" if welcome_enabled else "danger"),
+            rich_button("› یادآوری پین روشن" if pin_enabled else "› یادآوری پین خاموش",
+                        f"ma_pin_toggle:{int(chat_id)}",
+                        "success" if pin_enabled else "danger")),
         rich_button_row(
             rich_button("› تنظیم متن خوشامدگویی", f"ma_edit_welcome:{int(chat_id)}"),
-            rich_button("› تنظیم متن یادآوری", f"ma_edit_pin:{int(chat_id)}"),
-        ),
-        rich_button_row(
-            rich_button("› تگ پیام پین‌شده", f"ma_pin_tag:{int(chat_id)}", "success" if pinned_ready else None),
-        ),
+            rich_button("› تنظیم متن یادآوری", f"ma_edit_pin:{int(chat_id)}")),
+        rich_button_row(rich_button("› تگ پیام پین‌شده", f"ma_pin_tag:{int(chat_id)}",
+                                    "success" if pinned_ready else None)),
         rich_button_row(
             rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"),
-            rich_button("‹ بازگشت", "self_features", "primary"),
-        ),
+            rich_button("‹ بازگشت", "self_features", "primary")),
     ]
-    return "\n".join(lines) + "\n" + "\n".join(buttons)
-
+    return capability_page(
+        "خوشامدگویی گروه", "به عضو تازه این گروه خوشامد می‌گوید.",
+        [("گروه", html.escape(title)), ("شناسه گروه", int(chat_id)),
+         ("وضعیت کلی", "روشن" if enabled else "خاموش"),
+         ("خوشامدگویی", "روشن" if welcome_enabled else "خاموش"),
+         ("یادآوری پیام پین‌شده", "روشن" if pin_enabled else "خاموش"),
+         ("تگ پیام پین‌شده", "آماده" if pinned_ready else "تنظیم نشده است")],
+        guide, buttons, extra=extra)
 
 async def find_member_automation_pinned_message(client, entity):
     from telethon.tl.types import InputMessagesFilterPinned
@@ -12172,137 +12105,92 @@ def _pinned_tag_time_text(value) -> str:
         return "—"
 
 
+
 async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
     try:
-        _client, _entity, title = await member_automation_resolve_group(
-            user_id, chat_id)
+        _client, _entity, title = await member_automation_resolve_group(user_id, chat_id)
         settings = await get_pinned_tag_settings(db_pool, user_id, chat_id)
         pending = await pinned_tag_pending_counts(
-            db_pool, user_id, chat_id,
-            int(settings.get("target_message_id") or 0))
+            db_pool, user_id, chat_id, int(settings.get("target_message_id") or 0))
     except Exception as exc:
-        return (
-            "<b>Sᴀʟғ1 · تگ پیام پین‌شده</b>\n\n"
-            f"<blockquote>{html.escape(str(exc))}</blockquote>\n\n"
-            + rich_button_row(
-                rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"))
-        )
+        return capability_page("تگ پیام پین‌شده", "اعضا را روی پیام پین‌شده منشن می‌کند.",
+            [("وضعیت", "در دسترس نیست")], html.escape(str(exc)),
+            [rich_button_row(rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"))])
     ready = pinned_tag_is_configured(settings)
     status = str(settings.get("campaign_status") or CAMPAIGN_OFF)
     running = status in {CAMPAIGN_RUNNING, CAMPAIGN_WAITING_ONLINE}
-    lines = [
-        "<b>Sᴀʟғ1 · تگ پیام پین‌شده</b>",
-        "",
-        f"گروه : <b>{html.escape(title)}</b>",
-        f"وضعیت تنظیم : <b>{'آماده' if ready else 'ناقص'}</b>",
-        f"تگ {int(settings.get('target_count') or 50)} نفر آنلاین : "
-        f"<b>{_pinned_tag_status_text(settings)}</b>",
-        f"پیشرفت : <b>{int(settings.get('tagged_count') or 0)} از "
-        f"{int(settings.get('target_count') or 50)}</b>",
-        f"تازه‌واردها : <b>"
-        f"{'همیشه فعال' if settings.get('new_joiner_enabled') else 'خاموش'}"
-        f"</b>",
-        f"فاصله هر تگ : <b>"
-        f"{_pinned_tag_interval_text(settings.get('interval_seconds'))}</b>",
-        f"در صف : <b>{pending['campaign'] + pending['new_joiner']}</b>",
-        f"تگ بعدی : <b>{_pinned_tag_time_text(settings.get('next_attempt_at'))}</b>",
-        "",
-    ]
-    if note:
-        lines.extend([f"<blockquote>{html.escape(note)}</blockquote>", ""])
+    count = int(settings.get("target_count") or 50)
+    guide = "هر منشن روی همان پیام پین‌شده پاسخ داده می‌شود. فقط عضو آنلاین یا فعال در 5 دقیقه اخیر انتخاب می‌شود. روی همین پیام کسی دوبار منشن نمی‌شود. فاصله کمتر از 2 دقیقه قبول نمی‌شود."
     if not ready:
-        lines.extend([
-            "برای شروع، اول لینک پیام پین‌شده و متن تگ را تنظیم کنید.",
-            "تا وقتی هر دو تنظیم نشده‌اند هیچ تگی ارسال نمی‌شود.",
-            "",
-        ])
-    lines.extend([
-        "<b>لینک پیام پین‌شده</b>",
-        f"<code>{html.escape(str(settings.get('link') or 'تنظیم نشده'))}</code>",
+        guide = "اول لینک پیام پین‌شده و متن منشن را تنظیم کنید. تا وقتی هر دو آماده نباشد منشنی ارسال نمی‌شود."
+    if note:
+        guide += " " + html.escape(note)
+    extra = chr(10).join([
+        "لینک پیام پین‌شده",
+        html.escape(str(settings.get("link") or "تنظیم نشده است")),
         "",
-        "<b>متن تگ</b>",
-        f"<code>{html.escape(str(settings.get('tag_text') or 'تنظیم نشده')[:260])}</code>",
-        "",
-        "هر تگ به صورت ریپلای روی همان پیام پین‌شده ارسال می‌شود.",
-        "در کمپین فقط عضو آنلاین یا عضوی که در 5 دقیقه اخیر در گروه فعال بوده انتخاب می‌شود؛ عضو خوابیده و آفلاین تگ نمی‌شود.",
-        "روی همین پیام پین‌شده کسی دوبار تگ نمی‌شود. اگر لینک پیام پین‌شده جدید بگذارید، اعضایی که روی پین قبلی تگ شده‌اند برای پین جدید دوباره قابل تگ‌اند.",
-        "تازه‌واردها جدا از تعداد کمپین‌اند و تا وقتی فعال باشند، هر عضو تازه تگ می‌شود.",
-        "عضو تازه اول خوشامد می‌گیرد و بعد با همین صف روی پیام پین‌شده تگ می‌شود؛ یادآوری پین قبلی همزمان ارسال نمی‌شود.",
-        "فاصله کمتر از 2 دقیقه قبول نمی‌شود تا اسپم نشود.",
+        "متن منشن",
+        html.escape(str(settings.get("tag_text") or "تنظیم نشده است")[:260]),
     ])
     if settings.get("last_error"):
-        lines.extend(["", f"آخرین خطا : {html.escape(str(settings['last_error'])[:160])}"])
-    new_label = ("› تازه‌واردها: همیشه فعال"
-                 if settings.get("new_joiner_enabled")
-                 else "› تازه‌واردها: خاموش")
+        extra += chr(10) + chr(10) + "آخرین خطا " + html.escape(str(settings["last_error"])[:160])
     buttons = [
         rich_button_row(
             rich_button("› تنظیم لینک پیام", f"ma_pin_tag_link:{int(chat_id)}"),
-            rich_button("› تنظیم متن تگ", f"ma_pin_tag_text:{int(chat_id)}"),
-        ),
+            rich_button("› تنظیم متن منشن", f"ma_pin_tag_text:{int(chat_id)}")),
         rich_button_row(
-            rich_button(f"› تعداد: {int(settings.get('target_count') or 50)} نفر",
-                        f"ma_pin_tag_count:{int(chat_id)}"),
-            rich_button("› فاصله: " + _pinned_tag_interval_text(
-                settings.get("interval_seconds")),
-                f"ma_pin_tag_interval:{int(chat_id)}"),
-        ),
+            rich_button(f"› تعداد {count} نفر", f"ma_pin_tag_count:{int(chat_id)}"),
+            rich_button("› فاصله " + _pinned_tag_interval_text(settings.get("interval_seconds")),
+                        f"ma_pin_tag_interval:{int(chat_id)}")),
         rich_button_row(rich_button(
-            new_label, f"ma_pin_tag_new:{int(chat_id)}",
+            "› تازه‌واردها همیشه روشن" if settings.get("new_joiner_enabled") else "› تازه‌واردها خاموش",
+            f"ma_pin_tag_new:{int(chat_id)}",
             "success" if settings.get("new_joiner_enabled") else "danger")),
     ]
     if running:
-        buttons.append(rich_button_row(rich_button(
-            "› توقف تگ", f"ma_pin_tag_stop:{int(chat_id)}", "danger")))
+        buttons.append(rich_button_row(rich_button("› توقف منشن", f"ma_pin_tag_stop:{int(chat_id)}", "danger")))
     else:
-        buttons.append(rich_button_row(rich_button(
-            f"› شروع تگ {int(settings.get('target_count') or 50)} نفر",
-            f"ma_pin_tag_confirm:{int(chat_id)}", "success")))
+        buttons.append(rich_button_row(rich_button(f"› شروع منشن {count} نفر",
+                                                   f"ma_pin_tag_confirm:{int(chat_id)}", "success")))
     buttons.append(rich_button_row(
         rich_button("› بروزرسانی وضعیت", f"ma_pin_tag:{int(chat_id)}", "primary"),
-        rich_button("‹ بازگشت", f"ma_group:{int(chat_id)}", "primary"),
-    ))
-    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
+        rich_button("‹ بازگشت", f"ma_group:{int(chat_id)}", "primary")))
+    return capability_page(
+        "تگ پیام پین‌شده", "اعضا را روی پیام پین‌شده منشن می‌کند.",
+        [("گروه", html.escape(title)),
+         ("آمادگی تنظیم", "آماده" if ready else "ناقص"),
+         ("وضعیت منشن", _pinned_tag_status_text(settings)),
+         ("پیشرفت", f"{int(settings.get('tagged_count') or 0)} از {count}"),
+         ("تازه‌واردها", "همیشه روشن" if settings.get("new_joiner_enabled") else "خاموش"),
+         ("فاصله هر منشن", _pinned_tag_interval_text(settings.get("interval_seconds"))),
+         ("در صف", pending["campaign"] + pending["new_joiner"]),
+         ("منشن بعدی", _pinned_tag_time_text(settings.get("next_attempt_at")))],
+        guide, buttons, extra=extra)
 
 
 async def pinned_tag_confirm_view(user_id: int, chat_id: int):
     try:
-        _client, _entity, title = await member_automation_resolve_group(
-            user_id, chat_id)
+        _client, _entity, title = await member_automation_resolve_group(user_id, chat_id)
         settings = await get_pinned_tag_settings(db_pool, user_id, chat_id)
     except Exception as exc:
         return await pinned_tag_view(user_id, chat_id, str(exc))
     if not pinned_tag_is_configured(settings):
-        return await pinned_tag_view(
-            user_id, chat_id,
-            "اول لینک پیام پین‌شده و متن تگ را تنظیم کنید.")
+        return await pinned_tag_view(user_id, chat_id,
+                                     "اول لینک پیام پین‌شده و متن منشن را تنظیم کنید.")
     count = int(settings.get("target_count") or 50)
     interval = int(settings.get("interval_seconds") or MIN_INTERVAL_SECONDS)
     duration = estimated_duration_seconds(count, interval)
-    lines = [
-        "<b>Sᴀʟғ1 · تأیید شروع تگ</b>",
-        "",
-        f"گروه : <b>{html.escape(title)}</b>",
-        f"لینک پیام : <code>{html.escape(str(settings.get('link') or ''))}</code>",
-        f"تعداد : <b>{count} نفر آنلاین</b>",
-        f"فاصله هر تگ : <b>{_pinned_tag_interval_text(interval)}</b>",
-        f"مدت تقریبی : <b>{_pinned_tag_interval_text(max(duration, MIN_INTERVAL_SECONDS))}</b>",
-        "",
-        "<b>متن دقیق تگ</b>",
-        f"<code>{html.escape(str(settings.get('tag_text') or '')[:500])}</code>",
-        "",
-        "هر تگ ریپلای روی پیام پین‌شده است و فقط عضو آنلاین یا فعال در 5 دقیقه اخیر انتخاب می‌شود.",
-        "روی همین پین کسی دوبار تگ نمی‌شود؛ با گذاشتن پین جدید، تگ‌شده‌های پین قبلی دوباره قابل تگ‌اند.",
-        "اگر عضو آنلاین یا فعال تازه‌ای نباشد، کار منتظر می‌ماند و سراغ آفلاین‌ها نمی‌رود.",
-    ]
-    buttons = [
-        rich_button_row(rich_button(
-            "› تأیید شروع", f"ma_pin_tag_start:{int(chat_id)}", "success")),
-        rich_button_row(rich_button(
-            "‹ بازگشت", f"ma_pin_tag:{int(chat_id)}", "primary")),
-    ]
-    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
-
+    return capability_page(
+        "تأیید شروع منشن", "منشن اعضا روی پیام پین‌شده شروع می‌شود.",
+        [("گروه", html.escape(title)),
+         ("لینک پیام", html.escape(str(settings.get("link") or ""))),
+         ("تعداد", f"{count} نفر آنلاین"),
+         ("فاصله هر منشن", _pinned_tag_interval_text(interval)),
+         ("مدت تقریبی", _pinned_tag_interval_text(max(duration, MIN_INTERVAL_SECONDS)))],
+        "هر منشن روی پیام پین‌شده پاسخ داده می‌شود. فقط عضو آنلاین یا فعال در 5 دقیقه اخیر انتخاب می‌شود. اگر عضو تازه‌ای نباشد کار منتظر می‌ماند.",
+        [rich_button_row(rich_button("› تأیید شروع", f"ma_pin_tag_start:{int(chat_id)}", "success")),
+         rich_button_row(rich_button("‹ بازگشت", f"ma_pin_tag:{int(chat_id)}", "primary"))],
+        extra="متن دقیق منشن" + chr(10) + html.escape(str(settings.get("tag_text") or "")[:500]))
 
 async def pinned_tag_validate_target(client, entity, chat_id: int, link: str):
     """Validate format, group ownership and that the message exists."""
@@ -13342,6 +13230,10 @@ async def self_features_text(user_id: int):
     par_enabled = bool(par_settings.get("enabled"))
     return f"""<b>Sᴀʟғ1 · قابلیت‌های سلف</b>
 
+هر قابلیت را از همین‌جا تنظیم کنید.
+
+[[RICH_DIVIDER]]
+
 ساعت پروفایل : {"روشن" if clock_enabled else "خاموش"}
 وضعیت حضور : {"روشن" if presence_enabled else "خاموش"}
 پاسخ خودکار پیام خصوصی : {"روشن" if par_enabled else "خاموش"}
@@ -13363,76 +13255,61 @@ async def self_features_text(user_id: int):
 """
 
 
+
 async def call_presence_page(user_id: int, note: str = ""):
     if call_presence_controller is None:
-        return """<b>Sᴀʟғ1 · حضور در تماس صوتی</b>
-
-<blockquote>این بخش در دسترس نیست. کمی بعد دوباره تلاش کنید.</blockquote>
-
-""" + rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))
-
+        return capability_page("حضور در تماس صوتی", "حساب را در تماس صوتی نگه می‌دارد.",
+            [("وضعیت", "در دسترس نیست")], "کمی بعد دوباره تلاش کنید.",
+            [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))])
     records, account = await asyncio.gather(
-        call_presence_controller.get_records(user_id),
-        db_user(str(user_id)),
-    )
+        call_presence_controller.get_records(user_id), db_user(str(user_id)))
     connected = bool(account and account["account_connected"])
     salf_enabled = bool(account and account["salf_enabled"])
     active = [r for r in records if r.get("enabled")]
     in_call = [r for r in records if r.get("status") == "in_call"]
-    lines = [
-        "<b>Sᴀʟғ1 · حضور پایدار چندمقصدی در کال</b>",
-        "",
-        "<blockquote><b>وضعیت حساب</b>",
-        f"اکانت تلگرام : {'متصل' if connected else 'متصل نیست'}",
-        f"سرویس سلف : {'فعال' if salf_enabled else 'خاموش'}",
-        f"تعداد مقصدها : <b>{len(records)}</b>",
-        f"مقصدهای فعال : <b>{len(active)}</b>",
-        f"اتصال‌های تأییدشده : <b>{len(in_call)}</b>",
-        "میکروفون : خاموش",
-        "دوربین : خاموش",
-        "هر مقصد وضعیت و آمار مستقل دارد؛ افزودن مقصد جدید، مقصدهای قبلی را قطع نمی‌کند.",
-        "</blockquote>",
-        "",
-        "<b>فهرست مقصدها</b>",
-    ]
+    extra_lines = []
     buttons = []
     if not records:
-        lines.extend(["", "هنوز مقصدی انتخاب نشده است."])
+        extra_lines.append("هنوز مقصدی انتخاب نشده است.")
     for record in records:
         cid = int(record["chat_id"])
         title = html.escape(str(record.get("chat_title") or cid))
         status = html.escape(CallPresenceController.status_label(record.get("status")))
         stats = await call_presence_controller.get_stats(user_id, cid)
         total = int(stats.get("total_seconds", 0) or 0) + int(stats.get("current_seconds", 0) or 0)
-        lines.extend([
-            "",
-            f"<b>◈ {title}</b>",
-            f"شناسه : <code>{cid}</code>",
-            f"وضعیت : <b>{status}</b>",
-            f"زمان حضور : <b>{html.escape(format_duration(total))}</b>",
-        ])
+        extra_lines.extend([title, f"وضعیت {status}",
+                            f"زمان حضور {html.escape(format_duration(total))}", ""])
         if record.get("last_error"):
-            lines.append(f"خطا : <code>{html.escape(str(record['last_error'])[:80])}</code>")
+            extra_lines.append("خطا " + html.escape(str(record["last_error"])[:80]))
         if record.get("enabled"):
-            buttons.append(rich_button_row(
-                rich_button(f"› توقف {str(record.get('chat_title') or cid)[:24]}", f"call_stop:{cid}", "danger")
-            ))
+            buttons.append(rich_button_row(rich_button(
+                f"› توقف {str(record.get('chat_title') or cid)[:24]}",
+                f"call_stop:{cid}", "danger")))
+    guide = "میکروفون و دوربین خاموش می‌ماند. هر مقصد وضعیت و آمار جدا دارد."
     if note:
-        lines.extend(["", f"<blockquote>{html.escape(note)}</blockquote>"])
-    buttons.insert(0, rich_button_row(rich_button("› افزودن مقصد دیگر", "call_groups:0", "success")))
+        guide += " " + html.escape(note)
+    buttons.insert(0, rich_button_row(rich_button("› افزودن مقصد", "call_groups:0", "success")))
     if records and len(active) < len(records):
         buttons.insert(1, rich_button_row(rich_button("› شروع مقصدهای متوقف", "call_start", "success")))
     if active:
         buttons.append(rich_button_row(rich_button("› توقف همه مقصدها", "call_stop", "danger")))
     buttons.append(rich_button_row(rich_button("› بروزرسانی وضعیت", "call_refresh")))
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
-    return "\n".join(lines) + "\n\n" + "\n".join(buttons)
-
+    return capability_page(
+        "حضور در تماس صوتی", "حساب را در تماس صوتی گروه یا کانال نگه می‌دارد.",
+        [("حساب تلگرام", "متصل" if connected else "متصل نیست"),
+         ("سلف", "روشن" if salf_enabled else "خاموش"),
+         ("تعداد مقصد", len(records)),
+         ("مقصدهای روشن", len(active)),
+         ("حضور تأییدشده", len(in_call)),
+         ("میکروفون", "خاموش"),
+         ("دوربین", "خاموش")],
+        guide, buttons, extra=chr(10).join(extra_lines).strip())
 
 async def call_presence_stats_command(event, user_id: int):
     """Reply with durable call-presence totals, only in the configured group or channel."""
     if call_presence_controller is None:
-        await event.reply("سامانه آمار کال در دسترس نیست. کمی بعد دوباره تلاش کنید.")
+        await event.reply("آمار تماس صوتی در دسترس نیست. کمی بعد دوباره تلاش کنید.")
         return
 
     chat_id = getattr(event, "chat_id", None)
@@ -13440,12 +13317,12 @@ async def call_presence_stats_command(event, user_id: int):
     # In private chat, show the currently selected destination's statistics.
     # In groups/channels, keep the strict destination match to avoid mixing stats.
     if chat_id is None or chat_type not in {"pm", "group", "channel"}:
-        await event.reply("این دستور فقط در گفت‌وگوی خصوصی سلف یا گروه/کانال مقصد قابل اجراست.")
+        await event.reply("این دستور فقط در پیام خصوصی یا گروه و کانال مقصد کار می‌کند.")
         return
 
     records = await call_presence_controller.get_records(user_id)
     if not records:
-        await event.reply("هنوز گروه یا کانالی برای حضور پایدار در کال انتخاب نشده است.")
+        await event.reply("هنوز مقصدی برای حضور در تماس صوتی انتخاب نشده است.")
         return
 
     if chat_type in {"group", "channel"}:
@@ -13464,9 +13341,9 @@ async def call_presence_stats_command(event, user_id: int):
     enabled = bool(record.get("enabled"))
     status = str(record.get("status") or "unconfigured")
     status_labels = {
-        "in_call": "داخل کال؛ میکروفون خاموش",
-        "waiting": "بیرون کال؛ در انتظار شروع تماس",
-        "joining": "در حال ورود به کال",
+        "in_call": "داخل تماس صوتی و میکروفون خاموش",
+        "waiting": "بیرون تماس و در انتظار شروع",
+        "joining": "در حال ورود به تماس صوتی",
         "starting": "در حال راه‌اندازی پایش",
         "reconnecting": "در حال بازیابی اتصال",
         "self_disabled": "سرویس سلف خاموش است",
@@ -13477,39 +13354,27 @@ async def call_presence_stats_command(event, user_id: int):
         "selected": "گروه انتخاب شده؛ هنوز شروع نشده",
         "unconfigured": "گروهی انتخاب نشده است",
     }
-    call_now = format_duration(current_seconds) if stats.get("call_started_at") else "اکنون داخل کال نیست"
-    payload = f"""─────━━───── ◈ ─────━━─────
-
-◈ دفتر کلانتر | آمار حضور در کال
-
-این گزارش فقط زمان‌هایی را حساب می‌کند که سلف واقعاً به تماس صوتی مقصد متصل بوده است؛ زمان انتظار بیرون کال جزو آمار نیست.
-
-★ - مشخصات شهر
-⛂ - نام مقصد : {html.escape(str(record.get("chat_title") or "بدون نام"))}
-⛂ - شناسه مقصد : <code>{target_chat_id}</code>
-
-★ - گزارش حضور
-⛂ - مجموع زمان حضور : <b>{format_duration(total_with_current)}</b>
-⛂ - زمان کال جاری : {call_now}
-⛂ - وضعیت فعلی : {html.escape(status_labels.get(status, "در حال بررسی"))}
-⛂ - پایش خودکار : {"✓ فعال" if enabled else "✗ متوقف"}
-
-★ - یادداشت کلانتر
-⛂ - برای تازه‌سازی گزارش، دوباره دستور «آمار کال» را بفرستید.
-
-─────━━───── ◈ ─────━━─────"""
+    call_now = format_duration(current_seconds) if stats.get("call_started_at") else "اکنون داخل تماس صوتی نیست"
+    payload = capability_page(
+        "آمار تماس صوتی", "زمان حضور حساب در تماس صوتی اینجاست.",
+        [("مقصد", html.escape(str(record.get("chat_title") or "بدون نام"))),
+         ("شناسه مقصد", target_chat_id),
+         ("مجموع زمان حضور", format_duration(total_with_current)),
+         ("زمان تماس جاری", call_now),
+         ("وضعیت اکنون", html.escape(status_labels.get(status, "در حال بررسی"))),
+         ("حضور خودکار", "روشن" if enabled else "خاموش")],
+        "فقط زمان حضور واقعی در تماس حساب می‌شود. برای تازه شدن گزارش دوباره بنویسید آمار تماس صوتی.")
     await event.reply(payload)
+
 
 
 async def call_presence_groups_page(user_id: int, page: int = 0):
     client = clients.get(str(user_id))
     if client is None or not client.is_connected():
-        return """<b>Sᴀʟғ1 · انتخاب مقصد برای کال</b>
-
-<blockquote>برای مشاهده گروه‌ها، ابتدا اکانت تلگرام را متصل کنید.</blockquote>
-
-""" + rich_button_row(rich_button("‹ بازگشت", "call_presence", "primary"))
-
+        return capability_page("انتخاب مقصد تماس", "گروه یا کانال تماس صوتی را انتخاب کنید.",
+            [("حساب تلگرام", "متصل نیست")],
+            "برای دیدن گروه‌ها اول حساب تلگرام را متصل کنید.",
+            [rich_button_row(rich_button("‹ بازگشت", "call_presence", "primary"))])
     groups = []
     try:
         async for dialog in client.iter_dialogs(limit=200):
@@ -13517,63 +13382,40 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
             is_channel = bool(getattr(dialog, "is_channel", False))
             if not (is_group or is_channel):
                 continue
-            group_id = int(dialog.id)
-            title = str(getattr(dialog, "name", "") or group_id).strip()[:52]
             kind = "کانال" if is_channel and not is_group else "گروه"
-            groups.append((group_id, f"{kind} · {title}"))
+            groups.append((int(dialog.id),
+                           f"{kind} {str(getattr(dialog, 'name', '') or dialog.id).strip()[:52]}"))
     except Exception as exc:
-        print(
-            f"Call presence group listing failed for {customer_key(str(user_id))}: "
-            f"{type(exc).__name__}"
-        )
-        return """<b>Sᴀʟғ1 · انتخاب مقصد برای کال</b>
-
-<blockquote>فهرست گروه‌ها در دسترس نیست. اتصال اکانت را بررسی و دوباره تلاش کنید.</blockquote>
-
-""" + rich_button_row(
-            rich_button("› تلاش دوباره", "call_groups:0"),
-            rich_button("‹ بازگشت", "call_presence", "primary"),
-        )
-
+        print(f"Call presence group listing failed for {customer_key(str(user_id))}: {type(exc).__name__}")
+        return capability_page("انتخاب مقصد تماس", "گروه یا کانال تماس صوتی را انتخاب کنید.",
+            [("فهرست مقصدها", "در دسترس نیست")],
+            "اتصال حساب را بررسی کنید و دوباره تلاش کنید.",
+            [rich_button_row(rich_button("› تلاش دوباره", "call_groups:0"),
+                             rich_button("‹ بازگشت", "call_presence", "primary"))])
     if not groups:
-        return """<b>Sᴀʟғ1 · انتخاب مقصد برای کال</b>
-
-در فهرست ۲۰۰ گفت‌وگوی اخیر اکانت، گروه یا کانالی پیدا نشد.
-
-""" + rich_button_row(
-            rich_button("› تازه‌سازی", "call_groups:0"),
-            rich_button("‹ بازگشت", "call_presence", "primary"),
-        )
-
+        return capability_page("انتخاب مقصد تماس", "گروه یا کانال تماس صوتی را انتخاب کنید.",
+            [("تعداد مقصد", 0)], "گروه یا کانالی در گفتگوهای حساب پیدا نشد.",
+            [rich_button_row(rich_button("› تازه‌سازی", "call_groups:0"),
+                             rich_button("‹ بازگشت", "call_presence", "primary"))])
     page_size = 8
     max_page = max(0, (len(groups) - 1) // page_size)
     page = max(0, min(int(page), max_page))
     start = page * page_size
-    rows = [
-        f"<b>Sᴀʟғ1 · انتخاب مقصد برای کال</b>",
-        "",
-        f"صفحه {page + 1} از {max_page + 1}",
-        "گروه یا کانالی را انتخاب کنید که اکانت باید هنگام فعال بودن کال آن در تماس بماند.",
-        "برای کانال خصوصی، ابتدا با همین اکانت تلگرام از لینک دعوت عضو شوید و سپس فهرست را تازه‌سازی کنید.",
-        "",
-    ]
-    buttons = []
-    for group_id, title in groups[start:start + page_size]:
-        buttons.append(
-            rich_button_row(
-                rich_button("› " + title, f"call_select:{group_id}")
-            )
-        )
+    buttons = [rich_button_row(rich_button("› " + title, f"call_select:{group_id}"))
+               for group_id, title in groups[start:start + page_size]]
     navigation = []
     if page > 0:
-        navigation.append(rich_button("› صفحه قبل", f"call_groups:{page - 1}"))
+        navigation.append(rich_button("‹ صفحه قبل", f"call_groups:{page - 1}"))
     if page < max_page:
         navigation.append(rich_button("› صفحه بعد", f"call_groups:{page + 1}"))
     if navigation:
         buttons.append(rich_button_row(*navigation))
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "call_presence", "primary")))
-    return "\n".join(rows) + "\n" + "\n".join(buttons)
-
+    return capability_page(
+        "انتخاب مقصد تماس", "حساب هنگام تماس در این مقصد می‌ماند.",
+        [("صفحه", f"{page + 1} از {max_page + 1}"), ("تعداد مقصد", len(groups))],
+        "گروه یا کانال مورد نظر را انتخاب کنید. برای کانال خصوصی اول با همین حساب عضو شوید.",
+        buttons)
 
 async def call_presence_start_background(user_id: int, chat_id: int, message_id: int):
     try:
@@ -13616,42 +13458,26 @@ async def clock_settings_text(user_id: int):
     time_text, _ = clock_format_time(datetime.now(timezone.utc), config)
     destinations = len(clock_destination_keys(config))
     effective_interval = max(1, int(config.get("update_interval_seconds") or 1))
-    return f"""<b>Sᴀʟғ1 · ساعت پروفایل</b>
-
-<b>وضعیت ساعت</b>
-
-ساعت پروفایل : {"فعال" if config.get("enabled") else "خاموش"}
-منطقه زمانی : {html.escape(str(config.get("timezone") or "UTC"))}
-شهر : {html.escape(str(config.get("city") or "UTC"))}
-زمان محلی : {html.escape(time_text)}
-فرمت : {CLOCK_FORMAT_NAMES.get(str(config.get("format")), "24 ساعته + ثانیه")}
-فونت : {CLOCK_FONT_NAMES.get(str(config.get("font")), "ساده")}
-فاصله بروزرسانی : {effective_interval} ثانیه
-
-<b>مقصدهای فعال</b>
-
-تعداد مقصد : {destinations}
-کنار نام : {"فعال" if config.get("destination_name") else "خاموش"}
-بیوگرافی : {"فعال" if config.get("destination_bio") else "خاموش"}
-نام خانوادگی : {"فعال" if config.get("destination_last_name") else "خاموش"}
-تصویر پروفایل : {"غیرفعال" if not config.get("destination_profile") else "آماده توسعه"}
-
-<b>وضعیت اجرا</b>
-
-نشست حساب : {"متصل" if client_connected and account_connected else "قطع"}
-سرویس سلف : {"فعال" if salf_enabled else "خاموش"}
-آمادگی اجرا : {readiness}
-
-<b>آمار</b>
-
-موفق : {int(stats.get("success", 0) or 0):,}
-ناموفق : {int(stats.get("failed", 0) or 0):,}
-تلاش مجدد : {int(stats.get("retry", 0) or 0):,}
-
-راهنما
-
-ابتدا منطقه زمانی را انتخاب کنید، سپس قالب و فونت را تنظیم کنید. بعد از آن مقصدهای نمایش ساعت را فعال کنید. برای ساخت متن دلخواه از «متن هوشمند» استفاده کنید و در صورت نیاز برای ساعت فعال و غیرفعال شدن در زمان مشخص، «زمان‌بندی» را تنظیم کنید."""
-
+    return capability_page(
+        "ساعت پروفایل",
+        "ساعت را کنار نام و در پروفایل نشان می‌دهد.",
+        [("ساعت پروفایل", "روشن" if config.get("enabled") else "خاموش"),
+         ("منطقه زمانی", html.escape(str(config.get("timezone") or "UTC"))),
+         ("شهر", html.escape(str(config.get("city") or "UTC"))),
+         ("زمان محلی", html.escape(time_text)),
+         ("قالب ساعت", CLOCK_FORMAT_NAMES.get(str(config.get("format")), "24 ساعته با ثانیه")),
+         ("فونت", CLOCK_FONT_NAMES.get(str(config.get("font")), "ساده")),
+         ("فاصله بروزرسانی", f"{effective_interval} ثانیه"),
+         ("تعداد مقصد", destinations),
+         ("کنار نام", "روشن" if config.get("destination_name") else "خاموش"),
+         ("بیوگرافی", "روشن" if config.get("destination_bio") else "خاموش"),
+         ("نام خانوادگی", "روشن" if config.get("destination_last_name") else "خاموش"),
+         ("حساب تلگرام", "متصل" if client_connected and account_connected else "متصل نیست"),
+         ("سلف", "روشن" if salf_enabled else "خاموش"),
+         ("آمادگی اجرا", readiness),
+         ("بروزرسانی موفق", int(stats.get("success", 0) or 0)),
+         ("بروزرسانی ناموفق", int(stats.get("failed", 0) or 0))],
+        "اول منطقه زمانی را انتخاب کنید. بعد قالب و فونت و مقصد نمایش ساعت را تنظیم کنید.")
 async def clock_page_text(user_id: int, page: str):
     config = await clock_get_settings(user_id)
     row = await clock_record(user_id)
@@ -13662,194 +13488,122 @@ async def clock_page_text(user_id: int, page: str):
     client = clients.get(str(user_id))
     base = await clock_base_profile(user_id, client) if client and client.is_connected() else {}
 
+    def on(key):
+        return "روشن" if config.get(key) else "خاموش"
+
     if page == "destinations":
-        return f"""<b>Sᴀʟғ1 · مقصدهای ساعت</b>
-
-<b>وضعیت مقصدها</b>
-
-کنار نام : {"فعال" if config.get("destination_name") else "خاموش"}
-بیوگرافی : {"فعال" if config.get("destination_bio") else "خاموش"}
-نام خانوادگی : {"فعال" if config.get("destination_last_name") else "خاموش"}
-تصویر پروفایل : غیرفعال
-
-<b>قالب‌های فعلی</b>
-
-نام : <code>{html.escape(str(config.get("name_template") or ""))}</code>
-بیوگرافی : <code>{html.escape(str(config.get("bio_template") or ""))}</code>
-نام خانوادگی : <code>{html.escape(str(config.get("last_name_template") or ""))}</code>
-
-راهنما
-
-مقصد موردنظر را فعال کنید تا ساعت در همان قسمت قرار بگیرد. برای نام، نام خانوادگی و Bio می‌توانید قالب جداگانه تعیین کنید."""
+        return capability_page(
+            "مقصدهای ساعت", "ساعت در این قسمت‌ها نشان داده می‌شود.",
+            [("کنار نام", on("destination_name")),
+             ("بیوگرافی", on("destination_bio")),
+             ("نام خانوادگی", on("destination_last_name")),
+             ("قالب نام", f"<code>{html.escape(str(config.get('name_template') or ''))}</code>"),
+             ("قالب بیوگرافی", f"<code>{html.escape(str(config.get('bio_template') or ''))}</code>"),
+             ("قالب نام خانوادگی", f"<code>{html.escape(str(config.get('last_name_template') or ''))}</code>")],
+            "مقصد مورد نظر را روشن کنید تا ساعت در همان قسمت قرار بگیرد.")
     if page == "timezone":
-        return f"""<b>Sᴀʟғ1 · منطقه زمانی</b>
-
-<b>منطقه فعلی</b>
-
-IANA : {html.escape(tz_name)}
-شهر : {html.escape(str(config.get("city") or tz_name))}
-زمان محلی : {html.escape(time_text)}
-
-راهنما
-
-منطقه موردنظر را انتخاب کنید. برای تنظیم دستی، نام IANA را مثل <code>Asia/Baku</code> وارد کنید. پس از تغییر منطقه، زمان همه قالب‌های فعال بر اساس همان منطقه نمایش داده می‌شود."""
+        return capability_page(
+            "منطقه زمانی ساعت", "ساعت با این منطقه زمانی نمایش داده می‌شود.",
+            [("منطقه فعلی", html.escape(tz_name)),
+             ("شهر", html.escape(str(config.get("city") or tz_name))),
+             ("زمان محلی", html.escape(time_text))],
+            "منطقه مورد نظر را انتخاب کنید. برای ورود دستی نام منطقه را مثل Asia/Tehran بنویسید.")
     if page == "format":
-        return f"""<b>Sᴀʟғ1 · قالب ساعت</b>
-
-فرمت فعلی : {CLOCK_FORMAT_NAMES.get(str(config.get("format")), "24 ساعته + ثانیه")}
-اعداد : {CLOCK_DIGIT_NAMES.get(str(config.get("digits")), "انگلیسی")}
-جداکننده : {html.escape(str(config.get("separator") or ":"))}
-
-راهنما
-
-فرمت نمایش را انتخاب کنید، سپس نوع اعداد و جداکننده را مشخص کنید. برای نمایش ثانیه، یکی از قالب‌های ثانیه‌دار را انتخاب کنید."""
+        return capability_page(
+            "قالب ساعت", "شکل نمایش ساعت را انتخاب کنید.",
+            [("قالب فعلی", CLOCK_FORMAT_NAMES.get(str(config.get("format")), "24 ساعته با ثانیه")),
+             ("اعداد", CLOCK_DIGIT_NAMES.get(str(config.get("digits")), "انگلیسی")),
+             ("جداکننده", html.escape(str(config.get("separator") or ":")))],
+            "قالب نمایش و نوع اعداد و جداکننده را انتخاب کنید.")
     if page == "font":
-        return f"""<b>Sᴀʟғ1 · فونت ساعت</b>
-
-فونت فعلی : {CLOCK_FONT_NAMES.get(str(config.get("font")), "ساده")}
-
-پیش‌نمایش
-
-{html.escape(time_text)}
-
-راهنما
-
-سبک موردنظر را انتخاب کنید و نتیجه را در پیش‌نمایش بررسی کنید. سبک‌های Unicode برای بعضی اعداد محدودیت دارند."""
+        return capability_page(
+            "فونت ساعت", "سبک نوشته ساعت را انتخاب کنید.",
+            [("فونت فعلی", CLOCK_FONT_NAMES.get(str(config.get("font")), "ساده")),
+             ("پیش‌نمایش", html.escape(time_text))],
+            "سبک مورد نظر را انتخاب کنید و نتیجه را در پیش‌نمایش ببینید.")
     if page == "appearance":
-        return f"""<b>Sᴀʟғ1 · ظاهر و فرمت</b>
-
-نمایش شهر : {"فعال" if config.get("show_city") else "خاموش"}
-نمایش منطقه زمانی : {"فعال" if config.get("show_timezone") else "خاموش"}
-نمایش تاریخ : {"فعال" if config.get("show_date") else "خاموش"}
-نمایش روز هفته : {"فعال" if config.get("show_day") else "خاموش"}
-نمایش ثانیه : {"فعال" if config.get("show_seconds") else "خاموش"}
-
-راهنما
-
-مواردی را که می‌خواهید کنار ساعت دیده شوند فعال کنید. شهر، منطقه زمانی، تاریخ و روز هفته می‌توانند به قالب اضافه شوند."""
+        return capability_page(
+            "ظاهر ساعت", "موارد کنار ساعت را انتخاب کنید.",
+            [("نمایش شهر", on("show_city")),
+             ("نمایش منطقه زمانی", on("show_timezone")),
+             ("نمایش تاریخ", on("show_date")),
+             ("نمایش روز هفته", on("show_day")),
+             ("نمایش ثانیه", on("show_seconds"))],
+            "مواردی را که می‌خواهید کنار ساعت دیده شوند روشن کنید.")
     if page == "template":
-        return f"""<b>Sᴀʟғ1 · متن هوشمند</b>
-
-قالب نام : <code>{html.escape(str(config.get("name_template") or ""))}</code>
-قالب بیوگرافی : <code>{html.escape(str(config.get("bio_template") or ""))}</code>
-
-متغیرهای مجاز
-
-<code>{{BASE_NAME}}</code>
-<code>{{HH}}</code>
-<code>{{MM}}</code>
-<code>{{SS}}</code>
-<code>{{TIME}}</code>
-<code>{{DATE}}</code>
-<code>{{DAY}}</code>
-<code>{{CITY}}</code>
-<code>{{TZ}}</code>
-<code>{{UTC}}</code>
-
-راهنما
-
-متغیر موردنظر را داخل قالب قرار دهید؛ هنگام اجرا مقدار واقعی آن جایگزین می‌شود. قالب نام را تا ۶۴ و Bio را تا ۷۰ کاراکتر نگه دارید."""
+        variables = chr(10).join(f"<code>{{{{{name}}}}}</code>" for name in
+                              ("BASE_NAME", "HH", "MM", "SS", "TIME", "DATE", "DAY", "CITY", "TZ", "UTC"))
+        return capability_page(
+            "قالب متن ساعت", "متن ساعت را با قالب دلخواه بسازید.",
+            [("قالب نام", f"<code>{html.escape(str(config.get('name_template') or ''))}</code>"),
+             ("قالب بیوگرافی", f"<code>{html.escape(str(config.get('bio_template') or ''))}</code>")],
+            "متغیر مورد نظر را داخل قالب بگذارید. هنگام اجرا مقدار واقعی آن جایگزین می‌شود.",
+            extra=variables)
     if page == "schedule":
-        return f"""<b>Sᴀʟғ1 · زمان‌بندی ساعت</b>
-
-زمان‌بندی : {"فعال" if config.get("schedule_enabled") else "همیشه فعال"}
-شروع : {html.escape(str(config.get("schedule_start")))}
-پایان : {html.escape(str(config.get("schedule_end")))}
-روزهای فعال : {len(config.get("schedule_days") or [])} روز
-
-راهنما
-
-زمان شروع و پایان را مشخص کنید و روزهای فعال را انتخاب کنید. بیرون از این بازه، ساعت روی مقصدهای انتخاب‌شده اجرا نمی‌شود."""
+        return capability_page(
+            "زمان‌بندی ساعت", "ساعت فقط در این بازه اجرا می‌شود.",
+            [("زمان‌بندی", "روشن" if config.get("schedule_enabled") else "همیشه فعال"),
+             ("ساعت شروع", html.escape(str(config.get("schedule_start") or "تنظیم نشده است"))),
+             ("ساعت پایان", html.escape(str(config.get("schedule_end") or "تنظیم نشده است"))),
+             ("روزهای فعال", f"{len(config.get('schedule_days') or [])} روز")],
+            "ساعت شروع و پایان و روزهای فعال را انتخاب کنید.")
     if page == "engine":
         effective_interval = max(1, int(config.get("update_interval_seconds") or 1))
-        return f"""<b>Sᴀʟғ1 · فاصله بروزرسانی</b>
-
-چرخه داخلی : ۱ ثانیه
-محاسبه منطقه زمانی : فعال
-فاصله تغییر پروفایل : هر {effective_interval} ثانیه
-تشخیص تغییر : {"فعال" if config.get("smart_update") else "خاموش"}
-تلاش مجدد : {"فعال" if config.get("retry") else "خاموش"}
-صف بروزرسانی : {"فعال" if config.get("queue") else "خاموش"}
-محافظ Rate Limit : {"فعال" if config.get("rate_limit_guard") else "خاموش"}
-
-راهنما
-
-برای نمایش ثانیه، فاصله ۱ ثانیه را انتخاب کنید. اگر Telegram محدودیت موقت اعمال کند، موتور مدت محدودیت اعلام‌شده را رعایت کرده و سپس ادامه می‌دهد."""
+        return capability_page(
+            "فاصله بروزرسانی ساعت", "سرعت تازه شدن ساعت را تنظیم کنید.",
+            [("فاصله بروزرسانی", f"هر {effective_interval} ثانیه"),
+             ("تشخیص تغییر", on("smart_update")),
+             ("تلاش دوباره", on("retry")),
+             ("صف بروزرسانی", on("queue")),
+             ("محافظ محدودیت", on("rate_limit_guard"))],
+            "برای نمایش ثانیه فاصله 1 ثانیه را انتخاب کنید.")
     if page == "preview":
         preview_name, _ = clock_render_value(
-            config.get("name_template") or "{BASE_NAME} | {TIME}",
-            now,
-            config,
-            str(base.get("first_name") or "Javad"),
-        )
+            config.get("name_template") or "{BASE_NAME} | {TIME}", now, config,
+            str(base.get("first_name") or "Javad"))
         preview_bio, _ = clock_render_value(
-            config.get("bio_template") or "{TIME}",
-            now,
-            config,
-            str(base.get("first_name") or "Javad"),
-        )
-        return f"""<b>Sᴀʟғ1 · پیش‌نمایش ساعت</b>
-
-<b>زمان فعلی</b>
-
-{html.escape(time_text)}
-
-<b>قالب نام</b>
-
-{html.escape(preview_name)}
-
-<b>قالب Bio</b>
-
-{html.escape(preview_bio)}
-
-<b>منطقه</b>
-
-{html.escape(tz_name)}
-
-راهنما
-
-قبل از فعال‌سازی، نتیجه قالب نام و Bio را در این صفحه بررسی کنید. پیش‌نمایش تغییری روی اکانت ایجاد نمی‌کند."""
+            config.get("bio_template") or "{TIME}", now, config,
+            str(base.get("first_name") or "Javad"))
+        return capability_page(
+            "پیش‌نمایش ساعت", "نتیجه ساعت را قبل از اجرا ببینید.",
+            [("زمان فعلی", html.escape(time_text)),
+             ("قالب نام", html.escape(preview_name)),
+             ("قالب بیوگرافی", html.escape(preview_bio)),
+             ("منطقه زمانی", html.escape(tz_name))],
+            "پیش‌نمایش تغییری روی حساب شما ایجاد نمی‌کند.")
     if page == "stats":
-        return f"""<b>Sᴀʟғ1 · گزارش ساعت</b>
-
-بروزرسانی موفق : {int(stats.get("success", 0) or 0):,}
-بروزرسانی ناموفق : {int(stats.get("failed", 0) or 0):,}
-تلاش مجدد : {int(stats.get("retry", 0) or 0):,}
-صرف‌نظر به‌علت محافظ : {int(stats.get("skipped", 0) or 0):,}
-
-آخرین زمان محلی : {html.escape(time_text)}
-منطقه زمانی : {html.escape(tz_name)}
-
-راهنما
-
-برای بررسی عملکرد، تعداد بروزرسانی‌های موفق، خطاها و تلاش‌های مجدد را از همین صفحه مشاهده کنید."""
+        return capability_page(
+            "گزارش ساعت", "نتیجه بروزرسانی‌های ساعت را ببینید.",
+            [("بروزرسانی موفق", int(stats.get("success", 0) or 0)),
+             ("بروزرسانی ناموفق", int(stats.get("failed", 0) or 0)),
+             ("تلاش دوباره", int(stats.get("retry", 0) or 0)),
+             ("توقف محافظ", int(stats.get("skipped", 0) or 0)),
+             ("زمان محلی", html.escape(time_text)),
+             ("منطقه زمانی", html.escape(tz_name))],
+            "تعداد بروزرسانی موفق و ناموفق همین‌جا نوشته می‌شود.")
     if page == "advanced":
-        return f"""<b>Sᴀʟғ1 · تنظیمات پیشرفته</b>
-
-ثبت گزارش : {"فعال" if config.get("logging") else "خاموش"}
-Debug : {"فعال" if config.get("debug") else "خاموش"}
-Cache : {"فعال" if config.get("cache") else "خاموش"}
-محافظ Rate Limit : {"فعال" if config.get("rate_limit_guard") else "خاموش"}
-
-راهنما
-
-گزینه‌های پیشرفته را فقط برای تغییر رفتار ساعت استفاده کنید. Debug را هنگام بررسی خطا روشن و پس از پایان بررسی خاموش کنید."""
+        return capability_page(
+            "تنظیمات پیشرفته ساعت", "رفتار اجرای ساعت را تنظیم کنید.",
+            [("ثبت گزارش", on("logging")),
+             ("بررسی خطا", on("debug")),
+             ("حافظه موقت", on("cache")),
+             ("محافظ محدودیت", on("rate_limit_guard"))],
+            "بررسی خطا را فقط هنگام پیدا کردن مشکل روشن کنید.")
     if page == "channel":
         return cch_main_text(config)
     if page == "profiles":
         profiles = config.get("profiles") or []
-        profile_text = "هنوز پروفایلی ذخیره نشده است." if not profiles else "\n".join(
-            f"{idx + 1}. {html.escape(str(item.get('name') or f'پروفایل {idx + 1:02d}'))}"
-            for idx, item in enumerate(profiles[:10])
-        )
-        return f"""<b>Sᴀʟғ1 · پروفایل‌های ساعت</b>
-
-{profile_text}
-
-راهنما
-
-برای نگهداری یک مجموعه تنظیمات، «ذخیره تنظیم فعلی» را بزنید. بعداً می‌توانید همان پروفایل را فعال یا حذف کنید."""
-    return "<b>Sᴀʟғ1 · ساعت</b>"
+        profile_text = "هنوز پروفایلی ذخیره نشده است." if not profiles else chr(10).join(
+            f"{idx + 1}. {html.escape(str(item.get('name') or f'پروفایل {idx + 1}'))}"
+            for idx, item in enumerate(profiles[:10]))
+        return capability_page(
+            "پروفایل‌های ساعت", "تنظیمات ساعت را ذخیره و دوباره اجرا کنید.",
+            [("تعداد پروفایل", len(profiles))],
+            "برای نگه داشتن تنظیم فعلی ذخیره تنظیم فعلی را بزنید.",
+            extra=profile_text)
+    return capability_page("ساعت پروفایل", "ساعت را کنار نام و در پروفایل نشان می‌دهد.",
+                           [("زمان محلی", html.escape(time_text))],
+                           "بخش مورد نظر را انتخاب کنید.")
 
 def clock_page_markup(page: str, config: dict):
     rows = []
@@ -13862,7 +13616,7 @@ def clock_page_markup(page: str, config: dict):
         ]
     elif page == "timezone":
         rows = [[{"text":city,"callback_data":f"clock_tz_{tz}"}] for tz, city in CLOCK_TIMEZONE_PRESETS]
-        rows.append([{"text":"› ورود منطقه IANA","callback_data":"clock_tz_custom"}])
+        rows.append([{"text":"› ورود منطقه زمانی","callback_data":"clock_tz_custom"}])
     elif page == "format":
         rows = [
             [{"text":"24 ساعته","callback_data":"clock_fmt_24"},{"text":"12 ساعته","callback_data":"clock_fmt_12"}],
@@ -13891,7 +13645,7 @@ def clock_page_markup(page: str, config: dict):
     elif page == "template":
         rows = [
             [{"text":"› ویرایش قالب نام","callback_data":"clock_template_name"}],
-            [{"text":"› ویرایش قالب Bio","callback_data":"clock_template_bio"}],
+            [{"text":"› ویرایش قالب بیوگرافی","callback_data":"clock_template_bio"}],
             [{"text":"بازنشانی قالب‌ها","callback_data":"clock_template_reset"}],
         ]
     elif page == "schedule":
@@ -13910,7 +13664,7 @@ def clock_page_markup(page: str, config: dict):
             [{"text":"تشخیص تغییر","callback_data":"clock_engine_smart"}],
             [{"text":"تلاش مجدد","callback_data":"clock_engine_retry"}],
             [{"text":"صف بروزرسانی","callback_data":"clock_engine_queue"}],
-            [{"text":"محافظ Rate Limit","callback_data":"clock_engine_rate"}],
+            [{"text":"محافظ محدودیت","callback_data":"clock_engine_rate"}],
             [{"text":"› بروزرسانی فوری","callback_data":"clock_force_sync"}],
         ]
     elif page == "stats":
@@ -13918,8 +13672,8 @@ def clock_page_markup(page: str, config: dict):
     elif page == "advanced":
         rows = [
             [{"text":"ثبت گزارش","callback_data":"clock_adv_logging"}],
-            [{"text":"Debug","callback_data":"clock_adv_debug"}],
-            [{"text":"Cache","callback_data":"clock_adv_cache"}],
+            [{"text":"بررسی خطا","callback_data":"clock_adv_debug"}],
+            [{"text":"حافظه موقت","callback_data":"clock_adv_cache"}],
             [{"text":"بازنشانی تنظیمات ساعت","callback_data":"clock_reset"}],
         ]
     elif page == "profiles":
@@ -13941,7 +13695,7 @@ async def clock_main_markup_async(user_id: int):
         [{"text":"› وضعیت ساعت","callback_data":"clock_status"},{"text":"› مقصدها","callback_data":"clock_destinations"}],
         [{"text":"› منطقه زمانی","callback_data":"clock_timezone"},{"text":"› قالب ساعت","callback_data":"clock_format"}],
         [{"text":"› فونت ساعت","callback_data":"clock_font"},{"text":"› ظاهر و فرمت","callback_data":"clock_appearance"}],
-        [{"text":"› متن هوشمند","callback_data":"clock_template"},{"text":"› زمان‌بندی","callback_data":"clock_schedule"}],
+        [{"text":"› قالب متن ساعت","callback_data":"clock_template"},{"text":"› زمان‌بندی","callback_data":"clock_schedule"}],
         [{"text":"› فاصله بروزرسانی","callback_data":"clock_engine"},{"text":"› پیش‌نمایش","callback_data":"clock_preview"}],
         [{"text":"› آمار و گزارش","callback_data":"clock_stats"},{"text":"› پروفایل‌های ساعت","callback_data":"clock_profiles"}],
         [{"text":"› ساعت کانال","callback_data":"clock_channel"},{"text":"› تنظیمات پیشرفته","callback_data":"clock_advanced"}],
@@ -13987,20 +13741,14 @@ async def salf_panel_text(user_id: int):
         guide = "حساب شما متصل است. سلف خاموش است. برای روشن کردن سلف وارد مدیریت سلف شوید."
     else:
         guide = "سلف روشن است. بخش موردنظر را از دکمه‌های زیر انتخاب کنید."
-    return f"""<b>Sᴀʟғ1 · پنل سلف</b>
-
-نام : {html.escape(str(name))}
-شناسه : {user_id}
-حساب تلگرام : {"متصل" if connected else "متصل نیست"}
-سلف : {"روشن" if enabled else "خاموش"}
-طرح : {"نامحدود" if unlimited else "رایگان"}
-زمان باقی‌مانده : {"∞" if unlimited else trial_remaining_text(row)}
-موجودی : {balance_text}
-
-[[RICH_DIVIDER]]
-
-<blockquote>{guide}</blockquote>
-"""
+    return capability_page(
+        "پنل سلف", "همه بخش‌های سلف از اینجا باز می‌شود.",
+        [("نام", html.escape(str(name))), ("شناسه", user_id),
+         ("حساب تلگرام", "متصل" if connected else "متصل نیست"),
+         ("سلف", "روشن" if enabled else "خاموش"),
+         ("طرح", "نامحدود" if unlimited else "رایگان"),
+         ("زمان باقی‌مانده", "∞" if unlimited else trial_remaining_text(row)),
+         ("موجودی", balance_text)], guide)
 
 
 def _strip_invalid_button_emojis(reply_markup: dict) -> dict:
@@ -14085,23 +13833,15 @@ async def referral_text(user_id: int):
         if bot_username
         else "پیوند دعوت پس از آماده شدن نام کاربری ربات فعال می‌شود."
     )
-    text = f"""<b>Sᴀʟғ1 · دعوت دوستان</b>
-
-دعوت معتبر : {summary["count"]}
-پاداش دعوت 1 تا 5 : 20 جم
-پاداش دعوت 6 تا 10 : 30 جم
-پاداش دعوت 11 تا 20 : 40 جم
-پاداش دعوت 21 به بالا : 50 جم
-
-[[RICH_DIVIDER]]
-
-<blockquote>با دعوت هر دوست جم دریافت کنید. دوست شما باید از پیوند دعوت وارد شود و حساب تلگرام خود را متصل کند. هر 1 جم برابر 1 دقیقه استفاده از سلف است.</blockquote>
-
-[[RICH_DIVIDER]]
-
-پیوند دعوت شما.
-{html.escape(invite)}
-"""
+    text = capability_page(
+        "دعوت دوستان", "با دعوت دوست جم بگیرید.",
+        [("دعوت معتبر", summary["count"]),
+         ("پاداش دعوت 1 تا 5", "20 جم"),
+         ("پاداش دعوت 6 تا 10", "30 جم"),
+         ("پاداش دعوت 11 تا 20", "40 جم"),
+         ("پاداش دعوت 21 به بالا", "50 جم")],
+        "دوست شما باید از پیوند دعوت وارد شود و حساب تلگرام خود را متصل کند. هر 1 جم برابر 1 دقیقه استفاده از سلف است.",
+        extra="پیوند دعوت شما" + chr(10) + html.escape(invite))
     return text, {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "home"}]]}
 
 
@@ -14175,22 +13915,11 @@ def admin_panel_markup():
 
 
 async def admin_panel_text():
-    return """<b>◈ SALF1 · ADMIN CENTER</b>
-
-⛂ مدیریت موجودی کاربران
-⛂ ثبت تمام شارژها در Ledger
-⛂ تراکنش اتمیک برای جلوگیری از دوباره‌کاری
-
-[[RICH_DIVIDER]]
-
-برای شارژ مستقیم:
-<code>شارژ شناسه مقدار</code>
-
-مثال:
-<code>شارژ 7253338062 1000</code>
-
-یا:
-<code>/charge 7253338062 1000</code>"""
+    return capability_page(
+        "مدیریت موجودی", "شارژ جم کاربران از این بخش است.",
+        [("ثبت شارژ", "همه شارژها ثبت می‌شود")],
+        "برای شارژ مستقیم بنویسید شارژ و شناسه و مقدار را بیاورید.",
+        extra="<code>شارژ 7253338062 1000</code>")
 
 
 def parse_admin_charge(text: str):
@@ -14581,7 +14310,7 @@ async def process_bot_message(message: dict):
 عبارت محرک ثبت شد:
 <code>{html.escape(trigger)}</code>
 
-حالا متن پاسخی را بفرستید که اکانت سلف در گروه ارسال کند.
+حالا متن پاسخی را بفرستید که حساب سلف در گروه ارسال کند.
 حداکثر ۴۰۰۰ کاراکتر.
 
 برای لغو، «لغو» را ارسال کنید."""
@@ -14833,19 +14562,19 @@ async def process_bot_message(message: dict):
         bot_states.pop(user_id, None)
         unique_ids = list(dict.fromkeys(custom_emoji_ids))
         lines = [
-            "<b>◈ SALF1 · Custom Emoji ID</b>",
+            "<b>Sᴀʟғ1 · شناسه ایموجی</b>",
             "",
-            "⛂ تعداد : <b>" + str(len(unique_ids)) + "</b>",
+            "تعداد : <b>" + str(len(unique_ids)) + "</b>",
             "",
         ]
         for index, emoji_id in enumerate(unique_ids, 1):
-            lines.append(f"⛂ {index:02d} › <code>{html.escape(emoji_id)}</code>")
+            lines.append(f"{index} <code>{html.escape(emoji_id)}</code>")
         lines.extend([
             "",
             "[[RICH_DIVIDER]]",
             "",
             "✓ شناسه با موفقیت دریافت شد.",
-            "⛂ این ID را می‌توانیم در Railway برای Custom Emoji سیستم SALF1 قرار دهیم.",
+            "این شناسه برای ایموجی دکمه‌های سلف استفاده می‌شود.",
         ])
         await bot_send(chat["id"], "\n".join(lines))
         return
@@ -14855,11 +14584,11 @@ async def process_bot_message(message: dict):
         bot_states[user_id] = "emojiid"
         await bot_send(
             chat["id"],
-            """<b>◈ SALF1 · Custom Emoji ID</b>
+            """<b>Sᴀʟғ1 · شناسه ایموجی</b>
 
-⛂ حالت دریافت ID فعال شد.
-⛂ حالا یک یا چند Custom Emoji پرمیوم را در یک پیام بفرست.
-⛂ ID واقعی Telegram را از همان پیام استخراج می‌کنم.
+دریافت شناسه روشن شد.
+ایموجی پرمیوم را در یک پیام بفرستید.
+شناسه واقعی آن خوانده می‌شود.
 
 ★ فقط Custom Emoji ارسال کن؛ ایموجی معمولی ID ندارد.
 ★ برای لغو، /cancel را بفرست."""
@@ -14878,30 +14607,27 @@ async def process_bot_message(message: dict):
         except ValueError as exc:
             first = text.strip().split(maxsplit=1)[0].lstrip("/").casefold() if text.strip() else ""
             if first in {"شارژ", "charge", "credit", "افزایش"}:
-                await bot_send(chat["id"], f"<b>◈ خطای شارژ</b>\\n\\n⛂ {html.escape(str(exc))}\\n\\nمثال: <code>شارژ 7253338062 1000</code>")
+                await bot_send(chat["id"], f"شارژ انجام نشد. {html.escape(str(exc))} نمونه شارژ 7253338062 1000 است.")
                 return
             charge = None
         if charge:
             target_id, amount = charge
             target_row = await db_user(str(target_id))
             if not target_row:
-                await bot_send(chat["id"], "⛂ کاربر موردنظر در دیتابیس پیدا نشد.")
+                await bot_send(chat["id"], "کاربر پیدا نشد.")
                 return
             bot_states[user_id] = {"state": "admin_charge_confirm", "target_id": target_id, "amount": amount}
             current = int(target_row["tron_balance"])
             await bot_send(
                 chat["id"],
-                f"""<b>◈ تأیید شارژ</b>
-
-⛂ شناسه : <code>{target_id}</code>
-⛂ موجودی فعلی : <b>{current:,}</b> جم
-⛂ مقدار شارژ : <b>+{amount:,}</b> جم
-⛂ موجودی پس از شارژ : <b>{current + amount:,}</b> جم
-
-★ شارژ فقط بعد از تأیید شما ثبت می‌شود.""",
+                capability_page("تأیید شارژ", "شارژ بعد از تأیید شما ثبت می‌شود.",
+                    [("شناسه", target_id), ("موجودی فعلی", f"{current:,} جم"),
+                     ("مقدار شارژ", f"{amount:,} جم"),
+                     ("موجودی پس از شارژ", f"{current + amount:,} جم")],
+                    "برای ثبت شارژ تأیید شارژ را بزنید."),
                 {"inline_keyboard": [
-                    [{"text": "✓ تأیید شارژ", "callback_data": "admin_charge_confirm"}],
-                    [{"text": "× لغو", "callback_data": "admin_charge_cancel"}],
+                    [{"text": "› تأیید شارژ", "callback_data": "admin_charge_confirm"}],
+                    [{"text": "› لغو", "callback_data": "admin_charge_cancel"}],
                 ]},
             )
             return
@@ -14927,7 +14653,7 @@ async def process_bot_message(message: dict):
     if normalized in {"راهنما", "help"}:
         await bot_send(
             chat["id"],
-            "<b>◈ راهنمای سریع SALF1</b>\\n\\n⛂ مدیریت سلف\\n⛂ الماس رایگان\\n⛂ پنل\\n⛂ موجودی\\n⛂ وضعیت سلف\\n⛂ لغو",
+            capability_page("راهنمای سریع", "دستورهای اصلی سلف اینجاست.", [("پنل", "باز کردن پنل"), ("موجودی", "دیدن موجودی"), ("وضعیت سلف", "دیدن وضعیت"), ("لغو", "لغو کار جاری")], "دستور مورد نظر را بنویسید."),
             main_menu_markup(),
         )
         return
@@ -15089,10 +14815,10 @@ async def process_callback(callback_query: dict):
 
     if data in {"admin_charge", "admin_balance", "admin_close", "admin_charge_confirm", "admin_charge_cancel"}:
         if not await is_admin_user(user_id, from_user.get("username")):
-            await bot_edit(chat_id, message_id, "⛂ دسترسی این بخش برای شما فعال نیست.")
+            await bot_edit(chat_id, message_id, "دسترسی این بخش برای شما فعال نیست.")
             return
         if data == "admin_close":
-            await bot_edit(chat_id, message_id, "<b>◈ ADMIN CENTER</b>\\n\\nپنل بسته شد.")
+            await bot_edit(chat_id, message_id, "پنل بسته شد. برای باز کردن دوباره بنویسید پنل.")
             return
         if data == "admin_balance":
             await bot_edit(chat_id, message_id, await admin_panel_text(), admin_panel_markup())
@@ -15100,55 +14826,48 @@ async def process_callback(callback_query: dict):
         if data == "admin_charge":
             await bot_edit(
                 chat_id, message_id,
-                """<b>◈ شارژ جم</b>
-
-فرمت:
-<code>شارژ شناسه مقدار</code>
-
-مثال:
-<code>شارژ 7253338062 1000</code>""",
+                capability_page("شارژ جم", "شارژ مستقیم از این بخش است.", [],
+                    "بنویسید شارژ و شناسه و مقدار را بیاورید.",
+                    extra="<code>شارژ 7253338062 1000</code>"),
                 {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "home"}]]},
             )
             return
         pending = bot_states.get(user_id)
         if not isinstance(pending, dict) or pending.get("state") != "admin_charge_confirm":
-            await bot_edit(chat_id, message_id, "⛂ درخواست شارژ منقضی شده است.", admin_panel_markup())
+            await bot_edit(chat_id, message_id, "درخواست شارژ تمام شده است.", admin_panel_markup())
             return
         target_id = int(pending["target_id"])
         amount = int(pending["amount"])
         if data == "admin_charge_cancel":
             bot_states.pop(user_id, None)
-            await bot_edit(chat_id, message_id, "<b>× شارژ لغو شد.</b>", admin_panel_markup())
+            await bot_edit(chat_id, message_id, "شارژ لغو شد.", admin_panel_markup())
             return
         try:
             new_balance = await admin_credit_balance(user_id, target_id, amount)
         except LookupError:
             bot_states.pop(user_id, None)
-            await bot_edit(chat_id, message_id, "⛂ کاربر موردنظر دیگر در دیتابیس وجود ندارد.", admin_panel_markup())
+            await bot_edit(chat_id, message_id, "کاربر پیدا نشد.", admin_panel_markup())
             return
         except Exception as exc:
             print(f"Admin credit failed for {user_id}: {type(exc).__name__}: {exc}")
             bot_states.pop(user_id, None)
-            await bot_edit(chat_id, message_id, "⛂ شارژ انجام نشد. تغییر موجودی ثبت نشده است.", admin_panel_markup())
+            await bot_edit(chat_id, message_id, "شارژ انجام نشد. موجودی تغییر نکرد.", admin_panel_markup())
             return
         bot_states.pop(user_id, None)
         notify = await bot_send(
             target_id,
-            f"""<b>◈ شارژ حساب SALF1</b>
-
-⛂ مبلغ شارژ : <b>+{amount:,} جم ترون</b>
-⛂ موجودی جدید : <b>{new_balance:,} جم ترون</b>
-
-✓ شارژ با موفقیت در حساب شما ثبت شد."""
+            capability_page("شارژ حساب", "شارژ در حساب شما ثبت شد.",
+                [("مبلغ شارژ", f"{amount:,} جم"),
+                 ("موجودی تازه", f"{new_balance:,} جم")],
+                "برای دیدن موجودی بنویسید موجودی.")
         )
         await bot_edit(
             chat_id, message_id,
-            f"""<b>✓ شارژ با موفقیت انجام شد</b>
-
-⛂ کاربر : <code>{target_id}</code>
-⛂ مقدار : <b>+{amount:,} جم</b>
-⛂ موجودی جدید : <b>{new_balance:,} جم</b>
-⛂ پیام کاربر : {"● ارسال شد" if notify and notify.get("ok") else "○ ارسال نشد"}""",
+            capability_page("شارژ انجام شد", "موجودی کاربر تازه شد.",
+                [("کاربر", target_id), ("مقدار", f"{amount:,} جم"),
+                 ("موجودی تازه", f"{new_balance:,} جم"),
+                 ("پیام کاربر", "فرستاده شد" if notify and notify.get("ok") else "فرستاده نشد")],
+                "شارژ در حساب کاربر ثبت شده است."),
             admin_panel_markup(),
         )
         return
@@ -15638,7 +15357,7 @@ async def process_callback(callback_query: dict):
             await bot_edit(
                 chat_id,
                 message_id,
-                await call_presence_page(user_id, "ابتدا اکانت تلگرام را متصل کنید."),
+                await call_presence_page(user_id, "ابتدا حساب تلگرام را متصل کنید."),
             )
             return
         if call_presence_controller is None:
@@ -15741,10 +15460,10 @@ async def process_callback(callback_query: dict):
         par_settings = await _par_settings(str(user_id))
         if par_settings.get("enabled"):
             par_reply, _ = await _par_apply_action(str(user_id), "disable")
-            note = "پاسخ خودکار پیوی غیرفعال شد."
+            note = "پاسخ خودکار پیام خصوصی غیرفعال شد."
         else:
             par_reply, _ = await _par_apply_action(str(user_id), "enable")
-            note = ("پاسخ خودکار پیوی فعال شد. فقط هنگام آفلاین بودن "
+            note = ("پاسخ خودکار پیام خصوصی فعال شد. فقط هنگام آفلاین بودن "
                     "ارسال می‌شود."
                     if (await _par_settings(str(user_id))).get("enabled")
                     else "نخست متن پاسخ را تنظیم کنید.")
@@ -15832,7 +15551,7 @@ async def process_callback(callback_query: dict):
             return
         client = clients.get(str(user_id))
         if client is None or not client.is_connected():
-            await bot_edit(chat_id, message_id, "ابتدا اکانت تلگرام را متصل کنید.")
+            await bot_edit(chat_id, message_id, "ابتدا حساب تلگرام را متصل کنید.")
             return
         try:
             entity = await client.get_entity(target_group)
@@ -15927,7 +15646,7 @@ async def process_callback(callback_query: dict):
 
 راهنما
 
-این صفحه وضعیت اتصال اکانت و سرویس SALF1 را نشان می‌دهد.""",
+این صفحه وضعیت اتصال حساب و سرویس SALF1 را نشان می‌دهد.""",
             {"inline_keyboard":[[{"text":"‹ بازگشت","callback_data":"panel_self"}]]},
         )
         return
@@ -16437,7 +16156,7 @@ PV یا گروه را در پیام بعدی ارسال کنید.
             )
             if blocker:
                 messages = {
-                    "account_disconnected": "نشست حساب تلگرام متصل نیست. ابتدا اتصال اکانت را از پنل بررسی و دوباره برقرار کن.",
+                    "account_disconnected": "نشست حساب تلگرام متصل نیست. ابتدا اتصال حساب را از پنل بررسی و دوباره برقرار کن.",
                     "salf_disabled": "سلف خاموش است. ابتدا سلف را از بخش مدیریت روشن کن.",
                     "destination_missing": "هیچ مقصدی برای ساعت انتخاب نشده است. ابتدا حداقل یکی از «نام»، «Bio» یا «نام خانوادگی» را در بخش مقصدهای ساعت فعال کن.",
                 }
@@ -16692,7 +16411,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
     if data == "clock_force_sync":
         result = await clock_apply_now(user_id, force=True)
         config = await clock_get_settings(user_id)
-        notice = "اعمال آزمایشی انجام شد." if result.get("ok") else "اعمال فوری انجام نشد؛ وضعیت اتصال اکانت را بررسی کنید."
+        notice = "اعمال آزمایشی انجام شد." if result.get("ok") else "اعمال فوری انجام نشد؛ وضعیت اتصال حساب را بررسی کنید."
         await bot_edit(chat_id, message_id, await clock_page_text(user_id, "preview"), clock_page_markup("preview", config))
         await bot_send(chat_id, notice)
         return
@@ -16905,13 +16624,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
     if data in {"feature_date","feature_counter","feature_activity","feature_auto_text"}:
         await bot_edit(
             chat_id, message_id,
-            """<b>Sᴀʟғ1 · قابلیت سلف</b>
-
-این بخش در قابلیت‌های سلف قرار دارد.
-
-راهنما
-
-ساعت اولین ماژول اجرایی است و ماژول‌های بعدی روی همین معماری مستقل اضافه می‌شوند.""",
+            capability_page("قابلیت‌های سلف", "هر قابلیت را از همین‌جا تنظیم کنید.", [], "قابلیت مورد نظر را انتخاب کنید."),
             {"inline_keyboard":[[{"text":"‹ بازگشت به قابلیت‌ها","callback_data":"self_features"}]]},
         )
         return
@@ -16921,7 +16634,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         titles = {"account":"حساب کاربری","automation":"اتوماسیون","protection":"محافظت","tools":"ابزارها","system":"سیستم"}
         title = titles.get(section)
         if title:
-            await bot_edit(chat_id, message_id, f"<b>◈ Sᴀʟғ1 · {html.escape(title)}</b>\n\n⛂ - این بخش آماده مدیریت اختصاصی است.\n⛂ - قابلیت‌های این بخش در ادامه فعال می‌شوند.", {"inline_keyboard":[[{"text":"‹ بازگشت به Panel","callback_data":"panel"}]]})
+            await bot_edit(chat_id, message_id, capability_page(html.escape(title), "این بخش از پنل سلف است.", [], "بخش مورد نظر را از دکمه‌های زیر انتخاب کنید."), {"inline_keyboard":[[{"text":"‹ بازگشت","callback_data":"panel"}]]})
         return
 
     if data == "home":
@@ -16957,12 +16670,9 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             await bot_edit(
                 chat_id,
                 message_id,
-                """<b>◈ اکانت از قبل متصل است</b>
-
-⛂ - Session فعال است.
-⛂ - برای اتصال دوباره، ابتدا «خروج اکانت» را انتخاب کنید.
-
-● وضعیت: فعال""",
+                capability_page("اتصال حساب", "حساب از قبل متصل است.",
+                    [("وضعیت", "متصل")],
+                    "برای اتصال دوباره اول قطع اتصال حساب را بزنید."),
                 await user_manage_markup(user_id),
             )
             return
@@ -16972,7 +16682,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             await bot_edit(
                 chat_id,
                 message_id,
-                "⛂ پنل ورود امن هنوز تنظیم نشده است.",
+                "پنل ورود امن هنوز آماده نیست.",
                 await user_manage_markup(user_id),
             )
             return
@@ -16981,16 +16691,12 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         await bot_edit(
             chat_id,
             message_id,
-            """<b>◈ ورود امن اکانت</b>
-
-⛂ - برای اتصال اکانت، پنل ورود امن را باز کنید.
-⛂ - کد ورود و رمز دو مرحله‌ای داخل چت بات دریافت نمی‌شود.
-⛂ - اعتبار لینک ورود محدود است و فقط برای همین اکانت ساخته شده.
-
-★ پس از تکمیل ورود، همین‌جا نتیجه اتصال نمایش داده می‌شود.""",
+            capability_page("ورود امن حساب", "حساب تلگرام از پنل امن متصل می‌شود.",
+                [("کد ورود", "فقط در پنل امن"), ("اعتبار لینک", "محدود")],
+                "کد ورود و رمز دو مرحله‌ای را در چت نفرستید. نتیجه اتصال همین‌جا نشان داده می‌شود."),
             {
                 "inline_keyboard": [
-                    [{"text": "◈ باز کردن پنل ورود امن", "url": login_url}],
+                    [{"text": "› باز کردن پنل ورود", "url": login_url}],
                     [{"text": "‹ لغو ورود", "callback_data": "cancel_login"}],
                     [{"text": "‹ بازگشت", "callback_data": "manage"}],
                 ]
@@ -17034,46 +16740,38 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                     else "در حال بررسی"
                 )
                 summary = (
-                    "اکانت متصل است و وضعیت حضور بات قابل بررسی است."
+                    "حساب متصل است و حضور بات در حال بررسی است."
                     if bot_state == "unknown"
-                    else "اکانت متصل است و وضعیت حضور بات تأیید شده است."
+                    else "حساب متصل است و حضور بات تأیید شده است."
                     if bot_state == "present"
-                    else "اکانت متصل است و حضور بات در حساب تأیید نشده است."
+                    else "حساب متصل است و حضور بات تأیید نشده است."
                 )
             else:
                 account_presence = "قابل بررسی نیست"
                 summary = (
-                    "اکانت تلگرام شما هنوز متصل نشده است. برای استفاده از سلف، ابتدا اکانت خود را متصل کنید. پس از اتصال، وضعیت اکانت و حضور بات به‌صورت خودکار بررسی می‌شود."
+                    "حساب تلگرام هنوز متصل نشده است. اول حساب را متصل کنید."
                 )
-            text = f"""<b>Sᴀʟғ1 · وضعیت اکانت</b>
-
-<b>وضعیت فعلی</b>
-
-اتصال اکانت : {"متصل" if connected else "متصل نیست"}
-حضور بات در حساب : {account_presence}
-وضعیت سلف : {"فعال" if enabled else "خاموش"}
-پلن : {"نامحدود" if unlimited else "رایگان"}
-
-[[RICH_DIVIDER]]
-
-<b>نتیجه</b>
-
-<blockquote>{summary}</blockquote>"""
+            text = capability_page("وضعیت حساب", "اتصال حساب و وضعیت سلف اینجاست.",
+                [("اتصال حساب", "متصل" if connected else "متصل نیست"),
+                 ("حضور بات در حساب", account_presence),
+                 ("وضعیت سلف", "روشن" if enabled else "خاموش"),
+                 ("اشتراک", "نامحدود" if unlimited else "رایگان")],
+                summary)
             markup = {
                 "inline_keyboard": [
                     [
-                        {"text": "مشخصات اکانت ›", "callback_data": "account_details"},
-                        {"text": "وضعیت حضور بات ›", "callback_data": "account_presence"},
+                        {"text": "› مشخصات حساب", "callback_data": "account_details"},
+                        {"text": "› حضور بات در حساب", "callback_data": "account_presence"},
                     ],
                     [
-                        {"text": "وضعیت سلف ›", "callback_data": "account_salf"},
-                        {"text": "سلامت سیستم ›", "callback_data": "account_health"},
+                        {"text": "› وضعیت سلف", "callback_data": "account_salf"},
+                        {"text": "› سلامت سلف", "callback_data": "account_health"},
                     ],
                     [
-                        {"text": "بررسی وضعیت ›", "callback_data": "account_check"},
+                        {"text": "› بررسی وضعیت", "callback_data": "account_check"},
                     ],
                     [
-                        {"text": "بروزرسانی ›", "callback_data": "account_refresh"},
+                        {"text": "› تازه‌سازی", "callback_data": "account_refresh"},
                         {"text": "‹ بازگشت", "callback_data": "manage"},
                     ],
                 ]
@@ -17083,9 +16781,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
         if data == "account_details":
             if not connected:
-                text = """<b>Sᴀʟғ1 · مشخصات اکانت</b>
-
-<blockquote>اکانت تلگرام شما هنوز متصل نشده است. برای نمایش مشخصات اکانت، ابتدا اتصال اکانت را انجام دهید.</blockquote>"""
+                text = capability_page("مشخصات حساب", "حساب تلگرام هنوز متصل نشده است.", [("اتصال حساب", "متصل نیست")], "اول حساب را از مدیریت سلف متصل کنید.")
             else:
                 name = " ".join(
                     part for part in [
@@ -17094,12 +16790,10 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                     ] if part
                 ) or (str(row["first_name"]) if row else "ثبت نشده")
                 username = f"@{user.get('username')}" if user.get("username") else "ثبت نشده"
-                text = f"""<b>Sᴀʟғ1 · مشخصات اکانت</b>
-
-نام : {html.escape(name)}
-نام کاربری : {html.escape(username)}
-شناسه : <code>{int(user.get("id") or user_id)}</code>
-اتصال اکانت : متصل"""
+                text = capability_page("مشخصات حساب", "مشخصات حساب متصل اینجاست.",
+                    [("نام", html.escape(name)), ("نام کاربری", html.escape(username)),
+                     ("شناسه", int(user.get("id") or user_id)), ("اتصال حساب", "متصل")],
+                    "این مشخصات از حساب تلگرام متصل خوانده می‌شود.")
             await bot_edit(
                 chat_id,
                 message_id,
@@ -17124,18 +16818,16 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             if not connected:
                 state_text = "قابل بررسی نیست"
                 access_text = "قابل بررسی نیست"
-                error_text = "اکانت متصل نیست"
-            text = f"""<b>Sᴀʟғ1 · وضعیت حضور بات</b>
-
-بات : @FarvahrSelfBot
-حضور در حساب : {state_text}
-دسترسی بات : {access_text}
-آخرین بررسی : {html.escape(str(checked_at))}
-علت خطا : {html.escape(str(error_text))}"""
+                error_text = "حساب متصل نیست"
+            text = capability_page("حضور بات در حساب", "دسترسی بات پنل به حساب اینجاست.",
+                [("بات پنل", "@FarvahrSelfBot"), ("حضور در حساب", state_text),
+                 ("دسترسی بات", access_text), ("آخرین بررسی", html.escape(str(checked_at))),
+                 ("خطا", html.escape(str(error_text)))],
+                "بات پنل باید در حساب حاضر باشد تا پنل کار کند.")
             markup = {
                 "inline_keyboard": [
-                    [{"text": "بررسی دوباره ›", "callback_data": "account_check"}],
-                    [{"text": "اخراج بات ›", "callback_data": "account_kick"}],
+                    [{"text": "› بررسی دوباره", "callback_data": "account_check"}],
+                    [{"text": "› اخراج بات", "callback_data": "account_kick"}],
                     [{"text": "‹ بازگشت", "callback_data": "account_status"}],
                 ]
             }
@@ -17158,7 +16850,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 test_text = "قابل بررسی نیست"
                 balance_text = f"{balance:,} جم"
                 run_text = "متوقف"
-                reason_text = "اکانت متصل نیست"
+                reason_text = "حساب متصل نیست"
             else:
                 test_text = "فعال" if trial_active else "پایان‌یافته"
                 balance_text = f"{balance:,} جم"
@@ -17170,20 +16862,18 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                     if balance <= 0 and not trial_active
                     else "توسط کاربر خاموش شده"
                 )
-            text = f"""<b>Sᴀʟғ1 · وضعیت سلف</b>
-
-وضعیت سلف : {"فعال" if enabled else "خاموش"}
-پلن : {"نامحدود" if unlimited else "رایگان"}
-موجودی : {balance_text}
-تست : {test_text}
-وضعیت اجرا : {run_text}
-دلیل خاموش بودن : {reason_text}"""
+            text = capability_page("وضعیت سلف", "روشن بودن سلف و موجودی اینجاست.",
+                [("وضعیت سلف", "روشن" if enabled else "خاموش"),
+                 ("اشتراک", "نامحدود" if unlimited else "رایگان"),
+                 ("موجودی", balance_text), ("دوره آزمایشی", test_text),
+                 ("اجرا", run_text), ("دلیل خاموش بودن", reason_text)],
+                "سلف روشن در هر دقیقه 1 جم مصرف می‌کند.")
             controls = []
             if connected:
                 if enabled:
-                    controls.append({"text": "خاموش کردن سلف ›", "callback_data": "disable"})
+                    controls.append({"text": "› خاموش کردن سلف", "callback_data": "disable"})
                 else:
-                    controls.append({"text": "روشن کردن سلف ›", "callback_data": "enable"})
+                    controls.append({"text": "› روشن کردن سلف", "callback_data": "enable"})
             controls.append({"text": "‹ بازگشت", "callback_data": "account_status"})
             await bot_edit(
                 chat_id,
@@ -17199,18 +16889,18 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             h_bot = health_result.get("bot_presence_state", "unknown")
             h_enabled = bool(health_result.get("salf_enabled"))
             health_ok = h_connected and h_bot == "present"
-            text = f"""<b>Sᴀʟғ1 · سلامت سیستم</b>
-
-اتصال اکانت : {"سالم" if h_connected else "برقرار نیست"}
-حضور بات : {"تأیید شد" if h_bot == "present" else "تأیید نشد" if h_bot == "absent" else "قابل بررسی نیست"}
-وضعیت سلف : {"فعال" if h_enabled else "خاموش"}
-نتیجه نهایی : {"سالم و آماده استفاده" if health_ok else "نیازمند بررسی"}"""
+            text = capability_page("سلامت سلف", "اتصال حساب و بات پنل اینجاست.",
+                [("اتصال حساب", "سالم" if h_connected else "برقرار نیست"),
+                 ("حضور بات", "تأیید شد" if h_bot == "present" else "تأیید نشد" if h_bot == "absent" else "قابل بررسی نیست"),
+                 ("وضعیت سلف", "روشن" if h_enabled else "خاموش"),
+                 ("نتیجه", "آماده استفاده" if health_ok else "نیازمند بررسی")],
+                "اگر نتیجه آماده استفاده نیست بررسی دوباره را بزنید.")
             await bot_edit(
                 chat_id,
                 message_id,
                 text,
                 {"inline_keyboard": [
-                    [{"text": "بررسی دوباره ›", "callback_data": "account_check"}],
+                    [{"text": "› بررسی دوباره", "callback_data": "account_check"}],
                     [{"text": "‹ بازگشت", "callback_data": "account_status"}],
                 ]},
             )
@@ -17223,29 +16913,25 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             c_enabled = bool(checked.get("salf_enabled"))
             check_ok = c_connected and c_bot == "present"
             check_summary = (
-                "اکانت متصل است و حضور بات تأیید شد."
+                "حساب متصل است و حضور بات تأیید شد."
                 if check_ok
-                else "اکانت متصل است اما حضور بات تأیید نشد."
+                else "حساب متصل است و حضور بات تأیید نشد."
                 if c_connected and c_bot == "absent"
-                else "اکانت متصل است اما وضعیت حضور بات هنوز قابل تأیید نیست."
+                else "حساب متصل است و حضور بات هنوز تأیید نشده است."
                 if c_connected
-                else "اکانت تلگرام شما هنوز متصل نشده است. برای استفاده از سلف، ابتدا اکانت خود را متصل کنید. پس از اتصال، وضعیت اکانت و حضور بات به‌صورت خودکار بررسی می‌شود."
+                else "حساب تلگرام هنوز متصل نشده است. اول حساب را متصل کنید."
             )
-            text = f"""<b>Sᴀʟғ1 · بررسی وضعیت</b>
-
-اتصال اکانت : {"متصل" if c_connected else "متصل نیست"}
-حضور بات : {"حاضر" if c_bot == "present" else "حاضر نیست" if c_bot == "absent" else "قابل بررسی نیست"}
-وضعیت سلف : {"فعال" if c_enabled else "خاموش"}
-
-[[RICH_DIVIDER]]
-
-<blockquote>{check_summary}</blockquote>"""
+            text = capability_page("بررسی وضعیت", "نتیجه بررسی تازه اینجاست.",
+                [("اتصال حساب", "متصل" if c_connected else "متصل نیست"),
+                 ("حضور بات", "حاضر" if c_bot == "present" else "حاضر نیست" if c_bot == "absent" else "قابل بررسی نیست"),
+                 ("وضعیت سلف", "روشن" if c_enabled else "خاموش")],
+                check_summary)
             await bot_edit(
                 chat_id,
                 message_id,
                 text,
                 {"inline_keyboard": [
-                    [{"text": "بررسی دوباره ›", "callback_data": "account_check"}],
+                    [{"text": "› بررسی دوباره", "callback_data": "account_check"}],
                     [{"text": "‹ بازگشت", "callback_data": "account_status"}],
                 ]},
             )
@@ -17257,7 +16943,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             message_id,
             """<b>Sᴀʟғ1 · اخراج بات</b>
 
-<blockquote>با انجام این عملیات، دسترسی سلف به @FarvahrSelfBot از این اکانت قطع می‌شود. این عملیات اتصال اکانت را قطع نمی‌کند.</blockquote>""",
+<blockquote>با انجام این عملیات، دسترسی سلف به @FarvahrSelfBot از این حساب قطع می‌شود. این عملیات اتصال حساب را قطع نمی‌کند.</blockquote>""",
             {"inline_keyboard": [
                 [{"text": "تأیید اخراج ›", "callback_data": "account_kick_confirm"}],
                 [{"text": "‹ انصراف", "callback_data": "account_presence"}],
@@ -17270,7 +16956,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             await bot_edit(
                 chat_id,
                 message_id,
-                "<b>Sᴀʟғ1 · اخراج بات</b>\n\nاکانت متصل نیست و عملیات انجام نشد.",
+                "<b>Sᴀʟғ1 · اخراج بات</b>\n\nحساب متصل نیست و عملیات انجام نشد.",
                 {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "account_presence"}]]},
             )
             return
@@ -17295,7 +16981,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 message_id,
                 """<b>Sᴀʟғ1 · اخراج بات</b>
 
-<blockquote>بات از این اکانت اخراج شد. اکانت تلگرام همچنان متصل است و سلف خاموش شد.</blockquote>""",
+<blockquote>بات از این حساب اخراج شد. حساب تلگرام همچنان متصل است و سلف خاموش شد.</blockquote>""",
                 {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "account_status"}]]},
             )
         except Exception as exc:
@@ -17305,7 +16991,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 message_id,
                 """<b>Sᴀʟғ1 · اخراج بات</b>
 
-<blockquote>اخراج بات انجام نشد. اتصال اکانت و وضعیت سلف تغییر نکرد.</blockquote>""",
+<blockquote>اخراج بات انجام نشد. اتصال حساب و وضعیت سلف تغییر نکرد.</blockquote>""",
                 {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "account_presence"}]]},
             )
         return
@@ -17316,7 +17002,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             await bot_edit(
                 chat_id,
                 message_id,
-                "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nابتدا اکانت خود را متصل کنید.",
+                "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nاول حساب را متصل کنید.",
                 {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "account_status"}]]},
             )
             return
@@ -17340,7 +17026,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             await bot_edit(
                 chat_id,
                 message_id,
-                "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nاعتبار کافی نیست.",
+                "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nموجودی کافی نیست.",
                 {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "account_salf"}]]},
             )
             return
@@ -17349,9 +17035,9 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         await bot_edit(
             chat_id,
             message_id,
-            "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nسلف روشن شد و اجرای سرویس ادامه پیدا می‌کند.",
+            "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nسلف روشن شد.",
             {"inline_keyboard": [
-                [{"text": "وضعیت سلف ›", "callback_data": "account_salf"}],
+                [{"text": "› وضعیت سلف", "callback_data": "account_salf"}],
                 [{"text": "‹ بازگشت", "callback_data": "account_status"}],
             ]},
         )
@@ -17363,7 +17049,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             await bot_edit(
                 chat_id,
                 message_id,
-                "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nاکانت متصل نیست.",
+                "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nحساب متصل نیست.",
                 {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "account_status"}]]},
             )
             return
@@ -17379,9 +17065,9 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         await bot_edit(
             chat_id,
             message_id,
-            "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nسلف خاموش شد. اتصال اکانت و حضور بات مستقل باقی می‌ماند.",
+            "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nسلف خاموش شد. اتصال حساب باقی می‌ماند.",
             {"inline_keyboard": [
-                [{"text": "روشن کردن سلف ›", "callback_data": "enable"}],
+                [{"text": "› روشن کردن سلف", "callback_data": "enable"}],
                 [{"text": "‹ بازگشت", "callback_data": "account_status"}],
             ]},
         )
@@ -17410,7 +17096,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 await bot_edit(
                     chat_id,
                     message_id,
-                    "⛂ خروج امن از حساب تلگرام تأیید نشد.\n\nSession ذخیره‌شده حذف نشد.",
+                    "خروج از حساب تأیید نشد. اتصال حساب حذف نشد.",
                     await user_manage_markup(user_id),
                 )
                 print(
@@ -17439,7 +17125,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         await bot_edit(
             chat_id,
             message_id,
-            "○ <b>اکانت از SALF1 خارج شد.\\n\\nبرای اتصال دوباره، ورود اکانت را انتخاب کنید.</b>",
+            capability_page("قطع اتصال حساب", "حساب از سلف جدا شد.", [("وضعیت", "متصل نیست")], "برای اتصال دوباره اتصال حساب را بزنید."),
             await user_manage_markup(user_id),
         )
         return
@@ -17451,57 +17137,39 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
     if data == "shop":
         await bot_edit(chat_id, message_id,
-            """<b>◈ Sᴀʟғ1 · Gᴇᴍ Sʜᴏᴘ</b>
-
-خرید و مدیریت جم سلف.
-
-[[RICH_DIVIDER]]""",
+            capability_page("خرید جم", "خرید جم و دیدن موجودی اینجاست.",
+                [("مصرف سلف روشن", "1 جم در دقیقه")],
+                "بسته مورد نظر را انتخاب کنید."),
             shop_markup())
         return
 
     if data in {"shop_buy", "shop_packages"}:
         await bot_edit(chat_id, message_id,
-            """<b>◈ Sᴀʟғ1 · Gᴇᴍ Pᴀᴄᴋᴀɢᴇs</b>
-
-بسته موردنظر خود را انتخاب کنید.
-
-[[RICH_DIVIDER]]""",
+            capability_page("بسته‌های جم", "بسته مورد نظر را انتخاب کنید.",
+                [("مصرف سلف روشن", "1 جم در دقیقه")],
+                "بعد از پرداخت جم به موجودی اضافه می‌شود."),
             package_markup())
         return
 
     if data.startswith("package_"):
         packages = {
-            "package_60": ("۱ ساعت", 60),
-            "package_1440": ("تست ۲۴ ساعته", 1440),
-            "package_10080": ("اقتصادی · ۷ روز", 10080),
-            "package_43200": ("محبوب · ۳۰ روز", 43200),
-            "package_86400": ("ویژه · ۶۰ روز", 86400),
+            "package_60": ("1 ساعت", 60),
+            "package_1440": ("24 ساعت", 1440),
+            "package_10080": ("7 روز", 10080),
+            "package_43200": ("30 روز", 43200),
+            "package_86400": ("60 روز", 86400),
         }
         item = packages.get(data)
         if item:
             title, amount = item
             await bot_edit(chat_id, message_id,
-                f"""<b>◈ Pᴇʀsɪᴀɴ Sᴇʟғ Bᴏᴛ · Pᴀᴄᴋᴀɢᴇ</b>
-
-مـشـخـصـات بـسـتـه
-
-⛂ - بسته : <b>{title}</b>
-⛂ - مقدار : <b>{amount:,} جم</b>
-⛂ - مصرف : <b>1 جم / دقیقه</b>
-
-[[RICH_DIVIDER]]
-
-وضعیت خرید
-
-⛂ - مبلغ قابل پرداخت : در مرحله فروش
-⛂ - وضعیت پرداخت : در انتظار پرداخت
-
-[[RICH_DIVIDER]]
-
-- پس از تایید پرداخت جم‌ها به موجودی شما اضافه می‌شوند.
-- تا قبل از تایید نهایی موجودی حساب شما تغییری نمی‌کند.""",
+                capability_page("بسته جم", "مشخصات بسته انتخاب شده اینجاست.",
+                    [("بسته", title), ("مقدار", f"{amount:,} جم"),
+                     ("مصرف سلف روشن", "1 جم در دقیقه"),
+                     ("وضعیت پرداخت", "در انتظار پرداخت")],
+                    "بعد از تأیید پرداخت جم به موجودی اضافه می‌شود. تا قبل از آن موجودی تغییر نمی‌کند."),
                 {"inline_keyboard": [
-                    [{"text": "‹ ادامه پرداخت", "callback_data": f"payment_{data.removeprefix('package_')}"}],
+                    [{"text": "› ادامه پرداخت", "callback_data": f"payment_{data.removeprefix('package_')}"}],
                     [{"text": "‹ بازگشت", "callback_data": "shop_packages"}],
                 ]})
             return
@@ -17517,20 +17185,15 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         }
         item = package_names.get(package_id)
         if not item:
-            await bot_edit(chat_id, message_id, "⛂ بسته موردنظر پیدا نشد.", package_markup())
+            await bot_edit(chat_id, message_id, "بسته پیدا نشد.", package_markup())
             return
         title, amount = item
         await bot_edit(
             chat_id, message_id,
-            f"""<b>◈ پرداخت جم</b>
-
-⛂ بسته : <b>{title}</b>
-⛂ مقدار : <b>{amount:,} جم ترون</b>
-⛂ مصرف : <b>1 جم / دقیقه</b>
-
-[[RICH_DIVIDER]]
-
-روش پرداخت را انتخاب کنید.""",
+            capability_page("پرداخت جم", "روش پرداخت را انتخاب کنید.",
+                [("بسته", title), ("مقدار", f"{amount:,} جم"),
+                 ("مصرف سلف روشن", "1 جم در دقیقه")],
+                "بعد از تأیید پرداخت جم به موجودی اضافه می‌شود."),
             payment_markup(package_id),
         )
         return
@@ -17552,33 +17215,21 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
     if data in {"shop_history", "shop_discount", "shop_support"}:
         if data == "shop_history":
-            text = """<b>◈ تاریخچه خرید</b>
-
-⛂ - تاریخچه خرید و شارژ جم در این بخش نمایش داده می‌شود."""
+            text = capability_page("تاریخچه خرید", "خرید و شارژ جم شما اینجاست.", [], "تاریخچه خرید شما در این بخش نمایش داده می‌شود.")
         elif data == "shop_discount":
-            text = """<b>◈ کد تخفیف</b>
-
-⛂ - کد تخفیف خود را در این بخش وارد کنید."""
+            text = capability_page("کد تخفیف", "کد تخفیف خرید جم را وارد کنید.", [], "کد تخفیف خود را در این بخش وارد کنید.")
         else:
-            text = """<b>◈ پشتیبانی خرید</b>
-
-⛂ - برای پیگیری خرید، پرداخت یا مشکل دریافت جم از این بخش استفاده کنید."""
+            text = capability_page("پشتیبانی خرید", "پیگیری خرید جم از این بخش است.", [], "برای پیگیری خرید و پرداخت و دریافت جم از این بخش استفاده کنید.")
         await bot_edit(chat_id, message_id, text, shop_markup())
         return
 
     if data == "support":
-        support_text = """<b>Sᴀʟғ1 · پشتیبانی</b>
-
-<blockquote>برای ارتباط با پشتیبانی فروهر سلف دکمه زیر را بزنید.</blockquote>
-"""
+        support_text = capability_page("پشتیبانی", "پاسخ پرسش‌های شما اینجاست.", [], "برای ارتباط با پشتیبانی فروهر سلف دکمه زیر را بزنید.")
         await bot_edit(chat_id, message_id, support_text, support_markup())
         return
 
     if data == "channel":
-        channel_text = """<b>Sᴀʟғ1 · کانال فروهر سلف</b>
-
-<blockquote>خبرهای تازه و اطلاعیه‌های فروهر سلف در کانال منتشر می‌شود.</blockquote>
-"""
+        channel_text = capability_page("کانال فروهر سلف", "خبرهای تازه فروهر سلف اینجاست.", [], "اطلاعیه‌های فروهر سلف در کانال منتشر می‌شود.")
         await bot_edit(chat_id, message_id, channel_text, channel_markup())
         return
 
@@ -17882,7 +17533,7 @@ button:active{transform:scale(.985)}
 </head>
 <body>
 <div class="card">
-<h1>◈ فروهر سلف. ورود امن</h1>
+<h1>فروهر سلف. ورود امن</h1>
 <div class="sub">ورود اکانت از این پنل انجام می‌شود. کد ورود و رمز دو مرحله‌ای را داخل چت تلگرام ارسال نکنید.</div>
 
 <section id="phoneStep">
@@ -18034,7 +17685,7 @@ function setBusy(button,busy){
 }
 function done(d){
   phoneStep.classList.add('hidden');codeStep.classList.add('hidden');passStep.classList.add('hidden');
-  msg('✓ اتصال اکانت با موفقیت انجام شد.\nاین صفحه را می‌توانید ببندید.','ok');
+  msg('✓ اتصال حساب با موفقیت انجام شد.\nاین صفحه را می‌توانید ببندید.','ok');
 }
 phoneForm.addEventListener('submit',e=>{e.preventDefault();startLogin()});
 codeForm.addEventListener('submit',e=>{e.preventDefault();verifyCode()});
@@ -18082,7 +17733,7 @@ async def login_page(request: web.Request):
             page = page.replace('<section id="passStep" class="hidden">', '<section id="passStep">', 1)
             page = page.replace('در انتظار شروع ورود…', 'کد صحیح است؛ رمز دو مرحله‌ای را وارد کنید.', 1)
         else:
-            page = page.replace('در انتظار شروع ورود…', '✓ اتصال اکانت با موفقیت انجام شد. این صفحه را می‌توانید ببندید.', 1)
+            page = page.replace('در انتظار شروع ورود…', '✓ اتصال حساب با موفقیت انجام شد. این صفحه را می‌توانید ببندید.', 1)
     response = web.Response(
         text=page,
         content_type="text/html",
@@ -18223,7 +17874,7 @@ async def web_login_verify_form(request: web.Request):
         bot_states.pop(int(ctx["customer_id"]), None)
         await bot_send(
             int(ctx["customer_id"]),
-            "✓ اتصال اکانت موفق بود\n\n⛂ - اکانت تلگرام با موفقیت متصل شد.\n⛂ - وضعیت اکانت : ● فعال\n\n◈ اکنون می‌توانید از امکانات سلف استفاده کنید.",
+            capability_page("اتصال حساب", "حساب تلگرام متصل شد.", [("وضعیت", "متصل")], "حالا می‌توانید از قابلیت‌های سلف استفاده کنید."),
             await user_manage_markup(int(ctx["customer_id"])),
         )
         raise web.HTTPFound("/login?token=" + token + "&stage=done")
@@ -18271,12 +17922,7 @@ async def web_login_verify(request: web.Request):
         bot_states.pop(int(ctx["customer_id"]), None)
         await bot_send(
             int(ctx["customer_id"]),
-            """<b>✓ اتصال اکانت موفق بود</b>
-
-⛂ - اکانت تلگرام با موفقیت متصل شد.
-⛂ - وضعیت اکانت : ● فعال
-
-◈ اکنون می‌توانید از امکانات سلف استفاده کنید.""",
+            capability_page("اتصال حساب", "حساب تلگرام متصل شد.", [("وضعیت", "متصل")], "حالا می‌توانید از قابلیت‌های سلف استفاده کنید."),
             await user_manage_markup(int(ctx["customer_id"])),
         )
     elif status == "code_expired":

@@ -271,3 +271,38 @@ def test_back_right_close_left_everywhere():
     # First array item renders on the left.
     assert "بستن پنل" in row[0]["text"]
     assert "بازگشت" in row[1]["text"]
+
+
+def test_capability_pages_farvahrbot_template():
+    titles = ["وضعیت حضور", "ساعت پروفایل", "پاسخ خودکار پیام خصوصی",
+              "دانلود رسانه", "جستجوی آهنگ", "خوشامدگویی گروه"]
+    for title in titles:
+        page = main.capability_page(
+            title, "توضیح کوتاه این قابلیت اینجاست.",
+            [("وضعیت", "روشن"), ("مصرف", "1 جم در دقیقه")],
+            "از دکمه‌های زیر تنظیم کنید.",
+            buttons=[main.rich_button_row(
+                main.rich_button("‹ بازگشت", "self_features", "primary"),
+                main.rich_button("› بستن پنل", "panel_close", "primary"))])
+        markup = extract_rich_buttons(page)
+        stripped = strip_rich_buttons(page)
+        assert "tg-button" not in stripped
+        rich = main.rich_message_html(stripped)
+        assert '<td align="center"><b>Sᴀʟғ1 ' + title in rich
+        assert "توضیح کوتاه این قابلیت اینجاست." in rich
+        assert "<b>مشخصات</b>" in rich and "<b>مقدار</b>" in rich
+        assert rich.count("<hr/>") >= 2
+        assert "<blockquote>از دکمه‌های زیر تنظیم کنید.</blockquote>" in rich
+        for mark in BAD_PUNCT + "۰۱۲۳۴۵۶۷۸۹":
+            assert mark not in visible(rich)
+        row = main.normalize_markup(markup)["inline_keyboard"][0]
+        # Array order is left to right. Close stays left and back right.
+        assert [b["text"] for b in row] == ["› بستن پنل", "‹ بازگشت"]
+
+
+def test_normalize_adds_close_left_of_back():
+    markup = {"inline_keyboard": [[
+        {"text": "‹ بازگشت", "callback_data": "account_status"}]]}
+    row = main.normalize_markup(markup)["inline_keyboard"][0]
+    assert [b["text"] for b in row] == ["› بستن پنل", "‹ بازگشت"]
+    assert row[0]["callback_data"] == "panel_close"

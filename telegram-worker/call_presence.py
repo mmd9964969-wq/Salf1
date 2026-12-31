@@ -40,14 +40,14 @@ class CallPresenceController:
         "unconfigured": "مقصدی انتخاب نشده",
         "selected": "مقصد انتخاب شده؛ آماده شروع",
         "starting": "در حال راه‌اندازی",
-        "waiting": "در انتظار شروع کال",
-        "joining": "در حال ورود به کال",
-        "in_call": "داخل کال؛ میکروفون خاموش",
+        "waiting": "در انتظار شروع تماس صوتی",
+        "joining": "در حال ورود به تماس صوتی",
+        "in_call": "داخل تماس صوتی و میکروفون خاموش",
         "reconnecting": "در حال بازیابی اتصال",
         "self_disabled": "سلف خاموش است",
-        "access_lost": "دسترسی اکانت به مقصد وجود ندارد",
+        "access_lost": "دسترسی حساب به مقصد وجود ندارد",
         "rate_limited": "محدودیت موقت تلگرام",
-        "error": "خطای موقت در اتصال به کال",
+        "error": "خطای موقت در اتصال به تماس صوتی",
         "stopped": "فعالیت متوقف است",
     }
     ACCESS_ERROR_NAMES = {
@@ -214,7 +214,7 @@ class CallPresenceController:
             WHERE telegram_user_id=$1
         """, int(user_id))
         if not account or not bool(account["account_connected"]):
-            raise RuntimeError("ابتدا اکانت تلگرام را متصل کنید.")
+            raise RuntimeError("ابتدا حساب تلگرام را متصل کنید.")
         if not bool(account["salf_enabled"]):
             raise RuntimeError("برای شروع فعالیت، ابتدا سرویس سلف را روشن کنید.")
         if chat_id is None:

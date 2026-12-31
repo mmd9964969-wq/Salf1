@@ -576,7 +576,7 @@ def test_quality_options_with_sizes():
     assert options[0] == {"height": 1080, "bytes": 24_500_000,
                           "approx": False}
     assert options[1]["bytes"] == 13_000_000 and options[1]["approx"]
-    assert quality_option_label(options[0]) == "1080p · 23.4 MB"
+    assert quality_option_label(options[0]) == "1080p . 23.4 MB"
     assert format_size(12_000_000, True).startswith("حدود ")
     assert format_size(0) == "حجم نامشخص"
 
