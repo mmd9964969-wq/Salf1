@@ -14,32 +14,15 @@ from panel_entry import (
     parse_bound_callback,
     plain_html_text,
     panel_bot_username,
-    panel_deep_link,
-    panel_redirect_markup,
-    panel_redirect_text,
     unified_panel_markup,
 )
 
 
 class PanelEntryTest(unittest.TestCase):
-    def test_redirect_names_official_bot_by_default(self):
+    def test_bot_username_defaults_to_official_bot(self):
         self.assertEqual(panel_bot_username(""), "FarvahrSelfBot")
         self.assertEqual(panel_bot_username(None), "FarvahrSelfBot")
-        self.assertIn("@FarvahrSelfBot", panel_redirect_text(""))
-        self.assertIn("از طریق @FarvahrSelfBot", panel_redirect_text(""))
-
-    def test_redirect_uses_live_bot_username(self):
         self.assertEqual(panel_bot_username("@FarvahrSelfBot"), "FarvahrSelfBot")
-        self.assertIn("@FarvahrSelfBot", panel_redirect_text("FarvahrSelfBot"))
-
-    def test_deep_link_opens_panel(self):
-        self.assertEqual(
-            panel_deep_link(""),
-            "https://t.me/FarvahrSelfBot?start=panel",
-        )
-        markup = panel_redirect_markup("")
-        button = markup["inline_keyboard"][0][0]
-        self.assertEqual(button["url"], "https://t.me/FarvahrSelfBot?start=panel")
         self.assertTrue(is_panel_start_payload("panel"))
         self.assertFalse(is_panel_start_payload("ref_123"))
 

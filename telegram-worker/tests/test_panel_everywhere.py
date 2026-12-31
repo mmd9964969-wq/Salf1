@@ -541,3 +541,69 @@ def test_inline_timeout_is_ambiguous_not_failed():
     status = asyncio.run(main.send_inline_panel(
         client, -1001, "FarvahrSelfBot", owner_id=OWNER, context={}))
     assert status == "ambiguous"
+
+
+# ------------------------------------------- exact live failure path
+
+class BotResponseTimeoutError(Exception):
+    pass
+
+
+class _TimeoutThenOkClient(_InlineClient):
+    def __init__(self, result, timeouts=1):
+        super().__init__(result)
+        self.timeouts = timeouts
+        self.queries = 0
+
+    async def inline_query(self, bot_entity, query):
+        self.queries += 1
+        if self.queries <= self.timeouts:
+            raise BotResponseTimeoutError("bot did not answer in time")
+        return [self._result]
+
+
+def test_saved_messages_inline_timeout_retries_and_opens_panel():
+    # Jawati live failure: «پنل» in Saved Messages, inline answer
+    # timed out once and a link notice appeared instead of the panel.
+    result = _InlineResult()
+    client = _TimeoutThenOkClient(result, timeouts=1)
+    status = asyncio.run(main.send_inline_panel(
+        client, OWNER, "FarvahrSelfBot", owner_id=OWNER, context={}))
+    assert status == "sent"
+    assert client.queries == 2
+    assert result.clicked == [OWNER]
+
+
+def test_inline_answer_never_waits_on_slow_database():
+    async def slow_panel_text(uid):
+        await asyncio.sleep(30)
+        return "late"
+
+    saved = main.salf_panel_text
+    main.salf_panel_text = slow_panel_text
+    main._panel_text_cache.pop(OWNER, None)
+    try:
+        started = time.monotonic()
+        text = asyncio.run(main._instant_inline_panel_text(
+            OWNER, {"first_name": "جواد"}))
+        elapsed = time.monotonic() - started
+    finally:
+        main.salf_panel_text = saved
+    assert elapsed < 3
+    assert "پنل سلف" in text
+
+
+def test_panel_failure_never_posts_link_notice():
+    event = _event(chat_id=OWNER, sender_id=OWNER, is_private=True)
+    result, calls, client = _run_owner_panel(event, inline_status="failed")
+    assert result is False
+    assert calls["direct"] == []  # bot cannot post to Saved Messages
+    assert client.deleted == []  # command kept for a retry, no notice
+
+
+def test_private_chat_direct_fallback_never_posts_to_other_person():
+    event = _event(chat_id=555, sender_id=OWNER, is_private=True)
+    result, calls, client = _run_owner_panel(event, inline_status="failed")
+    assert result is False
+    assert calls["direct"] == []
+    assert client.deleted == []

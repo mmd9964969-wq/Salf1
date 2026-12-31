@@ -62,8 +62,6 @@ from panel_entry import (
     panel_chat_type,
     panel_delivery_context,
     panel_sender_is_self,
-    panel_deep_link,
-    panel_redirect_text,
     parse_bound_callback,
     plain_html_text,
     strip_rich_buttons,
@@ -3555,7 +3553,26 @@ async def send_inline_panel(client, entity, username: str | None,
                 "@" + panel_bot_username(username)
             )
             _bot_entity_cache[id(client)] = bot_entity
-        results = await client.inline_query(bot_entity, INLINE_PANEL_QUERY)
+        results = None
+        for attempt in range(3):
+            try:
+                results = await client.inline_query(
+                    bot_entity, INLINE_PANEL_QUERY)
+                break
+            except Exception as exc:
+                # Telegram gives the bot a short window to answer an
+                # inline query. A BotResponseTimeout means no result
+                # was posted, so asking again cannot duplicate the
+                # panel. This was the Saved Messages failure: one
+                # slow answer turned into a link notice instead of
+                # the panel itself.
+                if type(exc).__name__ != "BotResponseTimeoutError" \
+                        or attempt == 2:
+                    raise
+                print(
+                    "Inline panel answer timed out, asking again "
+                    f"attempt={attempt + 2}")
+                await asyncio.sleep(0.3 * (attempt + 1))
         if not results:
             print("Inline panel: bot returned no panel result")
             return "failed"
@@ -3646,8 +3663,8 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
          with owner-bound buttons the bot keeps editing in place.
       2) Bot API -> destination directly, when inline mode is
          unavailable but the bot can post there.
-      3) Only when neither works, a notice naming @FarvahrSelfBot, so
-         the command never stays silent.
+      3) Never a link notice. If neither route lands, the command
+         stays and no substitute message is posted.
     """
     if not is_owner:
         return False
@@ -3776,9 +3793,14 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
                 message_id=message_id, delivery="inline_ambiguous"))
             return True
 
-        # Direct route. Saved Messages is deliberately excluded because a bot
-        # cannot post to the user's Saved Messages.
-        if chat_type != "saved_messages" and BOT_TOKEN and http_session is not None:
+        # Direct route only where the bot posting lands in this same
+        # conversation. Saved Messages and a private chat with another
+        # person are excluded: a bot cannot post to Saved Messages,
+        # and posting to the other person's id would put the owner's
+        # panel in their private chat with the bot, not here. Those
+        # chats are served by the inline route above, with retries.
+        if chat_type in {"group", "supergroup", "channel", "bot_private"} \
+                and BOT_TOKEN and http_session is not None:
             panel_text = await salf_panel_text(owner_id)
             panel_markup = salf_panel_markup()
             try:
@@ -3821,58 +3843,25 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
                     f"{type(exc).__name__}: {exc}"
                 )
 
-        # Last resort only: inline mode unavailable and the bot cannot
-        # post here either. Name @FarvahrSelfBot instead of staying
-        # silent, so the command always answers wherever it was written.
-        redirect_text = panel_redirect_text(bot_username)
-        redirect_button = Button.url(
-            "› باز کردن پنل", panel_deep_link(bot_username)
-        )
-        delivered = False
-        if message_id:
-            try:
-                await client.edit_message(
-                    entity,
-                    message_id,
-                    rich_message_html(redirect_text),
-                    buttons=redirect_button,
-                    parse_mode="html",
-                )
-                delivered = True
-            except Exception as exc:
-                print(
-                    f"Panel redirect edit failed for "
-                    f"{customer_key(customer_id)} destination={destination_id}: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-        if not delivered:
-            try:
-                await client.send_message(
-                    entity,
-                    rich_message_html(redirect_text),
-                    buttons=redirect_button,
-                    parse_mode="html",
-                )
-                delivered = True
-            except Exception as exc:
-                print(
-                    f"Panel redirect send failed for "
-                    f"{customer_key(customer_id)} destination={destination_id}: "
-                    f"{type(exc).__name__}: {exc}"
-                )
+        # No link notice, ever. «پنل» opens the panel itself in this
+        # conversation or it does not answer. The command message is
+        # kept so nothing is lost and writing «پنل» again retries.
+        print(
+            f"Panel not delivered for {customer_key(customer_id)} "
+            f"destination={destination_id} chat_type={chat_type}")
         await command_audit(
             customer_id,
             PANEL_COMMAND_NAME,
-            "executed" if delivered else "error",
-            reason="" if delivered else "redirect_delivery_failed",
+            "error",
+            reason="panel_not_delivered",
             source="self",
             scope="ANYWHERE",
             chat_id=destination_id,
             chat_type=chat_type,
             message_id=message_id,
-            delivery="self_redirect_bot" if delivered else "not_delivered",
+            delivery="not_delivered",
         )
-        return delivered
+        return False
 
 async def self_respond(event, text: str, **kwargs):
     return await event.respond(rich_message_html(text), **kwargs)
@@ -14986,6 +14975,35 @@ async def process_bot_message(message: dict, edited: bool = False):
         return
 
 
+
+async def _instant_inline_panel_text(user_id: int, from_user: dict) -> str:
+    """Panel text for an inline answer, without waiting on the DB.
+
+    Telegram closes the inline answer window quickly. The old path
+    ensured the bot user and rendered the panel from the database
+    before answering, so one slow database moment made Telegram
+    report BotResponseTimeout and «پنل» in Saved Messages became a
+    link notice. A cached panel answers at once and refreshes
+    behind it. With no cache, the database render gets a short
+    budget and a same-template panel answers instead of silence.
+    """
+    cached = _panel_text_cache.get(int(user_id))
+    if cached and time.monotonic() - cached[0] < 300.0:
+        if time.monotonic() - cached[0] >= 5.0:
+            _spawn_callback_task(_prefetch_panel_pages(user_id))
+        return cached[1]
+    try:
+        return await asyncio.wait_for(
+            salf_panel_text(user_id), timeout=1.2)
+    except Exception:
+        _spawn_callback_task(_prefetch_panel_pages(user_id))
+        name = str(from_user.get("first_name") or "کاربر")
+        return capability_page(
+            "پنل سلف", "همه بخش‌های سلف از اینجا باز می‌شود.",
+            [("نام", html.escape(name)), ("شناسه", int(user_id))],
+            "بخش موردنظر را از دکمه‌های زیر انتخاب کنید.")
+
+
 async def process_inline_query(inline_query: dict):
     """Answer @FarvahrSelfBot inline queries with the panel menu itself."""
     query_id = inline_query.get("id")
@@ -15053,14 +15071,22 @@ async def process_inline_query(inline_query: dict):
     if not (ensured and time.monotonic() - ensured[0] < 300
             and ensured[1] == str(from_user.get("username") or "")
             and ensured[2] == str(from_user.get("first_name") or "کاربر")):
-        await ensure_bot_user(
-            user_id, from_user.get("username"),
-            from_user.get("first_name") or "کاربر",
-        )
-        _ensured_user_cache[user_id] = (
-            time.monotonic(), str(from_user.get("username") or ""),
-            str(from_user.get("first_name") or "کاربر"))
-    panel_text = await salf_panel_text(user_id)
+        # Registering the bot user must not eat the inline answer
+        # window. It runs behind the answer.
+        async def _ensure_behind_answer():
+            try:
+                await ensure_bot_user(
+                    user_id, from_user.get("username"),
+                    from_user.get("first_name") or "کاربر",
+                )
+                _ensured_user_cache[user_id] = (
+                    time.monotonic(),
+                    str(from_user.get("username") or ""),
+                    str(from_user.get("first_name") or "کاربر"))
+            except Exception as exc:
+                print(f"Inline panel ensure deferred: {type(exc).__name__}")
+        _spawn_callback_task(_ensure_behind_answer())
+    panel_text = await _instant_inline_panel_text(user_id, from_user)
     panel_markup = salf_panel_markup()
     rich_html = render_custom_emoji(rich_message_html(panel_text))
     result = await bot_api(
@@ -15071,7 +15097,7 @@ async def process_inline_query(inline_query: dict):
             "cache_time": 0,
             "is_personal": True,
         },
-        timeout=10,
+        timeout=5,
     )
     if isinstance(result, dict) and result.get("ok"):
         _spawn_callback_task(_prefetch_panel_pages(user_id))
@@ -15088,7 +15114,7 @@ async def process_inline_query(inline_query: dict):
             "cache_time": 0,
             "is_personal": True,
         },
-        timeout=10,
+        timeout=5,
     )
 
 
