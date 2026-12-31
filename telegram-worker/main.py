@@ -323,10 +323,9 @@ def _emoji_id(value: str) -> str:
 # Internal marker only. It is converted to Telegram's native Rich Message
 # divider (<hr/>) and is never exposed as a decorative Unicode separator.
 RICH_DIVIDER = "[[RICH_DIVIDER]]"
-# Native Rich Message width pad. It is intentionally invisible HTML space, not
-# a decorative Unicode rail. It gives SALF1 pages a consistent minimum bubble
-# width while keeping the only visible separator as Telegram's native <hr/>.
-RICH_NATIVE_WIDTH_PAD = "&nbsp;" * 64
+# No invisible width pad: a forced maximum bubble width made every
+# glass button below the message balloon to full width. Page text is
+# written full enough to balance the bubble on its own.
 
 
 def rich_button(text: str, callback_data: str, style: str | None = None) -> str:
@@ -447,11 +446,6 @@ def _rich_message_html_uncached(text: str) -> str:
         else:
             lines.append(current)
         index += 1
-    # Make the top-level SALF1 page heading establish a consistent minimum
-    # intrinsic width. No visible separator/rail is added.
-    if lines and RICH_NATIVE_WIDTH_PAD not in lines[0] and lines[0].lstrip().startswith("<b>Sᴀʟғ1"):
-        lines[0] = lines[0].replace("</b>", f"{RICH_NATIVE_WIDTH_PAD}</b>", 1)
-
     parts: list[str] = []
     data_rows: list[tuple[str, str]] = []
     list_items: list[str] = []
@@ -461,10 +455,9 @@ def _rich_message_html_uncached(text: str) -> str:
         nonlocal pending_title
         if not pending_title:
             return
-        rows = f'<tr><td align="center"><b>{pending_title}</b></td></tr>'
+        parts.append(f'<h2 align="center">{pending_title}</h2>')
         if intro:
-            rows += f'<tr><td align="center">{intro}</td></tr>'
-        parts.append(f"<table compact>{rows}</table>")
+            parts.append(f'<p align="center">{intro}</p>')
         pending_title = ""
 
     def flush_table():
@@ -477,7 +470,7 @@ def _rich_message_html_uncached(text: str) -> str:
         ]
         rows.extend(
             f'<tr><td align="right"><b>{label}</b></td>'
-            f'<td align="left"><b>{value}</b></td></tr>'
+            f'<td align="center"><b>{value}</b></td></tr>'
             for label, value in data_rows
         )
         parts.append(
@@ -6754,13 +6747,16 @@ def _download_quality_text(job: dict, note: str = "",
     lines.extend(["", RICH_DIVIDER, ""])
     if closed:
         return "\n".join(lines).rstrip()
+    quality_buttons = []
     for option in probe.get("options") or []:
         height = int(option.get("height") or 0)
         if not height:
             continue
-        lines.append(rich_button_row(rich_button(
+        quality_buttons.append(rich_button(
             f"› {quality_option_label(option)}",
-            f"dl:pick:{token}:{height}", "success")))
+            f"dl:pick:{token}:{height}", "success"))
+    for start in range(0, len(quality_buttons), 2):
+        lines.append(rich_button_row(*quality_buttons[start:start + 2]))
     lines.append(rich_button_row(rich_button(
         "› لغو دانلود", f"dl:cancel:{token}", "danger")))
     return "\n".join(lines)
@@ -8231,6 +8227,27 @@ def normalize_markup(markup: dict | None) -> dict | None:
             )):
                 button["style"] = "success"
     rows = normalized.get("inline_keyboard", [])
+    # Balanced rows on every menu. Two neighbouring single buttons
+    # share one row instead of each ballooning to full width. Long
+    # labels and the main menu close button stay on their own row.
+    paired_rows = []
+    index = 0
+    while index < len(rows):
+        row = rows[index]
+        nxt = rows[index + 1] if index + 1 < len(rows) else None
+        def _pairable(candidate):
+            if not candidate or len(candidate) != 1:
+                return False
+            label = str(candidate[0].get("text") or "")
+            return "بستن پنل" not in label and len(label) <= 24
+        if _pairable(row) and _pairable(nxt):
+            paired_rows.append([row[0], nxt[0]])
+            index += 2
+        else:
+            paired_rows.append(row)
+            index += 1
+    rows = paired_rows
+    normalized["inline_keyboard"] = rows
     has_close = any("بستن پنل" in str(b.get("text") or "")
                     for row in rows for b in row)
     if not has_close:
@@ -8241,7 +8258,10 @@ def normalize_markup(markup: dict | None) -> dict | None:
                 continue
             close = {"text": "› بستن پنل", "callback_data": "panel_close",
                      "style": "primary"}
-            if len(row) == 1:
+            if len(row) < 3:
+                # Close joins the back row itself so no button is left
+                # alone ballooning to full width. Close renders left,
+                # back stays right.
                 row.insert(0, close)
             else:
                 row.remove(back)
@@ -8249,9 +8269,11 @@ def normalize_markup(markup: dict | None) -> dict | None:
             break
     for row in rows:
         labels = [str(button.get("text") or "") for button in row]
-        if len(row) == 2 and any("بازگشت" in x for x in labels) \
+        if any("بازگشت" in x for x in labels) \
                 and any("بستن پنل" in x for x in labels):
-            row.sort(key=lambda b: 0 if "بستن پنل" in str(b.get("text") or "") else 1)
+            row.sort(key=lambda b: 0 if "بستن پنل" in str(b.get("text") or "")
+                     else 2 if str(b.get("text") or "").strip() == "‹ بازگشت"
+                     else 1)
     if len(_markup_cache) > 256:
         _markup_cache.clear()
     _markup_cache[cache_key] = json.loads(json.dumps(normalized))
@@ -12277,20 +12299,17 @@ async def member_automation_group_view(user_id: int, chat_id: int, note: str = "
     except Exception:
         pinned_settings = {}
     pinned_ready = pinned_tag_is_configured(pinned_settings)
-    extra = chr(10).join([
-        "متن خوشامدگویی",
-        html.escape(str(settings.get("welcome_text") or "تنظیم نشده است")[:260]),
-        "",
-        "متن یادآوری پیام پین‌شده",
-        html.escape(str(settings.get("pin_text") or "تنظیم نشده است")[:260]),
-    ])
-    guide = "متن خوشامدگویی و یادآوری پیام پین‌شده را اینجا تنظیم کنید."
+    guide = ("متن خوشامدگویی و یادآوری پیام پین‌شده را اینجا تنظیم کنید. "
+             "تغییرها فقط برای همین گروه ذخیره می‌شود و روی گروه‌های دیگر اثر ندارد.")
     if note:
         guide += " " + html.escape(note)
     buttons = [
-        rich_button_row(rich_button("› خاموش کردن همه" if enabled else "› روشن کردن همه",
-                                    f"ma_toggle:{int(chat_id)}",
-                                    "danger" if enabled else "success")),
+        rich_button_row(
+            rich_button("› خاموش کردن همه" if enabled else "› روشن کردن همه",
+                        f"ma_toggle:{int(chat_id)}",
+                        "danger" if enabled else "success"),
+            rich_button("› تگ پیام پین‌شده", f"ma_pin_tag:{int(chat_id)}",
+                        "success" if pinned_ready else None)),
         rich_button_row(
             rich_button("› خوشامدگویی روشن" if welcome_enabled else "› خوشامدگویی خاموش",
                         f"ma_welcome_toggle:{int(chat_id)}",
@@ -12301,20 +12320,23 @@ async def member_automation_group_view(user_id: int, chat_id: int, note: str = "
         rich_button_row(
             rich_button("› تنظیم متن خوشامدگویی", f"ma_edit_welcome:{int(chat_id)}"),
             rich_button("› تنظیم متن یادآوری", f"ma_edit_pin:{int(chat_id)}")),
-        rich_button_row(rich_button("› تگ پیام پین‌شده", f"ma_pin_tag:{int(chat_id)}",
-                                    "success" if pinned_ready else None)),
         rich_button_row(
             rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"),
             rich_button("‹ بازگشت", "self_features", "primary")),
     ]
     return capability_page(
-        "خوشامدگویی گروه", "به عضو تازه این گروه خوشامد می‌گوید.",
+        "خوشامدگویی گروه",
+        "به عضو تازه این گروه خوشامد می‌گوید و یادآوری پیام پین‌شده را برای او می‌فرستد.",
         [("گروه", html.escape(title)), ("شناسه گروه", int(chat_id)),
          ("وضعیت کلی", "روشن" if enabled else "خاموش"),
          ("خوشامدگویی", "روشن" if welcome_enabled else "خاموش"),
          ("یادآوری پیام پین‌شده", "روشن" if pin_enabled else "خاموش"),
-         ("تگ پیام پین‌شده", "آماده" if pinned_ready else "تنظیم نشده است")],
-        guide, buttons, extra=extra)
+         ("تگ پیام پین‌شده", "آماده" if pinned_ready else "تنظیم نشده است"),
+         ("متن خوشامدگویی",
+          html.escape(str(settings.get("welcome_text") or "تنظیم نشده است")[:260])),
+         ("متن یادآوری پیام پین‌شده",
+          html.escape(str(settings.get("pin_text") or "تنظیم نشده است")[:260]))],
+        guide, buttons)
 
 async def find_member_automation_pinned_message(client, entity):
     from telethon.tl.types import InputMessagesFilterPinned
@@ -12385,15 +12407,9 @@ async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
         guide = "اول لینک پیام پین‌شده و متن منشن را تنظیم کنید. تا وقتی هر دو آماده نباشد منشنی ارسال نمی‌شود."
     if note:
         guide += " " + html.escape(note)
-    extra = chr(10).join([
-        "لینک پیام پین‌شده",
-        html.escape(str(settings.get("link") or "تنظیم نشده است")),
-        "",
-        "متن منشن",
-        html.escape(str(settings.get("tag_text") or "تنظیم نشده است")[:260]),
-    ])
+    extra = ""
     if settings.get("last_error"):
-        extra += chr(10) + chr(10) + "آخرین خطا " + html.escape(str(settings["last_error"])[:160])
+        extra = "آخرین خطا : " + html.escape(str(settings["last_error"])[:160])
     buttons = [
         rich_button_row(
             rich_button("› تنظیم لینک پیام", f"ma_pin_tag_link:{int(chat_id)}"),
@@ -12402,16 +12418,16 @@ async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
             rich_button(f"› تعداد {count} نفر", f"ma_pin_tag_count:{int(chat_id)}"),
             rich_button("› فاصله " + _pinned_tag_interval_text(settings.get("interval_seconds")),
                         f"ma_pin_tag_interval:{int(chat_id)}")),
-        rich_button_row(rich_button(
+    ]
+    buttons.append(rich_button_row(
+        rich_button(
             "› تازه‌واردها همیشه روشن" if settings.get("new_joiner_enabled") else "› تازه‌واردها خاموش",
             f"ma_pin_tag_new:{int(chat_id)}",
-            "success" if settings.get("new_joiner_enabled") else "danger")),
-    ]
-    if running:
-        buttons.append(rich_button_row(rich_button("› توقف منشن", f"ma_pin_tag_stop:{int(chat_id)}", "danger")))
-    else:
-        buttons.append(rich_button_row(rich_button(f"› شروع منشن {count} نفر",
-                                                   f"ma_pin_tag_confirm:{int(chat_id)}", "success")))
+            "success" if settings.get("new_joiner_enabled") else "danger"),
+        rich_button("› توقف منشن", f"ma_pin_tag_stop:{int(chat_id)}", "danger")
+        if running else
+        rich_button(f"› شروع منشن {count} نفر",
+                    f"ma_pin_tag_confirm:{int(chat_id)}", "success")))
     buttons.append(rich_button_row(
         rich_button("› بروزرسانی وضعیت", f"ma_pin_tag:{int(chat_id)}", "primary"),
         rich_button("‹ بازگشت", f"ma_group:{int(chat_id)}", "primary")))
@@ -12424,7 +12440,11 @@ async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
          ("تازه‌واردها", "همیشه روشن" if settings.get("new_joiner_enabled") else "خاموش"),
          ("فاصله هر منشن", _pinned_tag_interval_text(settings.get("interval_seconds"))),
          ("در صف", pending["campaign"] + pending["new_joiner"]),
-         ("منشن بعدی", _pinned_tag_time_text(settings.get("next_attempt_at")))],
+         ("منشن بعدی", _pinned_tag_time_text(settings.get("next_attempt_at"))),
+         ("لینک پیام پین‌شده",
+          html.escape(str(settings.get("link") or "تنظیم نشده است"))),
+         ("متن منشن",
+          html.escape(str(settings.get("tag_text") or "تنظیم نشده است")[:260]))],
         guide, buttons, extra=extra)
 
 
@@ -13506,12 +13526,11 @@ async def _self_features_text_fresh(user_id: int):
 
 {rich_button_row(rich_button("› ساعت پروفایل", "clock"), rich_button("› وضعیت حضور", "presence"))}
 {rich_button_row(rich_button("› پاسخ خودکار گروه", "auto_reply"), rich_button("› پاسخ خودکار پیام خصوصی", "par_main"))}
-{rich_button_row(rich_button("› خوشامدگویی گروه", "member_automation"))}
-{rich_button_row(rich_button("› انیمیشن", "anim"), rich_button("› ترجمه", "tr_main"))}
-{rich_button_row(rich_button("› حذف پیام", "delete_reply"), rich_button("› منشن اعضا", "tag_members"))}
-{rich_button_row(rich_button("› دانلود رسانه", "download_media"), rich_button("› جستجوی آهنگ", "music_search"))}
-{rich_button_row(rich_button("› ویدیوی گرد", "video_note"), rich_button("› حضور در تماس صوتی", "call_presence"))}
-{rich_button_row(rich_button("‹ بازگشت", "panel", "primary"), rich_button("› بستن پنل", "panel_close", "primary"))}
+{rich_button_row(rich_button("› خوشامدگویی گروه", "member_automation"), rich_button("› انیمیشن", "anim"))}
+{rich_button_row(rich_button("› ترجمه", "tr_main"), rich_button("› حذف پیام", "delete_reply"))}
+{rich_button_row(rich_button("› منشن اعضا", "tag_members"), rich_button("› دانلود رسانه", "download_media"))}
+{rich_button_row(rich_button("› جستجوی آهنگ", "music_search"), rich_button("› ویدیوی گرد", "video_note"))}
+{rich_button_row(rich_button("› حضور در تماس صوتی", "call_presence"), rich_button("‹ بازگشت", "panel", "primary"))}
 """
 
 
