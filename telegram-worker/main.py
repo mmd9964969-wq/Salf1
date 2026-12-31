@@ -8035,6 +8035,10 @@ def normalize_markup(markup: dict | None) -> dict | None:
                 "باز کردن پنل ورود",
             )):
                 button["style"] = "success"
+    for row in normalized.get("inline_keyboard", []):
+        labels = [str(button.get("text") or "") for button in row]
+        if len(row) == 2 and any("بازگشت" in x for x in labels)                 and any("بستن پنل" in x for x in labels):
+            row.sort(key=lambda b: 0 if "بستن پنل" in str(b.get("text") or "") else 1)
     return normalized
 
 
@@ -8062,6 +8066,66 @@ async def bot_send(chat_id: int, text: str, reply_markup: dict | None = None,
         return result
     # Rich send is retried once. A panel never falls back to plain text.
     return await bot_api("sendRichMessage", payload)
+
+
+async def ensure_panel_close_table():
+    if db_pool is None:
+        return
+    await db_pool.execute(
+        """
+        create table if not exists salf1_panel_close_deletions (
+            chat_id bigint not null,
+            message_id bigint not null,
+            delete_at timestamptz not null,
+            primary key (chat_id, message_id)
+        )
+        """
+    )
+
+
+async def schedule_panel_close_delete(chat_id: int, message_id: int):
+    """Delete the closed panel text after two minutes, across restarts."""
+    if not chat_id or not message_id:
+        return
+    try:
+        await ensure_panel_close_table()
+        await db_pool.execute(
+            """
+            insert into salf1_panel_close_deletions (chat_id, message_id, delete_at)
+            values ($1, $2, now() + interval '2 minutes')
+            on conflict (chat_id, message_id)
+            do update set delete_at = excluded.delete_at
+            """,
+            int(chat_id), int(message_id),
+        )
+    except Exception as exc:
+        print(f"Panel close schedule failed: {type(exc).__name__}")
+
+
+async def panel_close_delete_loop():
+    while True:
+        try:
+            if db_pool is not None:
+                await ensure_panel_close_table()
+                rows = await db_pool.fetch(
+                    """
+                    delete from salf1_panel_close_deletions
+                    where delete_at <= now()
+                    returning chat_id, message_id
+                    """
+                )
+                for row in rows:
+                    await bot_api(
+                        "deleteMessage",
+                        {"chat_id": int(row["chat_id"]),
+                         "message_id": int(row["message_id"])},
+                        timeout=15,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"Panel close delete loop: {type(exc).__name__}")
+        await asyncio.sleep(15)
 
 
 async def schedule_message_delete(chat_id: int, message_id: int, delay_seconds: int = 60):
@@ -15095,6 +15159,15 @@ async def process_callback(callback_query: dict):
             "<b>Sᴀʟғ1 · پنل سلف</b>\n\nپنل بسته شد. "
             "برای باز کردن دوباره بنویسید پنل.",
         )
+        target_chat, target_message = chat_id, message_id
+        if inline_message_id or not message_id:
+            session = panel_sessions.get(
+                _panel_session_key(user_id, chat_id)) or {}
+            if session.get("message_id"):
+                target_chat = int(session.get("chat_id") or chat_id)
+                target_message = int(session["message_id"])
+        _spawn_callback_task(
+            schedule_panel_close_delete(target_chat, target_message))
         return
 
     if data == "panel_account":
@@ -17754,6 +17827,7 @@ async def main():
         tasks = []
         if ROLE in {"bot", "all"}:
             tasks.append(asyncio.create_task(mini_bot_loop()))
+            tasks.append(asyncio.create_task(panel_close_delete_loop()))
             tasks.append(asyncio.create_task(clock_loop()))
             tasks.append(asyncio.create_task(presence_loop()))
             tasks.append(asyncio.create_task(session_supervisor_loop()))

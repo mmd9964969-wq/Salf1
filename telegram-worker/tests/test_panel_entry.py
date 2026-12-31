@@ -65,8 +65,8 @@ class PanelEntryTest(unittest.TestCase):
 
         markup = unified_panel_markup(factory)
         first = markup["inline_keyboard"][0][0]
-        self.assertEqual(first["callback_data"], "panel_self")
-        self.assertEqual(first["emoji"], "self")
+        self.assertEqual(first["callback_data"], "panel_account")
+        self.assertEqual(first["emoji"], "account")
 
 
     def test_inline_query_opens_panel(self):
@@ -97,7 +97,7 @@ class PanelEntryTest(unittest.TestCase):
         plain = unified_panel_markup()
         bind_markup(plain, 123)
         self.assertEqual(
-            plain["inline_keyboard"][0][0]["callback_data"], "panel_self"
+            plain["inline_keyboard"][0][0]["callback_data"], "panel_account"
         )
 
     def test_inline_result_plain_fallback_is_same_menu(self):

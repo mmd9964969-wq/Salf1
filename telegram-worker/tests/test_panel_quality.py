@@ -128,8 +128,11 @@ def test_main_menu_no_dead_buttons():
     labels = [
         b["text"] for row in markup["inline_keyboard"] for b in row
     ]
+    # Array order renders left to right. Visual RTL order is
+    # تنظیمات سلف and حساب من, then مدیریت سلف and پشتیبانی,
+    # then کانال فروهر سلف and خرید جم, then بستن پنل.
     assert labels == [
-        "› تنظیمات سلف", "› حساب من", "› مدیریت سلف", "› پشتیبانی",
+        "› حساب من", "› تنظیمات سلف", "› پشتیبانی", "› مدیریت سلف",
         "› خرید جم", "› کانال فروهر سلف", "› بستن پنل",
     ]
     assert not any("پرشین" in label for label in labels)
@@ -257,3 +260,14 @@ def test_no_in_text_buttons_on_panel_pages():
     assert "ساعت پروفایل : روشن" in stripped
     markup = extract_rich_buttons(page)
     assert markup["inline_keyboard"][0][0]["callback_data"] == "panel"
+
+
+def test_back_right_close_left_everywhere():
+    markup = main.normalize_markup({"inline_keyboard": [[
+        {"text": "‹ بازگشت", "callback_data": "panel"},
+        {"text": "› بستن پنل", "callback_data": "panel_close"},
+    ]]})
+    row = markup["inline_keyboard"][0]
+    # First array item renders on the left.
+    assert "بستن پنل" in row[0]["text"]
+    assert "بازگشت" in row[1]["text"]
