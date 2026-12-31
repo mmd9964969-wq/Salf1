@@ -57,7 +57,11 @@ from panel_entry import (
     extract_rich_buttons,
     inline_panel_result,
     is_inline_panel_query,
+    is_panel_command_text,
     panel_bot_username,
+    panel_chat_type,
+    panel_delivery_context,
+    panel_sender_is_self,
     panel_deep_link,
     panel_redirect_text,
     parse_bound_callback,
@@ -3254,6 +3258,32 @@ PANEL_DEDUP_TTL_SECONDS = 120.0
 command_seen: dict[str, float] = {}
 command_locks: dict[str, asyncio.Lock] = {}
 panel_sessions: dict[str, dict] = {}
+# Messages our own automation sent or edited into place (a translation
+# result that happens to read «پنل», an animation frame). They are
+# outgoing on the self client but they are not the owner writing the
+# panel command, so they must never open (and delete) themselves.
+_automation_message_ids: dict[tuple[str, int, int], float] = {}
+
+
+def mark_automation_message(customer_id, chat_id, message_id):
+    if not chat_id or not message_id:
+        return
+    now = time.monotonic()
+    for key in [k for k, seen in _automation_message_ids.items()
+                if now - seen > 600]:
+        _automation_message_ids.pop(key, None)
+    _automation_message_ids[
+        (str(customer_id), int(chat_id), int(message_id))
+    ] = now
+
+
+def is_automation_message(customer_id, chat_id, message_id) -> bool:
+    if not chat_id or not message_id:
+        return False
+    seen = _automation_message_ids.get(
+        (str(customer_id), int(chat_id), int(message_id))
+    )
+    return bool(seen and time.monotonic() - seen <= 600)
 bot_user_id = 0
 # (inline_message_id, owner_id) while an inline panel callback runs,
 # so bot_edit edits that same inline message instead of a chat message.
@@ -3267,24 +3297,7 @@ def command_registry_entry(name: str) -> dict:
 
 
 def _panel_chat_type(event, owner_id: int) -> str:
-    chat_id = getattr(event, "chat_id", None)
-
-    # An outgoing private message to the connected account itself is Saved
-    # Messages ("me"), not a normal private conversation.
-    if getattr(event, "is_private", False):
-        if getattr(event, "out", False) and chat_id is not None and int(chat_id) == int(owner_id):
-            return "saved_messages"
-        if bot_user_id and chat_id is not None and int(chat_id) == int(bot_user_id):
-            return "bot_private"
-        return "private"
-
-    if getattr(event, "is_channel", False):
-        return "channel"
-
-    if getattr(event, "is_group", False):
-        return "group"
-
-    return "other"
+    return panel_chat_type(event, owner_id, bot_user_id)
 
 
 def _panel_key(customer_id: str | int, chat_id: int, message_id: int | None) -> str:
@@ -3301,11 +3314,16 @@ def _cleanup_command_runtime_cache():
         command_seen.pop(key, None)
 
 
-def claim_command(command: str, customer_id: str, chat_id: int, message_id: int | None) -> bool:
+def claim_command(command: str, customer_id: str, chat_id: int, message_id: int | None, suffix: str = "") -> bool:
     if not message_id:
         return True
     _cleanup_command_runtime_cache()
     key = f"{command}:{_panel_key(customer_id, chat_id, message_id)}"
+    if suffix:
+        # An edit that turns a message into «پنل» is a fresh command;
+        # the same edit arriving via Telethon and the webhook carries
+        # the same edit timestamp and is claimed exactly once.
+        key = f"{key}:{suffix}"
     if key in command_seen:
         return False
     command_seen[key] = time.monotonic()
@@ -3511,13 +3529,32 @@ def _forwarded_message_id(forwarded) -> int | None:
     return None
 
 
-async def send_inline_panel(client, entity, username: str | None) -> bool:
+async def send_inline_panel(client, entity, username: str | None,
+                            owner_id: int | None = None,
+                            context: dict | None = None) -> str:
     """Open the panel menu in this chat as an inline result of the bot.
 
     The self account asks @FarvahrSelfBot for its panel inline result
     and sends that result here, so the menu itself appears in place
     with the bot buttons and the via @FarvahrSelfBot tag.
+
+    Returns "sent", "failed" (Telegram definitely did not post it, so
+    a fallback may run) or "ambiguous" (the answer was lost; the
+    panel may already be there, so no second panel may be sent).
+
+    With a thread/send-as context the result is posted through the
+    raw SendInlineBotResult request, because Telethon's click()
+    cannot address a forum topic, a discussion comment thread, or
+    post as the channel/group itself in a broadcast channel or as an
+    anonymous admin. A definite rejection of that addressed post
+    retries once as a plain post in the same chat, which is still
+    better than no panel; it cannot duplicate, because Telegram
+    rejected the first attempt.
     """
+    context = context or {}
+    addressed = bool(
+        context.get("top_msg_id") or context.get("send_as")
+    )
     try:
         bot_entity = _bot_entity_cache.get(id(client))
         if bot_entity is None:
@@ -3528,17 +3565,84 @@ async def send_inline_panel(client, entity, username: str | None) -> bool:
         results = await client.inline_query(bot_entity, INLINE_PANEL_QUERY)
         if not results:
             print("Inline panel: bot returned no panel result")
-            return False
-        await results[0].click(entity)
-        return True
+            return "failed"
+        result = results[0]
+        if owner_id is not None:
+            for candidate in results:
+                if str(getattr(getattr(candidate, "result", None), "id", "")) == f"panel-{int(owner_id)}":
+                    result = candidate
+                    break
+        if addressed:
+            try:
+                await _send_inline_panel_addressed(
+                    client, entity, result, context
+                )
+                return "sent"
+            except (TimeoutError, ConnectionError, asyncio.TimeoutError):
+                raise
+            except Exception as exc:
+                print(
+                    "Inline panel addressed post rejected, retrying "
+                    f"plain in same chat: {type(exc).__name__}: {exc}"
+                )
+        await result.click(entity)
+        return "sent"
+    except (TimeoutError, ConnectionError, asyncio.TimeoutError) as exc:
+        print(
+            f"Inline panel delivery ambiguous: {type(exc).__name__}: {exc}"
+        )
+        return "ambiguous"
     except Exception as exc:
         print(
             f"Inline panel via bot failed: {type(exc).__name__}: {exc}"
         )
-        return False
+        return "failed"
 
 
-async def send_owner_panel(event, customer_id: str, is_owner: bool):
+async def _send_inline_panel_addressed(client, entity, result, context):
+    query_id = getattr(result, "_query_id", None)
+    result_id = getattr(getattr(result, "result", None), "id", None)
+    if query_id is None or result_id is None:
+        raise RuntimeError("inline_result_address_unavailable")
+    reply_to = None
+    if context.get("top_msg_id"):
+        reply_to = tl_types.InputReplyToMessage(
+            reply_to_msg_id=int(
+                context.get("reply_to_msg_id") or context["top_msg_id"]
+            ),
+            top_msg_id=int(context["top_msg_id"]),
+        )
+    send_as = None
+    if context.get("send_as") == "chat":
+        send_as = await client.get_input_entity(entity)
+    elif context.get("send_as") == "sender" and context.get("send_as_peer") is not None:
+        send_as = await client.get_input_entity(context["send_as_peer"])
+    request = functions.messages.SendInlineBotResultRequest(
+        peer=await client.get_input_entity(entity),
+        query_id=int(query_id),
+        id=str(result_id),
+        reply_to=reply_to,
+        send_as=send_as,
+    )
+    await client(request)
+
+
+async def _delete_panel_command(client, entity, message_id, customer_id):
+    """Remove the owner's «پنل» message once the panel has landed."""
+    if not message_id:
+        return
+    try:
+        await client.delete_messages(entity, [int(message_id)])
+    except Exception as exc:
+        print(
+            f"Panel command delete failed for "
+            f"{customer_key(str(customer_id))}: "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+
+async def send_owner_panel(event, customer_id: str, is_owner: bool,
+                           claim_suffix: str = ""):
     """
     Execute پنل in the exact Telegram location where the connected
     self-account issued it.
@@ -3571,7 +3675,7 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
     destination_id = int(destination_id)
     message_id = int(message_id) if message_id else None
 
-    if not claim_command(PANEL_COMMAND_NAME, customer_id, destination_id, message_id):
+    if not claim_command(PANEL_COMMAND_NAME, customer_id, destination_id, message_id, suffix=claim_suffix):
         await command_audit(
             customer_id,
             PANEL_COMMAND_NAME,
@@ -3619,6 +3723,17 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
             return False
 
     chat_type = _panel_chat_type(event, owner_id)
+    context = panel_delivery_context(
+        getattr(event, "message", None),
+        getattr(event, "sender_id", None),
+        destination_id,
+        customer_id,
+    )
+    if chat_type == "channel" and not context.get("send_as"):
+        # Even a signed channel post: the user account cannot post
+        # into a broadcast channel as itself, the panel goes as the
+        # channel.
+        context["send_as"] = "chat"
     # In the private chat with @FarvahrSelfBot, Telegram represents the
     # destination from the self account's perspective as the bot's user ID.
     # Bot API cannot send to another bot, so route the panel to the owner ID;
@@ -3638,12 +3753,16 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
         # The menu itself, right here, through @FarvahrSelfBot. The
         # owner's own «پنل» message is removed once the panel lands so
         # only the menu remains in the chat.
-        if chat_type != "bot_private" and await send_inline_panel(
-            client, entity, bot_username
-        ):
+        inline_status = "failed"
+        if chat_type != "bot_private":
+            inline_status = await send_inline_panel(
+                client, entity, bot_username,
+                owner_id=owner_id, context=context,
+            )
+        if inline_status == "sent":
             print(f"panel_timing delivery=inline_via_bot ms={int((time.monotonic()-started)*1000)}", flush=True)
-            if message_id:
-                _spawn_callback_task(client.delete_messages(entity, [message_id]))
+            _spawn_callback_task(_delete_panel_command(
+                client, entity, message_id, customer_id))
             _spawn_callback_task(panel_session_upsert(
                 customer_id, destination_id, None,
                 source_message_id=message_id, section="main",
@@ -3653,6 +3772,15 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
                 scope="ANYWHERE", chat_id=destination_id, chat_type=chat_type,
                 message_id=message_id, delivery="inline_via_bot"))
             _spawn_callback_task(_prefetch_panel_pages(owner_id))
+            return True
+        if inline_status == "ambiguous":
+            # The panel may already be posted; a fallback would put a
+            # second one beside it. Keep the command message too, so
+            # nothing is lost if it truly never landed.
+            _spawn_callback_task(command_audit(
+                customer_id, PANEL_COMMAND_NAME, "executed", source="self",
+                scope="ANYWHERE", chat_id=destination_id, chat_type=chat_type,
+                message_id=message_id, delivery="inline_ambiguous"))
             return True
 
         # Direct route. Saved Messages is deliberately excluded because a bot
@@ -3667,11 +3795,15 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
                     panel_markup
                     if chat_type == "bot_private"
                     else bind_markup(panel_markup, owner_id),
+                    message_thread_id=context.get("message_thread_id"),
+                    reply_to_message_id=context.get("discussion_top_id"),
                 )
                 if isinstance(direct_result, dict) and direct_result.get("ok"):
                     sent = direct_result.get("result") or {}
                     direct_message_id = sent.get("message_id")
                     print(f"panel_timing delivery=bot_api_direct ms={int((time.monotonic()-started)*1000)}", flush=True)
+                    _spawn_callback_task(_delete_panel_command(
+                        client, entity, message_id, customer_id))
                     _spawn_callback_task(panel_session_upsert(
                         customer_id, delivery_chat_id,
                         int(direct_message_id) if direct_message_id else None,
@@ -5608,6 +5740,10 @@ async def handle_translation_command(event, customer_id: str,
             return True
         # Only the translated text, nothing extra: the owner's own
         # command message becomes exactly the translation.
+        mark_automation_message(
+            customer_id, getattr(event, "chat_id", None),
+            getattr(message, "id", None),
+        )
         await message.edit(result["text"], parse_mode=None,
                            link_preview=False)
         return True
@@ -5712,25 +5848,47 @@ async def handle_translation_callback(data: str, user_id: int,
     return False
 
 
-async def handle_self_command(event, customer_id: str, text: str):
-    # Self-account commands are intentionally slashless.
-    if text.lstrip().startswith("/"):
-        return False
-
+async def handle_self_command(event, customer_id: str, text: str,
+                              claim_suffix: str = ""):
     user_id = int(customer_id)
     chat = {"id": getattr(event, "chat_id", None)}
     normalized = normalize_text(text)
 
     # Global-priority panel command: it must work from every self-account
     # destination and must interrupt any pending interactive state.
-    if normalized in PANEL_COMMAND_ALIASES:
-        sender_id = getattr(event, "sender_id", None)
-        is_owner = bool(sender_id is not None and int(sender_id) == int(customer_id))
-        if not is_owner:
+    # «پنل», panel and /panel all count, including a channel post or an
+    # anonymous-admin post where Telegram reports the channel/group as
+    # the sender. A forwarded «پنل», an inline-bot result, or a message
+    # our own automation produced is not the owner writing the command.
+    if is_panel_command_text(text):
+        message = getattr(event, "message", None)
+        if getattr(message, "fwd_from", None) is not None:
+            return False
+        if getattr(message, "via_bot_id", None):
+            return False
+        if is_automation_message(
+            customer_id, chat["id"], getattr(message, "id", None)
+        ):
+            return False
+        if getattr(message, "id", None) in _par_sent_message_ids.get(
+            str(customer_id), set()
+        ):
+            return False
+        if not panel_sender_is_self(
+            getattr(event, "out", False),
+            getattr(event, "sender_id", None),
+            chat["id"],
+            customer_id,
+        ):
             return False
         bot_states.pop(user_id, None)
-        await send_owner_panel(event, customer_id, True)
+        await send_owner_panel(event, customer_id, True,
+                               claim_suffix=claim_suffix)
         return True
+
+    # Other self-account commands are intentionally slashless.
+    if text.lstrip().startswith("/"):
+        return False
 
     # Hard owner gate: no self command or interactive state may be
     # processed for messages authored by anyone except the connected account.
@@ -7591,7 +7749,7 @@ async def message_event(event, customer_id: str):
     # written commands never wait behind private auto reply, timed
     # media checks or group message processing.
     if text and getattr(event, "out", False):
-        if normalized in PANEL_COMMAND_ALIASES:
+        if is_panel_command_text(text):
             await handle_self_command(event, customer_id, text)
             return
         # Other owner written commands go straight to the cheap parsers.
@@ -7712,6 +7870,37 @@ async def message_event(event, customer_id: str):
     _spawn_callback_task(_backend())
 
 
+async def handle_edited_panel(event, customer_id: str) -> bool:
+    """Owner editing one of their messages into «پنل» opens the panel.
+
+    Only a fresh edit counts: a stale edit replayed after a reconnect
+    must not pop a panel into an old conversation. The claim carries
+    the edit timestamp, so the same edit seen by Telethon and by the
+    bot webhook opens exactly one panel, while a later deliberate
+    edit of the same message can open it again.
+    """
+    text = (getattr(event, "raw_text", "") or "").strip()
+    if not is_panel_command_text(text):
+        return False
+    if not getattr(event, "out", False):
+        return False
+    message = getattr(event, "message", None)
+    edit_date = getattr(message, "edit_date", None)
+    claim_suffix = ""
+    if edit_date is not None:
+        try:
+            epoch = int(edit_date.timestamp())
+        except Exception:
+            epoch = 0
+        if epoch and abs(time.time() - epoch) > 180:
+            return False
+        if epoch:
+            claim_suffix = f"edit:{epoch}"
+    await handle_self_command(event, customer_id, text,
+                              claim_suffix=claim_suffix)
+    return True
+
+
 def attach_events(client: TelegramClient, customer_id: str):
     async def handler(event):
         # Every update runs as its own task. A busy group can never
@@ -7738,16 +7927,23 @@ def attach_events(client: TelegramClient, customer_id: str):
     async def edited_handler(event):
         # Owner manually editing the animation message stops it, so the
         # owner's fresh text is never overwritten by the next frame.
+        # Editing a message into «پنل» opens the panel in that chat; a
+        # programmatic animation frame that reads «پنل» does not.
         try:
             chat_id = int(getattr(event, "chat_id", 0) or 0)
             entry = _animation_running.get((str(customer_id), chat_id))
-            if not entry:
-                return
             message = getattr(event, "message", None)
-            if int(getattr(message, "id", 0) or 0) != entry.get("message_id"):
-                return
-            if (getattr(event, "raw_text", "") or "") != entry.get("last_frame"):
+            is_animation_frame = bool(
+                entry
+                and int(getattr(message, "id", 0) or 0) == entry.get("message_id")
+            )
+            if is_animation_frame:
+                if (getattr(event, "raw_text", "") or "") == entry.get("last_frame"):
+                    return
                 _anim_cancel(customer_id, chat_id)
+            _spawn_callback_task(
+                handle_edited_panel(event, customer_id)
+            )
         except Exception:
             pass
 
@@ -8064,7 +8260,9 @@ def normalize_markup(markup: dict | None) -> dict | None:
 
 async def bot_send(chat_id: int, text: str, reply_markup: dict | None = None,
                    owner_id: int | None = None,
-                   external_buttons: bool = True):
+                   external_buttons: bool = True,
+                   message_thread_id: int | None = None,
+                   reply_to_message_id: int | None = None):
     if external_buttons:
         if reply_markup is None:
             reply_markup = extract_rich_buttons(text)
@@ -8080,6 +8278,10 @@ async def bot_send(chat_id: int, text: str, reply_markup: dict | None = None,
         },
         **({"reply_markup": normalize_markup(reply_markup)}
            if reply_markup else {}),
+        **({"message_thread_id": int(message_thread_id)}
+           if message_thread_id else {}),
+        **({"reply_parameters": {"message_id": int(reply_to_message_id)}}
+           if reply_to_message_id else {}),
     }
     result = await bot_api("sendRichMessage", payload)
     if isinstance(result, dict) and result.get("ok"):
@@ -14007,7 +14209,7 @@ def parse_admin_charge(text: str):
     return target_id, amount
 
 
-async def process_bot_message(message: dict):
+async def process_bot_message(message: dict, edited: bool = False):
     user = message.get("from") or {}
     chat = message.get("chat") or {}
     if not user.get("id") or not chat.get("id"):
@@ -14057,8 +14259,16 @@ async def process_bot_message(message: dict):
     # A live self worker has priority so a self-authored پنل is not executed
     # twice by the webhook. The shared message claim also closes the race.
     normalized = normalize_text(text)
-    if normalized in PANEL_COMMAND_ALIASES:
+    if is_panel_command_text(text or str(message.get("caption") or "")):
         message_id = int(message.get("message_id") or 0) or None
+        claim_suffix = (
+            f"edit:{int(message.get('edit_date') or 0)}"
+            if edited and message.get("edit_date") else ""
+        )
+        # A forwarded «پنل» is not the writer issuing the command.
+        if message.get("forward_origin") or message.get("forward_from") \
+                or message.get("forward_from_chat"):
+            return
         self_client = clients.get(str(user_id))
 
         if self_client is not None and self_client.is_connected():
@@ -14077,16 +14287,51 @@ async def process_bot_message(message: dict):
 
         chat_type = str(chat.get("type") or "").lower()
         if chat_type != "private":
-            # The bot is in this chat, so the same menu opens right
-            # here from @FarvahrSelfBot, buttons bound to its owner.
-            if not claim_command(PANEL_COMMAND_NAME, str(user_id), int(chat["id"]), message_id):
+            # Outside the bot's private chat, «پنل» belongs to an
+            # activated self account. Its live Telethon worker handled
+            # it above; this direct route is only the fallback for an
+            # activated account whose session is momentarily down. An
+            # ordinary member writing «پنل» here gets no panel at all,
+            # and never the owner's.
+            row = await db_user(str(user_id))
+            activated = bool(
+                (row and row["account_connected"])
+                or str(user_id) in clients
+            )
+            if not activated:
+                await command_audit(
+                    str(user_id),
+                    PANEL_COMMAND_NAME,
+                    "ignored",
+                    reason="not_activated_self",
+                    source="bot",
+                    scope="BOT_PRIVATE_ONLY",
+                    chat_id=int(chat["id"]),
+                    chat_type=chat_type,
+                    message_id=message_id,
+                )
                 return
+            if not claim_command(PANEL_COMMAND_NAME, str(user_id), int(chat["id"]), message_id, suffix=claim_suffix):
+                return
+            thread_id = int(message.get("message_thread_id") or 0) or None
             result = await bot_send(
                 int(chat["id"]),
                 await salf_panel_text(user_id),
                 bind_markup(salf_panel_markup(), user_id),
+                message_thread_id=thread_id if message.get("is_topic_message") else None,
+                reply_to_message_id=(
+                    int((message.get("reply_to_message") or {}).get("message_id") or 0) or None
+                ) if thread_id and not message.get("is_topic_message") else None,
             )
             delivered = bool(isinstance(result, dict) and result.get("ok"))
+            if delivered and message_id:
+                # Clean the command away when the bot may delete in
+                # this chat; without delete permission it stays, which
+                # Telegram decides, not us.
+                _spawn_callback_task(bot_api(
+                    "deleteMessage",
+                    {"chat_id": int(chat["id"]), "message_id": message_id},
+                ))
             await command_audit(
                 str(user_id),
                 PANEL_COMMAND_NAME,
@@ -14101,7 +14346,7 @@ async def process_bot_message(message: dict):
             )
             return
 
-        if not claim_command(PANEL_COMMAND_NAME, str(user_id), int(chat["id"]), message_id):
+        if not claim_command(PANEL_COMMAND_NAME, str(user_id), int(chat["id"]), message_id, suffix=claim_suffix):
             await command_audit(
                 str(user_id),
                 PANEL_COMMAND_NAME,
@@ -17379,7 +17624,7 @@ async def mini_bot_loop():
             "url": webhook_url,
             "secret_token": WEBHOOK_SECRET,
             "allowed_updates": [
-                "message", "callback_query",
+                "message", "edited_message", "callback_query",
                 "inline_query", "chosen_inline_result",
             ],
             "drop_pending_updates": False,
@@ -18063,6 +18308,19 @@ async def bot_webhook(request: web.Request):
             _spawn_callback_task(process_callback(update["callback_query"]))
         elif update.get("message"):
             _spawn_callback_task(process_bot_message(update["message"]))
+        elif update.get("edited_message"):
+            # Only an edit into «پنل» is a command; other edits must
+            # not re-run bot commands.
+            edited_message = update["edited_message"]
+            edited_text = str(
+                edited_message.get("text")
+                or edited_message.get("caption")
+                or ""
+            )
+            if is_panel_command_text(edited_text):
+                _spawn_callback_task(
+                    process_bot_message(edited_message, edited=True)
+                )
         return web.json_response({"ok": True})
     except Exception as exc:
         print(f"Webhook update error: {exc}")

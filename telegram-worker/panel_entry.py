@@ -80,6 +80,137 @@ def unified_panel_markup(button_factory=None) -> dict:
 
 INLINE_PANEL_QUERY = "panel"
 INLINE_CALLBACK_PREFIX = "ip"
+
+_PANEL_COMMANDS = {"پنل", "panel", "/panel"}
+
+
+def is_panel_command_text(text: str | None) -> bool:
+    """True when the whole message is the panel command.
+
+    Accepts «پنل», ``panel`` and ``/panel`` (including the group form
+    ``/panel@FarvahrSelfBot``), with surrounding spaces, a ZWNJ or one
+    trailing punctuation mark. A sentence that merely contains the
+    word is not the command.
+    """
+    normalized = " ".join(str(text or "").replace("‌", "").split()).casefold()
+    normalized = normalized.rstrip(".!؟?。")
+    if normalized.startswith("/panel@"):
+        normalized = "/panel"
+    return normalized in _PANEL_COMMANDS
+
+
+def _bare_peer_id(value) -> int:
+    """Bare id of a marked (-100…) or plain peer id, 0 when unknown."""
+    try:
+        number = abs(int(value))
+    except (TypeError, ValueError):
+        return 0
+    text = str(number)
+    if text.startswith("100") and len(text) > 3:
+        return int(text[3:])
+    return number
+
+
+def panel_sender_is_self(outgoing, sender_id, chat_id, customer_id) -> bool:
+    """True when this message was written by the connected self account.
+
+    The handler runs on that account's own client, so an outgoing
+    message is the account owner's wherever it was written: a private
+    chat, Saved Messages, a group, a forum topic, a discussion
+    comment, an anonymous-admin post (sender is the group) or a
+    broadcast-channel post (sender is the channel). Checking
+    ``sender_id == customer_id`` rejected exactly those channel and
+    anonymous posts. An incoming message only counts when its sender
+    is the account itself; another member writing «پنل» in the same
+    group is incoming on this client and never opens this panel, and
+    on their own activated client it opens theirs.
+    """
+    if outgoing:
+        return True
+    try:
+        return sender_id is not None and int(sender_id) == int(customer_id)
+    except (TypeError, ValueError):
+        return False
+
+
+def panel_chat_type(event, owner_id: int, bot_user_id: int = 0) -> str:
+    """Stable chat type for a panel command event.
+
+    A megagroup is both ``is_channel`` and ``is_group`` in Telethon;
+    it is a supergroup here, never a broadcast channel. Discussion
+    groups are megagroups too.
+    """
+    chat_id = getattr(event, "chat_id", None)
+    if getattr(event, "is_private", False):
+        if (
+            getattr(event, "out", False)
+            and chat_id is not None
+            and int(chat_id) == int(owner_id)
+        ):
+            return "saved_messages"
+        if bot_user_id and chat_id is not None and int(chat_id) == int(bot_user_id):
+            return "bot_private"
+        return "private"
+    chat = getattr(event, "chat", None)
+    if bool(getattr(chat, "megagroup", False)) or bool(
+        getattr(chat, "gigagroup", False)
+    ):
+        return "supergroup"
+    if getattr(event, "is_group", False) and not getattr(event, "is_channel", False):
+        return "group"
+    if getattr(event, "is_channel", False):
+        # A channel-like peer that is also a group is a supergroup.
+        return "supergroup" if getattr(event, "is_group", False) else "channel"
+    if getattr(event, "is_group", False):
+        return "group"
+    return "other"
+
+
+def panel_delivery_context(message, sender_id, chat_id, customer_id) -> dict:
+    """Where exactly the panel must land, from the command message.
+
+    Returns the reply/thread addressing that keeps the panel in the
+    same forum topic or channel-discussion comment thread instead of
+    the chat's main stream, plus whether the panel must be posted as
+    the channel/group itself (broadcast channel, anonymous admin, or
+    commenting as a channel), because the user account cannot post
+    there as itself. A plain reply keeps no quote: the panel stands
+    on its own in the same conversation.
+    """
+    reply = getattr(message, "reply_to", None)
+    forum_topic = bool(getattr(reply, "forum_topic", False))
+    reply_msg_id = int(getattr(reply, "reply_to_msg_id", 0) or 0) or None
+    top_id = int(getattr(reply, "reply_to_top_id", 0) or 0) or None
+    thread_id = top_id or (reply_msg_id if forum_topic else None)
+
+    context = {
+        "reply_to_msg_id": None,
+        "top_msg_id": None,
+        "message_thread_id": None,
+        "discussion_top_id": None,
+        "send_as": None,
+        "send_as_peer": None,
+    }
+    if thread_id:
+        context["reply_to_msg_id"] = reply_msg_id or thread_id
+        context["top_msg_id"] = thread_id
+        if forum_topic:
+            context["message_thread_id"] = thread_id
+        else:
+            context["discussion_top_id"] = thread_id
+
+    try:
+        sender = int(sender_id) if sender_id is not None else None
+    except (TypeError, ValueError):
+        sender = None
+    if sender is not None and sender < 0 and sender != int(customer_id):
+        if _bare_peer_id(sender) == _bare_peer_id(chat_id):
+            context["send_as"] = "chat"
+        else:
+            # Commenting/posting as another channel the account admins.
+            context["send_as"] = "sender"
+            context["send_as_peer"] = getattr(message, "from_id", None)
+    return context
 _RICH_BUTTON_RE = re.compile(
     r'<tg-button\b[^>]*\bdata="([^"]+)"[^>]*>(.*?)</tg-button>',
     re.DOTALL,
