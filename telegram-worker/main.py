@@ -245,6 +245,7 @@ from channel_clock import (
     import_settings as channel_clock_import,
     discovered_channel_entry,
     is_broadcast_channel,
+    is_own_clock_title as channel_clock_is_own_title,
     merge_discovered_channels,
     own_command_sender_ok,
     minute_config as channel_clock_minute_config,
@@ -9557,7 +9558,8 @@ def cch_render(config: dict, entry: dict, now_utc=None,
 
 async def clock_channel_edit(user_id: int, client, entry: dict,
                              title: str, force: bool = False,
-                             check_external: bool = True) -> dict:
+                             check_external: bool = True,
+                             effective: dict | None = None) -> dict:
     """One cadence/FloodWait-guarded channel title edit."""
     key = f"{int(user_id)}:{int(entry['id'])}"
     state = clock_channel_last.get(key) or {}
@@ -9578,10 +9580,13 @@ async def clock_channel_edit(user_id: int, client, entry: dict,
         if not can_edit_channel(entity):
             raise PermissionError("channel_admin_required")
         base = str(entry.get("base_title") or "")
+        eff = effective or {}
         if (check_external and entry.get("enabled")
                 and entry.get("last_title")
-                and current not in (entry["last_title"], new_title, base)
-                and strip_clock_suffix(current) != base):
+                and not channel_clock_is_own_title(
+                    current, entry["last_title"], new_title, base,
+                    mode=eff.get("mode") or entry.get("mode"),
+                    template_only=eff.get("template_only"))):
             external["title"] = current
             raise RuntimeError("external_title_change")
         updates = await client(functions.channels.EditTitleRequest(
@@ -9667,7 +9672,8 @@ async def clock_channels_apply(user_id: int, force: bool = False,
                 return
         result = await clock_channel_edit(
             user_id, client, entry, title, force=force,
-            check_external=not restoring)
+            check_external=not restoring,
+            effective=None if restoring else _eff)
         stamp = local.strftime("%Y-%m-%d %H:%M")
         stats = channel_clock_normalize_stats(entry.get("stats"))
         section_stats = channel_clock_normalize_stats(section.get("stats"))

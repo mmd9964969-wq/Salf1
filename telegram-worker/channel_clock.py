@@ -264,6 +264,41 @@ def strip_clock_suffix(title: str) -> str:
     return stripped
 
 
+def is_own_clock_title(current, last_title, new_title, base_title,
+                       mode=None, template_only=None) -> bool:
+    """True when ``current`` is a clock title this feature may replace.
+
+    A clock-only title such as ``- 𝟷𝟸:𝟸𝟿`` strips to ``""``, which
+    never equals a stored base title like ``"O"``. Treating that as a
+    manual/external rename permanently froze RedSpiralEye after the
+    stored ``last_title`` fell behind the live title. In only mode, a
+    title matching the configured fixed template parts around a time
+    token is our own clock, even when it is not the last title we
+    recorded. A genuinely different manual name stays external.
+    """
+    current_text = str(current or "").strip()
+    if current_text in {
+            str(last_title or "").strip(),
+            str(new_title or "").strip(),
+            str(base_title or "").strip()}:
+        return True
+    if strip_clock_suffix(current_text) == str(base_title or "").strip():
+        return True
+    if mode != MODE_ONLY:
+        return False
+    template = str(template_only or DEFAULT_TEMPLATE_ONLY).strip()
+    if "{TIME}" not in template:
+        template = DEFAULT_TEMPLATE_ONLY
+    pattern = ""
+    pos = 0
+    for match in re.finditer(r"\{[^{}]+\}", template):
+        pattern += re.escape(template[pos:match.start()])
+        pattern += _TIME_TOKEN if match.group(0) == "{TIME}" else r".+?"
+        pos = match.end()
+    pattern += re.escape(template[pos:])
+    return bool(re.fullmatch(pattern, current_text, re.IGNORECASE))
+
+
 def render_channel_title(base_title: str, time_text: str, mode: str,
                          position: str = POSITION_AFTER,
                          separator: str = "|", spaces: bool = True) -> str:
