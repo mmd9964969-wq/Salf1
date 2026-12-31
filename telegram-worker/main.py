@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import time
 
 import asyncpg
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 from telethon import Button, TelegramClient, events, functions
 from telethon.tl import types as tl_types
 from telethon.sessions import MemorySession, StringSession
@@ -289,8 +289,8 @@ CHANNEL_USERNAME = os.getenv("SALF1_CHANNEL_USERNAME", "Pers3anSelf").strip().ls
 EVENT_BRIDGE_URL = os.getenv("SALF1_EVENT_BRIDGE_URL", "").strip()
 KEYWORD_ACK_URL = os.getenv("SALF1_KEYWORD_ACK_URL", "").strip()
 ROLE = os.getenv("SALF1_ROLE", "all").strip().lower()
-DB_POOL_MIN = max(1, int(os.getenv("SALF1_DB_POOL_MIN", "1")))
-DB_POOL_MAX = max(DB_POOL_MIN, int(os.getenv("SALF1_DB_POOL_MAX", "8")))
+DB_POOL_MIN = max(2, int(os.getenv("SALF1_DB_POOL_MIN", "2")))
+DB_POOL_MAX = max(DB_POOL_MIN, int(os.getenv("SALF1_DB_POOL_MAX", "12")))
 
 # Central Custom Emoji System.
 # Configure Telegram custom_emoji_id values in Railway variables.
@@ -750,12 +750,56 @@ ACCOUNT_HEALTH_CACHE_TTL_SECONDS = 8.0
 # few seconds and every page used to read the same rows again. The
 # cache lives only for one navigation burst and every write path
 # below clears its own entry, so a toggle is never shown stale.
-PANEL_CACHE_TTL_SECONDS = 3.0
+PANEL_CACHE_TTL_SECONDS = 15.0
 _panel_row_cache: dict[str, tuple[float, object]] = {}
 _clock_settings_cache: dict[int, tuple[float, dict]] = {}
 _presence_settings_cache: dict[int, tuple[float, dict]] = {}
 _rich_render_cache: dict[str, str] = {}
 _ensured_user_cache: dict[int, tuple[float, str, str]] = {}
+_panel_text_cache: dict[int, tuple[float, str]] = {}
+_panel_page_cache: dict[tuple[int, str], tuple[float, str]] = {}
+_bot_entity_cache: dict[int, object] = {}
+_markup_cache: dict[str, dict] = {}
+_dialog_list_cache: dict[tuple[int, int], tuple[float, list]] = {}
+_callback_sequence: dict[tuple[int, int], int] = {}
+_callback_sequence_context = contextvars.ContextVar(
+    "callback_sequence_context", default=None)
+
+
+def invalidate_panel_cache(customer_id) -> None:
+    try:
+        uid = int(customer_id)
+    except (TypeError, ValueError):
+        return
+    _panel_text_cache.pop(uid, None)
+    for key in [key for key in _panel_page_cache if key[0] == uid]:
+        _panel_page_cache.pop(key, None)
+
+
+def _cached_page(user_id: int, name: str):
+    entry = _panel_page_cache.get((int(user_id), name))
+    if entry and time.monotonic() - entry[0] < 5.0:
+        return entry[1]
+    return None
+
+
+def _cache_page(user_id: int, name: str, text: str) -> str:
+    if len(_panel_page_cache) > 512:
+        _panel_page_cache.clear()
+    _panel_page_cache[(int(user_id), name)] = (time.monotonic(), text)
+    return text
+
+
+async def cached_dialogs(user_id: int, client, limit: int = 200):
+    key = (int(user_id), int(limit))
+    entry = _dialog_list_cache.get(key)
+    if entry and time.monotonic() - entry[0] < 60.0:
+        return list(entry[1])
+    dialogs = []
+    async for dialog in client.iter_dialogs(limit=limit):
+        dialogs.append(dialog)
+    _dialog_list_cache[key] = (time.monotonic(), dialogs)
+    return list(dialogs)
 
 
 def _panel_cache_get(cache, key):
@@ -1104,6 +1148,7 @@ async def ensure_bot_user(
 
 async def update_account_state(customer_id: str, connected: bool):
     _panel_row_cache.pop(str(customer_id), None)
+    invalidate_panel_cache(customer_id)
     if db_pool is None:
         return
     try:
@@ -1767,6 +1812,8 @@ async def ensure_bot_user(
 
 
 async def update_account_state(customer_id: str, connected: bool):
+    _panel_row_cache.pop(str(customer_id), None)
+    invalidate_panel_cache(customer_id)
     if db_pool is None:
         return
     try:
@@ -1788,6 +1835,7 @@ async def update_account_state(customer_id: str, connected: bool):
 
 async def set_salf_enabled(customer_id: str, enabled: bool):
     _panel_row_cache.pop(str(customer_id), None)
+    invalidate_panel_cache(customer_id)
     if db_pool is not None:
         try:
             user_id = int(customer_id)
@@ -3471,9 +3519,12 @@ async def send_inline_panel(client, entity, username: str | None) -> bool:
     with the bot buttons and the via @FarvahrSelfBot tag.
     """
     try:
-        bot_entity = await client.get_entity(
-            "@" + panel_bot_username(username)
-        )
+        bot_entity = _bot_entity_cache.get(id(client))
+        if bot_entity is None:
+            bot_entity = await client.get_entity(
+                "@" + panel_bot_username(username)
+            )
+            _bot_entity_cache[id(client)] = bot_entity
         results = await client.inline_query(bot_entity, INLINE_PANEL_QUERY)
         if not results:
             print("Inline panel: bot returned no panel result")
@@ -3578,9 +3629,10 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
         asyncio.Lock(),
     )
 
+    if lock.locked():
+        return True
     async with lock:
-        panel_text = await salf_panel_text(owner_id)
-        panel_markup = salf_panel_markup()
+        started = time.monotonic()
         entity = getattr(event, "chat", None) or destination_id
 
         # The menu itself, right here, through @FarvahrSelfBot. The
@@ -3589,35 +3641,25 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
         if chat_type != "bot_private" and await send_inline_panel(
             client, entity, bot_username
         ):
+            print(f"panel_timing delivery=inline_via_bot ms={int((time.monotonic()-started)*1000)}", flush=True)
             if message_id:
-                try:
-                    await client.delete_messages(entity, [message_id])
-                except Exception:
-                    pass
-            await panel_session_upsert(
-                customer_id,
-                destination_id,
-                None,
-                source_message_id=message_id,
-                section="main",
-                delivery="inline_via_bot",
-            )
-            await command_audit(
-                customer_id,
-                PANEL_COMMAND_NAME,
-                "executed",
-                source="self",
-                scope="ANYWHERE",
-                chat_id=destination_id,
-                chat_type=chat_type,
-                message_id=message_id,
-                delivery="inline_via_bot",
-            )
+                _spawn_callback_task(client.delete_messages(entity, [message_id]))
+            _spawn_callback_task(panel_session_upsert(
+                customer_id, destination_id, None,
+                source_message_id=message_id, section="main",
+                delivery="inline_via_bot"))
+            _spawn_callback_task(command_audit(
+                customer_id, PANEL_COMMAND_NAME, "executed", source="self",
+                scope="ANYWHERE", chat_id=destination_id, chat_type=chat_type,
+                message_id=message_id, delivery="inline_via_bot"))
+            _spawn_callback_task(_prefetch_panel_pages(owner_id))
             return True
 
         # Direct route. Saved Messages is deliberately excluded because a bot
         # cannot post to the user's Saved Messages.
         if chat_type != "saved_messages" and BOT_TOKEN and http_session is not None:
+            panel_text = await salf_panel_text(owner_id)
+            panel_markup = salf_panel_markup()
             try:
                 direct_result = await bot_send(
                     delivery_chat_id,
@@ -3629,24 +3671,17 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool):
                 if isinstance(direct_result, dict) and direct_result.get("ok"):
                     sent = direct_result.get("result") or {}
                     direct_message_id = sent.get("message_id")
-                    await panel_session_upsert(
-                        customer_id,
-                        delivery_chat_id,
+                    print(f"panel_timing delivery=bot_api_direct ms={int((time.monotonic()-started)*1000)}", flush=True)
+                    _spawn_callback_task(panel_session_upsert(
+                        customer_id, delivery_chat_id,
                         int(direct_message_id) if direct_message_id else None,
-                        section="main",
-                        delivery="bot_api_direct",
-                    )
-                    await command_audit(
-                        customer_id,
-                        PANEL_COMMAND_NAME,
-                        "executed",
-                        source="self",
-                        scope="ANYWHERE",
-                        chat_id=destination_id,
-                        chat_type=chat_type,
-                        message_id=message_id,
-                        delivery="bot_api_direct",
-                    )
+                        section="main", delivery="bot_api_direct"))
+                    _spawn_callback_task(command_audit(
+                        customer_id, PANEL_COMMAND_NAME, "executed", source="self",
+                        scope="ANYWHERE", chat_id=destination_id,
+                        chat_type=chat_type, message_id=message_id,
+                        delivery="bot_api_direct"))
+                    _spawn_callback_task(_prefetch_panel_pages(owner_id))
                     return True
 
                 print(
@@ -7536,39 +7571,46 @@ async def profile_posts_startup_loop():
                 pass
         return
 
-async def message_event(event, customer_id: str):
-    # Private auto reply starts the instant the message lands and runs
-    # concurrently: it must never wait behind timed-media handling.
-    # The owner's own private message marks manual presence instead.
-    async def _auto_reply():
-        try:
-            if getattr(event, "out", False):
-                await handle_private_auto_reply_outgoing(event, customer_id)
-            else:
-                await handle_private_auto_reply_event(event, customer_id)
-        except Exception as exc:
-            print(f"Private auto reply event failed for "
-                  f"{customer_key(customer_id)}: {type(exc).__name__}: {exc}",
-                  flush=True)
-
-    auto_reply_task = asyncio.create_task(_auto_reply())
-
-    # Timed/view-once media: it usually has no text and expires fast,
-    # so it must never wait behind text-command handling.
-    timed_handled = False
+async def _private_auto_reply_background(event, customer_id: str):
     try:
-        timed_handled = await handle_timed_media_event(event, customer_id)
+        if getattr(event, "out", False):
+            await handle_private_auto_reply_outgoing(event, customer_id)
+        else:
+            await handle_private_auto_reply_event(event, customer_id)
     except Exception as exc:
-        print(f"Timed media event failed for {customer_key(customer_id)}: "
-              f"{type(exc).__name__}: {exc}", flush=True)
+        print(f"Private auto reply event failed for "
+              f"{customer_key(customer_id)}: {type(exc).__name__}: {exc}",
+              flush=True)
 
+
+async def message_event(event, customer_id: str):
     text = (event.raw_text or "").strip()
-    await auto_reply_task
+    normalized = normalize_text(text) if text else ""
 
-    if timed_handled:
-        return
-    if not text:
-        return
+    # Fast lane, like FarvahrBot date command. The owner panel and
+    # written commands never wait behind private auto reply, timed
+    # media checks or group message processing.
+    if text and getattr(event, "out", False):
+        if normalized in PANEL_COMMAND_ALIASES:
+            await handle_self_command(event, customer_id, text)
+            return
+        # Other owner written commands go straight to the cheap parsers.
+        # Timed media with a caption still gets its background check.
+        if detect_timed_media(getattr(event, "message", None)) is not None:
+            _spawn_callback_task(handle_timed_media_event(event, customer_id))
+        _spawn_callback_task(_private_auto_reply_background(event, customer_id))
+    else:
+        _spawn_callback_task(_private_auto_reply_background(event, customer_id))
+        timed_handled = False
+        try:
+            timed_handled = await handle_timed_media_event(event, customer_id)
+        except Exception as exc:
+            print(f"Timed media event failed for {customer_key(customer_id)}: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+        if timed_handled:
+            return
+        if not text:
+            return
 
     if await handle_profile_posts_command(event, customer_id, text):
         return
@@ -7662,17 +7704,21 @@ async def message_event(event, customer_id: str):
         except Exception as exc:
             print(f"Auto-reply execution failed for {customer_key(customer_id)}: {type(exc).__name__}: {exc}")
 
-    result = await send_event_to_backend(payload)
-    if isinstance(result, dict) and result.get("ok"):
-        await execute_keyword_actions(
-            event,
-            customer_id,
-            result.get("matches") or [],
-        )
+    async def _backend():
+        result = await send_event_to_backend(payload)
+        if isinstance(result, dict) and result.get("ok"):
+            await execute_keyword_actions(
+                event, customer_id, result.get("matches") or [])
+    _spawn_callback_task(_backend())
 
 
 def attach_events(client: TelegramClient, customer_id: str):
     async def handler(event):
+        # Every update runs as its own task. A busy group can never
+        # queue the owner panel command behind hundreds of messages.
+        _spawn_callback_task(_message_event_guarded(event, customer_id))
+
+    async def _message_event_guarded(event, customer_id):
         try:
             await message_event(event, customer_id)
         except Exception as exc:
@@ -7958,6 +8004,10 @@ def normalize_markup(markup: dict | None) -> dict | None:
     """
     if not markup:
         return markup
+    cache_key = json.dumps(markup, ensure_ascii=False, sort_keys=True)
+    cached = _markup_cache.get(cache_key)
+    if cached is not None:
+        return json.loads(json.dumps(cached))
     normalized = json.loads(json.dumps(markup))
     for row in normalized.get("inline_keyboard", []):
         for button in row:
@@ -8006,6 +8056,9 @@ def normalize_markup(markup: dict | None) -> dict | None:
         if len(row) == 2 and any("بازگشت" in x for x in labels) \
                 and any("بستن پنل" in x for x in labels):
             row.sort(key=lambda b: 0 if "بستن پنل" in str(b.get("text") or "") else 1)
+    if len(_markup_cache) > 256:
+        _markup_cache.clear()
+    _markup_cache[cache_key] = json.loads(json.dumps(normalized))
     return normalized
 
 
@@ -8159,6 +8212,11 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
                    reply_markup: dict | None = None,
                    owner_id: int | None = None,
                    external_buttons: bool = True):
+    sequence = _callback_sequence_context.get()
+    if sequence is not None:
+        key, number = sequence
+        if _callback_sequence.get(key, number) > number:
+            return {"ok": True, "stale": True}
     inline_context = _inline_panel_context.get()
     if inline_context and not message_id:
         inline_message_id, context_owner_id = inline_context
@@ -8229,7 +8287,7 @@ async def mini_main_text(user_id: int, user_first_name: str | None = None):
     # exact same screen as the «پنل» command.
     return await salf_panel_text(user_id)
 
-async def mini_manage_text(user_id: int):
+async def _mini_manage_text_fresh(user_id: int):
     row = await db_user_cached(str(user_id))
     health = account_health_cache.get(str(user_id)) or {
         "account_connected": bool(row and row["account_connected"]),
@@ -11808,7 +11866,7 @@ async def presence_page(user_id):
         buttons)
 
 
-async def salf_settings_text(user_id: int):
+async def _salf_settings_text_fresh(user_id: int):
     row, clock_config, presence_config = await asyncio.gather(
         db_user_cached(str(user_id)),
         clock_get_settings(user_id),
@@ -11859,7 +11917,7 @@ async def auto_reply_groups_view(user_id: int):
             "برای انتخاب گروه اول حساب تلگرام را متصل کنید.", back)
     groups = []
     try:
-        async for dialog in client.iter_dialogs(limit=100):
+        for dialog in await cached_dialogs(user_id, client, 100):
             if not getattr(dialog, "is_group", False):
                 continue
             groups.append((int(dialog.id), str(getattr(dialog, "name", "") or dialog.id).strip()[:48]))
@@ -13217,7 +13275,7 @@ async def handle_member_automation_event_safe(event, customer_id: str):
 
 
 
-async def self_features_text(user_id: int):
+async def _self_features_text_fresh(user_id: int):
     clock_config, presence_config, par_settings = await asyncio.gather(
         clock_get_settings(user_id),
         presence_get_settings(user_id),
@@ -13377,7 +13435,7 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
             [rich_button_row(rich_button("‹ بازگشت", "call_presence", "primary"))])
     groups = []
     try:
-        async for dialog in client.iter_dialogs(limit=200):
+        for dialog in await cached_dialogs(user_id, client, 200):
             is_group = bool(getattr(dialog, "is_group", False))
             is_channel = bool(getattr(dialog, "is_channel", False))
             if not (is_group or is_channel):
@@ -13716,6 +13774,9 @@ async def clock_save_profile(user_id: int):
 
 
 async def salf_panel_text(user_id: int):
+    cached = _panel_text_cache.get(int(user_id))
+    if cached and time.monotonic() - cached[0] < 5.0:
+        return cached[1]
     row = await db_user_cached(str(user_id))
     health = account_health_cache.get(str(user_id)) or {
         "account_connected": bool(row and row["account_connected"]),
@@ -13741,7 +13802,7 @@ async def salf_panel_text(user_id: int):
         guide = "حساب شما متصل است. سلف خاموش است. برای روشن کردن سلف وارد مدیریت سلف شوید."
     else:
         guide = "سلف روشن است. بخش موردنظر را از دکمه‌های زیر انتخاب کنید."
-    return capability_page(
+    page = capability_page(
         "پنل سلف", "همه بخش‌های سلف از اینجا باز می‌شود.",
         [("نام", html.escape(str(name))), ("شناسه", user_id),
          ("حساب تلگرام", "متصل" if connected else "متصل نیست"),
@@ -13749,6 +13810,8 @@ async def salf_panel_text(user_id: int):
          ("طرح", "نامحدود" if unlimited else "رایگان"),
          ("زمان باقی‌مانده", "∞" if unlimited else trial_remaining_text(row)),
          ("موجودی", balance_text)], guide)
+    _panel_text_cache[int(user_id)] = (time.monotonic(), page)
+    return page
 
 
 def _strip_invalid_button_emojis(reply_markup: dict) -> dict:
@@ -14722,10 +14785,17 @@ async def process_inline_query(inline_query: dict):
         )
         return
     user_id = int(from_user["id"])
-    await ensure_bot_user(
-        user_id, from_user.get("username"),
-        from_user.get("first_name") or "کاربر",
-    )
+    ensured = _ensured_user_cache.get(user_id)
+    if not (ensured and time.monotonic() - ensured[0] < 300
+            and ensured[1] == str(from_user.get("username") or "")
+            and ensured[2] == str(from_user.get("first_name") or "کاربر")):
+        await ensure_bot_user(
+            user_id, from_user.get("username"),
+            from_user.get("first_name") or "کاربر",
+        )
+        _ensured_user_cache[user_id] = (
+            time.monotonic(), str(from_user.get("username") or ""),
+            str(from_user.get("first_name") or "کاربر"))
     panel_text = await salf_panel_text(user_id)
     panel_markup = salf_panel_markup()
     rich_html = render_custom_emoji(rich_message_html(panel_text))
@@ -14740,6 +14810,7 @@ async def process_inline_query(inline_query: dict):
         timeout=10,
     )
     if isinstance(result, dict) and result.get("ok"):
+        _spawn_callback_task(_prefetch_panel_pages(user_id))
         return
     # Rich inline content rejected: same menu as Bot API HTML.
     await bot_api(
@@ -14757,10 +14828,32 @@ async def process_inline_query(inline_query: dict):
     )
 
 
+async def salf_settings_text(user_id: int):
+    cached = _cached_page(user_id, "settings")
+    if cached is not None:
+        return cached
+    return _cache_page(user_id, "settings", await _salf_settings_text_fresh(user_id))
+
+
+async def self_features_text(user_id: int):
+    cached = _cached_page(user_id, "features")
+    if cached is not None:
+        return cached
+    return _cache_page(user_id, "features", await _self_features_text_fresh(user_id))
+
+
+async def mini_manage_text(user_id: int):
+    cached = _cached_page(user_id, "manage")
+    if cached is not None:
+        return cached
+    return _cache_page(user_id, "manage", await _mini_manage_text_fresh(user_id))
+
+
 async def _prefetch_panel_pages(user_id: int):
     """Warm the short caches for the pages opened next from the panel."""
     try:
         await asyncio.gather(
+            salf_panel_text(user_id),
             salf_settings_text(user_id),
             self_features_text(user_id),
             mini_manage_text(user_id),
@@ -14806,6 +14899,10 @@ async def process_callback(callback_query: dict):
         _inline_panel_context.set((str(inline_message_id), user_id))
     chat_id = int(chat["id"]) if chat.get("id") else user_id
     message_id = int(message.get("message_id", 0))
+    sequence_key = (chat_id, message_id or user_id)
+    sequence_number = _callback_sequence.get(sequence_key, 0) + 1
+    _callback_sequence[sequence_key] = sequence_number
+    _callback_sequence_context.set((sequence_key, sequence_number))
     _spawn_callback_task(bot_answer_callback(callback_id))
     # Panel session persistence is intentionally kept off the button-response path.
     if data in PANEL_CALLBACKS or data == "member_automation" or data.startswith(("call_groups:", "call_select:", "ma_groups:", "ma_group:", "ma_toggle:", "ma_welcome_toggle:", "ma_pin_toggle:", "ma_edit_welcome:", "ma_edit_pin:", "ma_pin_tag")):
@@ -15365,7 +15462,7 @@ async def process_callback(callback_query: dict):
             return
         selected_dialog = None
         try:
-            async for dialog in client.iter_dialogs(limit=200):
+            for dialog in await cached_dialogs(user_id, client, 200):
                 if (getattr(dialog, "is_group", False) or getattr(dialog, "is_channel", False)) and int(dialog.id) == target_group:
                     selected_dialog = dialog
                     break
@@ -17353,7 +17450,8 @@ async def main():
                 DATABASE_URL,
                 min_size=DB_POOL_MIN,
                 max_size=DB_POOL_MAX,
-                command_timeout=15,
+                command_timeout=10,
+                max_inactive_connection_lifetime=300,
             )
             print("Salf1 worker database connected.")
             await ensure_bot_users_table()
@@ -17465,7 +17563,9 @@ async def main():
 
     print(f"Salf1 worker role: {ROLE}; DB pool={DB_POOL_MIN}-{DB_POOL_MAX}")
 
-    http_session = ClientSession()
+    http_session = ClientSession(connector=TCPConnector(
+        limit=64, limit_per_host=32, ttl_dns_cache=300,
+        keepalive_timeout=30, enable_cleanup_closed=True))
     try:
         await init_loaded_sessions()
         await repair_salf_activation_states()
@@ -17945,11 +18045,13 @@ async def bot_webhook(request: web.Request):
     try:
         update = await request.json()
         if update.get("inline_query"):
+            # Inline panel must answer Telegram fast, but spawning would
+            # lose the answer window. Keep it direct and optimized.
             await process_inline_query(update["inline_query"])
         elif update.get("callback_query"):
-            await process_callback(update["callback_query"])
+            _spawn_callback_task(process_callback(update["callback_query"]))
         elif update.get("message"):
-            await process_bot_message(update["message"])
+            _spawn_callback_task(process_bot_message(update["message"]))
         return web.json_response({"ok": True})
     except Exception as exc:
         print(f"Webhook update error: {exc}")
