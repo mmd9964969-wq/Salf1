@@ -288,6 +288,25 @@ PERMANENT_UNLIMITED_USER_IDS = {8447498391}
 BUILTIN_OWNER_USER_IDS = {9286109307}
 OWNER_USER_IDS = {value.strip() for value in os.getenv("SALF1_OWNER_USER_IDS", "").split(",") if value.strip().isdigit()}
 UNLIMITED_TRON_DISPLAY = "∞"
+MAX_GEM_BALANCE = 9223372036854775807
+# A balance at this sentinel means infinite gems only. It deliberately does
+# not set the unlimited-plan flag, so plan, trial and owner/admin access stay
+# exactly as they were for a regular free account.
+INFINITE_GEMS_THRESHOLD = MAX_GEM_BALANCE - 1000000
+
+
+def has_infinite_gems(row) -> bool:
+    try:
+        return bool(row and int(row["tron_balance"]) >= INFINITE_GEMS_THRESHOLD)
+    except Exception:
+        return False
+
+
+def gem_balance_text(row, unlimited: bool = False) -> str:
+    if unlimited or has_infinite_gems(row):
+        return UNLIMITED_TRON_DISPLAY
+    balance = int(row["tron_balance"]) if row else 0
+    return f"{balance:,} جم"
 ADMIN_USER_IDS = {value.strip() for value in os.getenv("SALF1_ADMIN_IDS", "").split(",") if value.strip().isdigit()}
 CHANNEL_USERNAME = os.getenv("SALF1_CHANNEL_USERNAME", "Pers3anSelf").strip().lstrip("@")
 EVENT_BRIDGE_URL = os.getenv("SALF1_EVENT_BRIDGE_URL", "").strip()
@@ -751,7 +770,7 @@ ACCOUNT_HEALTH_CACHE_TTL_SECONDS = 8.0
 # few seconds and every page used to read the same rows again. The
 # cache lives only for one navigation burst and every write path
 # below clears its own entry, so a toggle is never shown stale.
-PANEL_CACHE_TTL_SECONDS = 15.0
+PANEL_CACHE_TTL_SECONDS = 120.0
 _panel_row_cache: dict[str, tuple[float, object]] = {}
 _clock_settings_cache: dict[int, tuple[float, dict]] = {}
 _presence_settings_cache: dict[int, tuple[float, dict]] = {}
@@ -763,8 +782,11 @@ _bot_entity_cache: dict[int, object] = {}
 _markup_cache: dict[str, dict] = {}
 _dialog_list_cache: dict[tuple[int, int], tuple[float, list]] = {}
 _callback_sequence: dict[tuple[int, int], int] = {}
+_callback_locks: dict[tuple[int, int], asyncio.Lock] = {}
 _callback_sequence_context = contextvars.ContextVar(
     "callback_sequence_context", default=None)
+_callback_owner_context = contextvars.ContextVar(
+    "callback_owner_context", default=None)
 
 
 def invalidate_panel_cache(customer_id) -> None:
@@ -779,7 +801,7 @@ def invalidate_panel_cache(customer_id) -> None:
 
 def _cached_page(user_id: int, name: str):
     entry = _panel_page_cache.get((int(user_id), name))
-    if entry and time.monotonic() - entry[0] < 5.0:
+    if entry and time.monotonic() - entry[0] < PANEL_CACHE_TTL_SECONDS:
         return entry[1]
     return None
 
@@ -2027,22 +2049,19 @@ async def reward_referral(telegram_user_id: int) -> bool:
                 )
                 return False
 
-            referrer_unlimited = bool(
-                await conn.fetchval(
-                    """
-                    select coalesce(unlimited,false)
-                    from salf1_bot_users
-                    where telegram_user_id = $1
-                    """,
-                    int(referrer),
-                )
+            referrer_row = await conn.fetchrow(
+                """
+                select coalesce(unlimited,false) as unlimited, tron_balance
+                from salf1_bot_users
+                where telegram_user_id = $1
+                """,
+                int(referrer),
             )
-            if referrer_unlimited:
+            if bool(referrer_row and referrer_row["unlimited"]) or has_infinite_gems(referrer_row):
                 await conn.execute(
                     """
                     update salf1_bot_users
-                    set unlimited = true,
-                        tron_balance = 9223372036854775807,
+                    set tron_balance = 9223372036854775807,
                         referral_count = referral_count + 1,
                         updated_at = now()
                     where telegram_user_id = $1
@@ -2342,6 +2361,23 @@ async def account_status(customer_id: str, force: bool = True):
         except Exception as exc:
             print(f"Owner balance normalization failed for {customer_key(customer_id)}: {type(exc).__name__}")
 
+    infinite_gems = has_infinite_gems(row)
+    if infinite_gems and not unlimited and db_pool is not None:
+        try:
+            await db_pool.execute(
+                """
+                update salf1_bot_users
+                set tron_balance = 9223372036854775807,
+                    updated_at = now()
+                where telegram_user_id = $1
+                  and coalesce(unlimited,false) = false
+                """,
+                int(customer_id),
+            )
+            row = await db_user(customer_id)
+        except Exception as exc:
+            print(f"Infinite gems normalization failed for {customer_key(customer_id)}: {type(exc).__name__}")
+
     return {
         "connected": bool(health.get("account_connected")),
         "authorized": health.get("authorized"),
@@ -2354,6 +2390,7 @@ async def account_status(customer_id: str, force: bool = True):
             bool(row["salf_enabled"]) if row else False
         ),
         "unlimited": unlimited,
+        "infinite_gems": infinite_gems,
         "user": (
             {
                 "id": health.get("session_id") or int(customer_id),
@@ -2697,10 +2734,10 @@ async def charge_customer_minute(customer_id: str):
         return
 
     owner_row = await db_pool.fetchrow(
-        "select coalesce(unlimited,false) as unlimited from salf1_bot_users where telegram_user_id=$1",
+        "select coalesce(unlimited,false) as unlimited, tron_balance from salf1_bot_users where telegram_user_id=$1",
         user_id,
     )
-    if owner_row and bool(owner_row["unlimited"]):
+    if owner_row and (bool(owner_row["unlimited"]) or has_infinite_gems(owner_row)):
         return
 
     async with db_pool.acquire() as conn:
@@ -2778,6 +2815,7 @@ async def billing_loop():
                             and telegram_user_id <> all($1::bigint[])
                             and (trial_expires_at is null or trial_expires_at <= now())
                             and tron_balance > 0
+                            and tron_balance < 9223372036853775807
                           returning telegram_user_id
                         )
                         update salf1_bot_users
@@ -2790,6 +2828,7 @@ async def billing_loop():
                           and telegram_user_id <> all($1::bigint[])
                           and (trial_expires_at is null or trial_expires_at <= now())
                           and tron_balance <= 0
+                          and tron_balance < 9223372036853775807
                         returning telegram_user_id
                         """,
                         owner_ids,
@@ -6274,7 +6313,7 @@ async def handle_self_command(event, customer_id: str, text: str,
         trial_text = "∞" if unlimited else ("فعال" if trial and trial > datetime.now(trial.tzinfo) else "پایان‌یافته")
         await self_respond(event, 
             capability_page("موجودی", "جم باقی‌مانده حساب شما اینجاست.",
-                [("موجودی", f"{balance:,} جم"),
+                [("موجودی", gem_balance_text(row, unlimited)),
                  ("مصرف سلف روشن", "1 جم در دقیقه"),
                  ("سلف", "روشن" if enabled else "خاموش"),
                  ("آزمایش 24 ساعته", trial_text)],
@@ -7901,12 +7940,8 @@ async def message_event(event, customer_id: str):
         },
     }
 
-    print({
-        "type": "telegram.message",
-        "customer": customer_key(customer_id),
-        "chat_type": chat_type,
-        "message_id": payload["message"]["message_id"],
-    })
+    # No per-message log line here. Busy groups flooded Railway logs
+    # and competed with panel callbacks on the same event loop.
 
     if chat_type == "group" and db_pool is not None:
         try:
@@ -8149,6 +8184,11 @@ def package_markup():
 async def balance_text(user_id: int):
     row = await db_user(str(user_id))
     balance = int(row["tron_balance"]) if row else 0
+    if has_infinite_gems(row):
+        return capability_page("موجودی", "جم باقی‌مانده حساب شما اینجاست.",
+            [("موجودی", UNLIMITED_TRON_DISPLAY),
+             ("زمان قابل استفاده", UNLIMITED_TRON_DISPLAY)],
+            "موجودی جم شما نامحدود است."), balance_markup()
     minutes = max(0, balance)
     days, rem = divmod(minutes, 1440)
     hours, _ = divmod(rem, 60)
@@ -8530,9 +8570,15 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
         if reply_markup is None:
             reply_markup = extract_rich_buttons(text)
         text = strip_rich_buttons(text)
+    effective_owner = owner_id
+    if effective_owner is None:
+        effective_owner = _callback_owner_context.get()
+    markup = normalize_markup(reply_markup)
+    if markup and effective_owner is not None:
+        markup = bind_markup(markup, int(effective_owner))
     rich_html = render_custom_emoji(rich_message_html(text))
-    if owner_id is not None:
-        rich_html = bind_rich_button_data(rich_html, int(owner_id))
+    if effective_owner is not None:
+        rich_html = bind_rich_button_data(rich_html, int(effective_owner))
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
@@ -8540,8 +8586,7 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
             "html": rich_html,
             "is_rtl": True,
         },
-        **({"reply_markup": normalize_markup(reply_markup)}
-           if reply_markup else {}),
+        **({"reply_markup": markup} if markup else {}),
     }
     result = await bot_api("editMessageText", payload)
     if isinstance(result, dict) and result.get("ok"):
@@ -8554,7 +8599,18 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
         f"Rich Message edit failed: chat={chat_id} message={message_id} "
         f"editMessageText={result}"
     )
-    return result
+    # Last resort is the same page as Bot API HTML with the same
+    # owner-bound glass buttons. A button must never stay frozen
+    # because Telegram rejected one rich edit.
+    fallback = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": plain_panel_html(text),
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": True},
+        **({"reply_markup": markup} if markup else {}),
+    }
+    return await bot_api("editMessageText", fallback)
 
 async def bot_answer_callback(callback_id: str, text: str | None = None,
                               show_alert: bool = False):
@@ -8610,7 +8666,7 @@ async def _mini_manage_text_fresh(user_id: int):
         [("حساب تلگرام", "متصل" if connected else "متصل نیست"),
          ("سلف", "روشن" if enabled else "خاموش"),
          ("طرح", "نامحدود" if unlimited else "رایگان"),
-         ("موجودی", "∞" if unlimited else f"{balance:,} جم")], guide)
+         ("موجودی", gem_balance_text(row, unlimited))], guide)
 
 
 
@@ -8762,6 +8818,7 @@ async def clock_get_settings(user_id: int):
 
 async def clock_save_settings(user_id: int, config: dict):
     _clock_settings_cache.pop(int(user_id), None)
+    invalidate_panel_cache(user_id)
     if db_pool is None:
         return
     clean = clock_default_config()
@@ -10975,6 +11032,7 @@ async def _presence_v2_sync_relational(user_id: int, config: dict):
 
 async def presence_save_settings(user_id: int, config: dict):
     _presence_settings_cache.pop(int(user_id), None)
+    invalidate_panel_cache(user_id)
     if db_pool is None:
         return
     clean = _presence_v2_normalize(config)
@@ -14091,7 +14149,7 @@ async def salf_panel_text(user_id: int):
         str(user_id), health.get("username"),
     )
     balance = int(row["tron_balance"]) if row else 0
-    balance_text = UNLIMITED_TRON_DISPLAY if unlimited else f"{balance:,} جم"
+    balance_text = gem_balance_text(row, unlimited)
     name = row["first_name"] if row else health.get("username") or "کاربر"
     if not connected:
         guide = "حساب تلگرام شما هنوز متصل نیست. برای شروع وارد مدیریت سلف شوید و حساب خود را متصل کنید."
@@ -14240,12 +14298,12 @@ async def admin_credit_balance(admin_user_id: int, target_user_id: int, amount: 
     async with db_pool.acquire() as conn:
         async with conn.transaction():
             row = await conn.fetchrow(
-                "select tron_balance from salf1_bot_users where telegram_user_id = $1 for update",
+                "select unlimited, tron_balance from salf1_bot_users where telegram_user_id = $1 for update",
                 target_user_id,
             )
             if not row:
                 raise LookupError("کاربر موردنظر در دیتابیس پیدا نشد.")
-            if "unlimited" in row.keys() and bool(row["unlimited"]):
+            if bool(row["unlimited"]) or has_infinite_gems(row):
                 new_balance = 9223372036854775807
             else:
                 new_balance = int(row["tron_balance"]) + amount
@@ -15240,7 +15298,47 @@ async def _prefetch_panel_pages(user_id: int):
         pass
 
 
-async def process_callback(callback_query: dict):
+def _callback_panel_key(callback_query: dict) -> tuple[int, int]:
+    """One sequence and lock per panel message, never per user.
+
+    Inline panels have no chat or message id in the callback. The old
+    key fell back to the user id, so every inline panel that user had
+    open shared one sequence and a press on one panel could mark a
+    press on another panel stale. Hashing the inline message id
+    isolates each panel while keeping the key shape stable.
+    """
+    message = callback_query.get("message") or {}
+    chat = message.get("chat") or {}
+    from_user = callback_query.get("from") or {}
+    user_id = int(from_user.get("id") or 0)
+    inline_message_id = callback_query.get("inline_message_id")
+    if inline_message_id:
+        digest = hashlib.sha256(
+            str(inline_message_id).encode("utf-8")).digest()
+        return (user_id, int.from_bytes(digest[:8], "big"))
+    chat_id = int(chat.get("id") or user_id)
+    message_id = int(message.get("message_id") or 0)
+    return (chat_id, message_id or user_id)
+
+
+def _claim_callback_sequence(callback_query: dict):
+    """Claim the press order synchronously when the webhook arrives.
+
+    Callback tasks used to claim their sequence only when the event
+    loop scheduled them, so rapid presses could be numbered out of
+    order and the newest page was discarded as stale.
+    """
+    key = _callback_panel_key(callback_query)
+    number = _callback_sequence.get(key, 0) + 1
+    _callback_sequence[key] = number
+    if len(_callback_sequence) > 2048:
+        _callback_sequence.clear()
+        _callback_sequence[key] = number
+    return key, number
+
+
+async def process_callback(callback_query: dict, sequence=None,
+                           answered: bool = False):
     callback_id = callback_query.get("id")
     message = callback_query.get("message") or {}
     from_user = callback_query.get("from") or {}
@@ -15274,13 +15372,14 @@ async def process_callback(callback_query: dict):
         return
     if inline_message_id:
         _inline_panel_context.set((str(inline_message_id), user_id))
+    _callback_owner_context.set(user_id)
     chat_id = int(chat["id"]) if chat.get("id") else user_id
     message_id = int(message.get("message_id", 0))
-    sequence_key = (chat_id, message_id or user_id)
-    sequence_number = _callback_sequence.get(sequence_key, 0) + 1
-    _callback_sequence[sequence_key] = sequence_number
-    _callback_sequence_context.set((sequence_key, sequence_number))
-    _spawn_callback_task(bot_answer_callback(callback_id))
+    if sequence is None:
+        sequence = _claim_callback_sequence(callback_query)
+    _callback_sequence_context.set(sequence)
+    if not answered:
+        _spawn_callback_task(bot_answer_callback(callback_id))
     # Panel session persistence is intentionally kept off the button-response path.
     if data in PANEL_CALLBACKS or data == "member_automation" or data.startswith(("call_groups:", "call_select:", "ma_groups:", "ma_group:", "ma_toggle:", "ma_welcome_toggle:", "ma_pin_toggle:", "ma_edit_welcome:", "ma_edit_pin:", "ma_pin_tag")):
         _spawn_callback_task(
@@ -17326,12 +17425,12 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 reason_text = "مالک نامحدود" if enabled else "خاموش‌شده"
             elif not connected:
                 test_text = "قابل بررسی نیست"
-                balance_text = f"{balance:,} جم"
+                balance_text = gem_balance_text(row)
                 run_text = "متوقف"
                 reason_text = "حساب متصل نیست"
             else:
                 test_text = "فعال" if trial_active else "پایان‌یافته"
-                balance_text = f"{balance:,} جم"
+                balance_text = gem_balance_text(row)
                 run_text = "در حال اجرا" if enabled else "متوقف"
                 reason_text = (
                     "فعال"
@@ -17719,6 +17818,78 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             main_menu_markup(),
         )
         return
+
+    # Unknown or stale button from an older panel version. Never
+    # leave the press silent: return to the live main panel.
+    print(f"Unknown panel callback data={data.split(':', 1)[0]}")
+    await bot_edit(
+        chat_id, message_id,
+        await salf_panel_text(user_id), salf_panel_markup(),
+    )
+
+
+async def _run_callback_serialized(callback_query: dict, sequence):
+    """Run one panel press at a time for that exact panel message.
+
+    The callback itself is already answered in the webhook, so this
+    lock only orders page edits. An older queued press is skipped
+    when a newer press on the same panel has already arrived, and
+    the newest press always edits last.
+    """
+    key, number = sequence
+    lock = _callback_locks.setdefault(key, asyncio.Lock())
+    started = time.monotonic()
+    raw_data = str(callback_query.get("data") or "")
+    bound = parse_bound_callback(raw_data)
+    safe_data = (bound[1] if bound else raw_data).split(":", 1)[0]
+    try:
+        async with lock:
+            if _callback_sequence.get(key, number) > number:
+                print(
+                    f"callback_timing data={safe_data} stale=1 "
+                    f"ms={int((time.monotonic() - started) * 1000)}",
+                    flush=True,
+                )
+                return
+            await process_callback(
+                callback_query, sequence=sequence, answered=True)
+        print(
+            f"callback_timing data={safe_data} "
+            f"ms={int((time.monotonic() - started) * 1000)}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(
+            f"Panel callback failed data={safe_data}: "
+            f"{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        # Recover the panel in place instead of leaving dead buttons.
+        try:
+            message = callback_query.get("message") or {}
+            chat = message.get("chat") or {}
+            from_user = callback_query.get("from") or {}
+            user_id = int(from_user.get("id") or 0)
+            chat_id = int(chat.get("id") or user_id)
+            message_id = int(message.get("message_id") or 0)
+            if callback_query.get("inline_message_id"):
+                _inline_panel_context.set(
+                    (str(callback_query["inline_message_id"]), user_id))
+            _callback_owner_context.set(user_id)
+            _callback_sequence_context.set(sequence)
+            await bot_edit(
+                chat_id, message_id,
+                capability_page(
+                    "پنل سلف", "همه بخش‌های سلف از اینجا باز می‌شود.",
+                    [], "بخش موردنظر را از دکمه‌های زیر انتخاب کنید."),
+                salf_panel_markup(),
+            )
+        except Exception as recover_exc:
+            print(
+                f"Panel callback recovery failed: "
+                f"{type(recover_exc).__name__}: {recover_exc}",
+                flush=True,
+            )
 
 
 async def mini_bot_loop():
@@ -18456,7 +18627,33 @@ async def bot_webhook(request: web.Request):
             # lose the answer window. Keep it direct and optimized.
             await process_inline_query(update["inline_query"])
         elif update.get("callback_query"):
-            _spawn_callback_task(process_callback(update["callback_query"]))
+            callback_query = update["callback_query"]
+            # Claim press order and answer the button right here, in
+            # webhook arrival order. Page rendering then runs in the
+            # per-panel queue and can never leave the button spinning
+            # behind busy group traffic.
+            sequence = _claim_callback_sequence(callback_query)
+            callback_id = callback_query.get("id")
+            from_user = callback_query.get("from") or {}
+            user_id = int(from_user.get("id") or 0)
+            bound = parse_bound_callback(
+                str(callback_query.get("data") or ""))
+            if bound is not None and bound[0] != user_id:
+                await bot_answer_callback(
+                    callback_id,
+                    "این پنل برای صاحب سلف است.",
+                    show_alert=True,
+                )
+            elif bound is None and callback_query.get("inline_message_id"):
+                await bot_answer_callback(
+                    callback_id,
+                    "پنل را دوباره با نوشتن پنل باز کنید.",
+                    show_alert=True,
+                )
+            else:
+                await bot_answer_callback(callback_id)
+                _spawn_callback_task(
+                    _run_callback_serialized(callback_query, sequence))
         elif update.get("message"):
             _spawn_callback_task(process_bot_message(update["message"]))
         elif update.get("edited_message"):

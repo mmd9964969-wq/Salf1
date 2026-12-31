@@ -107,3 +107,100 @@ def test_markup_cache_preserves_back_close_order():
     assert first == second
     labels = [b["text"] for b in second["inline_keyboard"][0]]
     assert labels == ["› بستن پنل", "‹ بازگشت"]
+
+
+def test_inline_panels_have_isolated_callback_sequences():
+    first = {"from": {"id": 9}, "inline_message_id": "panel-a"}
+    second = {"from": {"id": 9}, "inline_message_id": "panel-b"}
+    assert main._callback_panel_key(first) != main._callback_panel_key(second)
+    seq_first = main._claim_callback_sequence(first)
+    seq_second = main._claim_callback_sequence(second)
+    assert seq_first[1] == 1
+    assert seq_second[1] == 1
+    main._callback_sequence.pop(seq_first[0], None)
+    main._callback_sequence.pop(seq_second[0], None)
+
+
+def test_rapid_serialized_callbacks_latest_press_wins():
+    async def run():
+        edits = []
+        saved_edit = main.bot_edit
+        saved_settings = main.salf_settings_text
+        saved_features = main.self_features_text
+
+        async def fake_edit(chat_id, message_id, text, markup=None, **kw):
+            edits.append(text)
+            return {"ok": True}
+
+        async def slow_settings(user_id):
+            await asyncio.sleep(0.05)
+            return "settings"
+
+        async def fast_features(user_id):
+            return "features"
+
+        main.bot_edit = fake_edit
+        main.salf_settings_text = slow_settings
+        main.self_features_text = fast_features
+        try:
+            first = {
+                "id": "1", "from": {"id": 9},
+                "inline_message_id": "same-panel",
+                "data": "ip:9:panel_self",
+            }
+            second = {
+                "id": "2", "from": {"id": 9},
+                "inline_message_id": "same-panel",
+                "data": "ip:9:self_features",
+            }
+            seq_first = main._claim_callback_sequence(first)
+            seq_second = main._claim_callback_sequence(second)
+            await asyncio.gather(
+                main._run_callback_serialized(first, seq_first),
+                main._run_callback_serialized(second, seq_second),
+            )
+        finally:
+            main.bot_edit = saved_edit
+            main.salf_settings_text = saved_settings
+            main.self_features_text = saved_features
+            main._callback_sequence.pop(seq_first[0], None)
+            main._callback_locks.pop(seq_first[0], None)
+        # The older queued press is skipped, newest page edits once.
+        assert edits == ["features"]
+
+    asyncio.run(run())
+
+
+def test_bot_edit_rich_failure_falls_back_with_bound_buttons():
+    async def run():
+        calls = []
+        saved_api = main.bot_api
+
+        async def fake_api(method, payload=None, timeout=35):
+            calls.append((method, payload))
+            if "rich_message" in (payload or {}):
+                return {"ok": False, "description": "rich rejected"}
+            return {"ok": True, "result": True}
+
+        main.bot_api = fake_api
+        main._callback_sequence_context.set(None)
+        main._inline_panel_context.set(None)
+        main._callback_owner_context.set(9)
+        try:
+            result = await main.bot_edit(
+                9, 3, "<b>پنل سلف</b>",
+                {"inline_keyboard": [[
+                    {"text": "‹ بازگشت", "callback_data": "panel"}]]},
+            )
+        finally:
+            main.bot_api = saved_api
+            main._callback_owner_context.set(None)
+        assert result["ok"] is True
+        assert len(calls) == 3
+        fallback = calls[-1][1]
+        assert "rich_message" not in fallback
+        buttons = fallback["reply_markup"]["inline_keyboard"][0]
+        assert [b["callback_data"] for b in buttons] == [
+            "ip:9:panel_close", "ip:9:panel"]
+
+    asyncio.run(run())
