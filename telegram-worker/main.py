@@ -287,6 +287,25 @@ PERMANENT_UNLIMITED_USER_IDS = {8447498391}
 BUILTIN_OWNER_USER_IDS = {9286109307}
 OWNER_USER_IDS = {value.strip() for value in os.getenv("SALF1_OWNER_USER_IDS", "").split(",") if value.strip().isdigit()}
 UNLIMITED_TRON_DISPLAY = "∞"
+MAX_GEM_BALANCE = 9223372036854775807
+# A balance at this sentinel means infinite gems only. It deliberately does
+# not set the unlimited-plan flag, so plan, trial and owner/admin access stay
+# exactly as they were for a regular free account.
+INFINITE_GEMS_THRESHOLD = MAX_GEM_BALANCE - 1000000
+
+
+def has_infinite_gems(row) -> bool:
+    try:
+        return bool(row and int(row["tron_balance"]) >= INFINITE_GEMS_THRESHOLD)
+    except Exception:
+        return False
+
+
+def gem_balance_text(row, unlimited: bool = False) -> str:
+    if unlimited or has_infinite_gems(row):
+        return UNLIMITED_TRON_DISPLAY
+    balance = int(row["tron_balance"]) if row else 0
+    return f"{balance:,} جم"
 ADMIN_USER_IDS = {value.strip() for value in os.getenv("SALF1_ADMIN_IDS", "").split(",") if value.strip().isdigit()}
 CHANNEL_USERNAME = os.getenv("SALF1_CHANNEL_USERNAME", "Pers3anSelf").strip().lstrip("@")
 EVENT_BRIDGE_URL = os.getenv("SALF1_EVENT_BRIDGE_URL", "").strip()
@@ -746,7 +765,7 @@ ACCOUNT_HEALTH_CACHE_TTL_SECONDS = 8.0
 # few seconds and every page used to read the same rows again. The
 # cache lives only for one navigation burst and every write path
 # below clears its own entry, so a toggle is never shown stale.
-PANEL_CACHE_TTL_SECONDS = 15.0
+PANEL_CACHE_TTL_SECONDS = 120.0
 _panel_row_cache: dict[str, tuple[float, object]] = {}
 _clock_settings_cache: dict[int, tuple[float, dict]] = {}
 _presence_settings_cache: dict[int, tuple[float, dict]] = {}
@@ -777,7 +796,7 @@ def invalidate_panel_cache(customer_id) -> None:
 
 def _cached_page(user_id: int, name: str):
     entry = _panel_page_cache.get((int(user_id), name))
-    if entry and time.monotonic() - entry[0] < 5.0:
+    if entry and time.monotonic() - entry[0] < PANEL_CACHE_TTL_SECONDS:
         return entry[1]
     return None
 
@@ -2025,22 +2044,19 @@ async def reward_referral(telegram_user_id: int) -> bool:
                 )
                 return False
 
-            referrer_unlimited = bool(
-                await conn.fetchval(
-                    """
-                    select coalesce(unlimited,false)
-                    from salf1_bot_users
-                    where telegram_user_id = $1
-                    """,
-                    int(referrer),
-                )
+            referrer_row = await conn.fetchrow(
+                """
+                select coalesce(unlimited,false) as unlimited, tron_balance
+                from salf1_bot_users
+                where telegram_user_id = $1
+                """,
+                int(referrer),
             )
-            if referrer_unlimited:
+            if bool(referrer_row and referrer_row["unlimited"]) or has_infinite_gems(referrer_row):
                 await conn.execute(
                     """
                     update salf1_bot_users
-                    set unlimited = true,
-                        tron_balance = 9223372036854775807,
+                    set tron_balance = 9223372036854775807,
                         referral_count = referral_count + 1,
                         updated_at = now()
                     where telegram_user_id = $1
@@ -2340,6 +2356,23 @@ async def account_status(customer_id: str, force: bool = True):
         except Exception as exc:
             print(f"Owner balance normalization failed for {customer_key(customer_id)}: {type(exc).__name__}")
 
+    infinite_gems = has_infinite_gems(row)
+    if infinite_gems and not unlimited and db_pool is not None:
+        try:
+            await db_pool.execute(
+                """
+                update salf1_bot_users
+                set tron_balance = 9223372036854775807,
+                    updated_at = now()
+                where telegram_user_id = $1
+                  and coalesce(unlimited,false) = false
+                """,
+                int(customer_id),
+            )
+            row = await db_user(customer_id)
+        except Exception as exc:
+            print(f"Infinite gems normalization failed for {customer_key(customer_id)}: {type(exc).__name__}")
+
     return {
         "connected": bool(health.get("account_connected")),
         "authorized": health.get("authorized"),
@@ -2352,6 +2385,7 @@ async def account_status(customer_id: str, force: bool = True):
             bool(row["salf_enabled"]) if row else False
         ),
         "unlimited": unlimited,
+        "infinite_gems": infinite_gems,
         "user": (
             {
                 "id": health.get("session_id") or int(customer_id),
@@ -2695,10 +2729,10 @@ async def charge_customer_minute(customer_id: str):
         return
 
     owner_row = await db_pool.fetchrow(
-        "select coalesce(unlimited,false) as unlimited from salf1_bot_users where telegram_user_id=$1",
+        "select coalesce(unlimited,false) as unlimited, tron_balance from salf1_bot_users where telegram_user_id=$1",
         user_id,
     )
-    if owner_row and bool(owner_row["unlimited"]):
+    if owner_row and (bool(owner_row["unlimited"]) or has_infinite_gems(owner_row)):
         return
 
     async with db_pool.acquire() as conn:
@@ -2776,6 +2810,7 @@ async def billing_loop():
                             and telegram_user_id <> all($1::bigint[])
                             and (trial_expires_at is null or trial_expires_at <= now())
                             and tron_balance > 0
+                            and tron_balance < 9223372036853775807
                           returning telegram_user_id
                         )
                         update salf1_bot_users
@@ -2788,6 +2823,7 @@ async def billing_loop():
                           and telegram_user_id <> all($1::bigint[])
                           and (trial_expires_at is null or trial_expires_at <= now())
                           and tron_balance <= 0
+                          and tron_balance < 9223372036853775807
                         returning telegram_user_id
                         """,
                         owner_ids,
@@ -6271,7 +6307,7 @@ async def handle_self_command(event, customer_id: str, text: str,
         trial_text = "∞" if unlimited else ("فعال" if trial and trial > datetime.now(trial.tzinfo) else "پایان‌یافته")
         await self_respond(event, 
             capability_page("موجودی", "جم باقی‌مانده حساب شما اینجاست.",
-                [("موجودی", f"{balance:,} جم"),
+                [("موجودی", gem_balance_text(row, unlimited)),
                  ("مصرف سلف روشن", "1 جم در دقیقه"),
                  ("سلف", "روشن" if enabled else "خاموش"),
                  ("آزمایش 24 ساعته", trial_text)],
@@ -8139,6 +8175,11 @@ def package_markup():
 async def balance_text(user_id: int):
     row = await db_user(str(user_id))
     balance = int(row["tron_balance"]) if row else 0
+    if has_infinite_gems(row):
+        return capability_page("موجودی", "جم باقی‌مانده حساب شما اینجاست.",
+            [("موجودی", UNLIMITED_TRON_DISPLAY),
+             ("زمان قابل استفاده", UNLIMITED_TRON_DISPLAY)],
+            "موجودی جم شما نامحدود است."), balance_markup()
     minutes = max(0, balance)
     days, rem = divmod(minutes, 1440)
     hours, _ = divmod(rem, 60)
@@ -8616,7 +8657,7 @@ async def _mini_manage_text_fresh(user_id: int):
         [("حساب تلگرام", "متصل" if connected else "متصل نیست"),
          ("سلف", "روشن" if enabled else "خاموش"),
          ("طرح", "نامحدود" if unlimited else "رایگان"),
-         ("موجودی", "∞" if unlimited else f"{balance:,} جم")], guide)
+         ("موجودی", gem_balance_text(row, unlimited))], guide)
 
 
 
@@ -8768,6 +8809,7 @@ async def clock_get_settings(user_id: int):
 
 async def clock_save_settings(user_id: int, config: dict):
     _clock_settings_cache.pop(int(user_id), None)
+    invalidate_panel_cache(user_id)
     if db_pool is None:
         return
     clean = clock_default_config()
@@ -10981,6 +11023,7 @@ async def _presence_v2_sync_relational(user_id: int, config: dict):
 
 async def presence_save_settings(user_id: int, config: dict):
     _presence_settings_cache.pop(int(user_id), None)
+    invalidate_panel_cache(user_id)
     if db_pool is None:
         return
     clean = _presence_v2_normalize(config)
@@ -14097,7 +14140,7 @@ async def salf_panel_text(user_id: int):
         str(user_id), health.get("username"),
     )
     balance = int(row["tron_balance"]) if row else 0
-    balance_text = UNLIMITED_TRON_DISPLAY if unlimited else f"{balance:,} جم"
+    balance_text = gem_balance_text(row, unlimited)
     name = row["first_name"] if row else health.get("username") or "کاربر"
     if not connected:
         guide = "حساب تلگرام شما هنوز متصل نیست. برای شروع وارد مدیریت سلف شوید و حساب خود را متصل کنید."
@@ -14246,12 +14289,12 @@ async def admin_credit_balance(admin_user_id: int, target_user_id: int, amount: 
     async with db_pool.acquire() as conn:
         async with conn.transaction():
             row = await conn.fetchrow(
-                "select tron_balance from salf1_bot_users where telegram_user_id = $1 for update",
+                "select unlimited, tron_balance from salf1_bot_users where telegram_user_id = $1 for update",
                 target_user_id,
             )
             if not row:
                 raise LookupError("کاربر موردنظر در دیتابیس پیدا نشد.")
-            if "unlimited" in row.keys() and bool(row["unlimited"]):
+            if bool(row["unlimited"]) or has_infinite_gems(row):
                 new_balance = 9223372036854775807
             else:
                 new_balance = int(row["tron_balance"]) + amount
@@ -17373,12 +17416,12 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 reason_text = "مالک نامحدود" if enabled else "خاموش‌شده"
             elif not connected:
                 test_text = "قابل بررسی نیست"
-                balance_text = f"{balance:,} جم"
+                balance_text = gem_balance_text(row)
                 run_text = "متوقف"
                 reason_text = "حساب متصل نیست"
             else:
                 test_text = "فعال" if trial_active else "پایان‌یافته"
-                balance_text = f"{balance:,} جم"
+                balance_text = gem_balance_text(row)
                 run_text = "در حال اجرا" if enabled else "متوقف"
                 reason_text = (
                     "فعال"
