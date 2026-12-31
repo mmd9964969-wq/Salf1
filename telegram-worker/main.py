@@ -223,6 +223,7 @@ from runtime_guards import (
     clock_runtime_blocker,
     apply_clock_font,
     is_message_not_modified,
+    is_standby_role,
 )
 from channel_clock import (
     MODE_BESIDE as CHANNEL_CLOCK_BESIDE,
@@ -289,6 +290,10 @@ CHANNEL_USERNAME = os.getenv("SALF1_CHANNEL_USERNAME", "Pers3anSelf").strip().ls
 EVENT_BRIDGE_URL = os.getenv("SALF1_EVENT_BRIDGE_URL", "").strip()
 KEYWORD_ACK_URL = os.getenv("SALF1_KEYWORD_ACK_URL", "").strip()
 ROLE = os.getenv("SALF1_ROLE", "all").strip().lower()
+# Standby/dry-run (SALF1_ROLE=standby): HTTP surface only. Never connect
+# customer Telegram sessions and never call setWebhook, so this instance
+# can run beside the live primary (Railway) for image/host verification.
+STANDBY = is_standby_role(ROLE)
 DB_POOL_MIN = max(2, int(os.getenv("SALF1_DB_POOL_MIN", "2")))
 DB_POOL_MAX = max(DB_POOL_MIN, int(os.getenv("SALF1_DB_POOL_MAX", "12")))
 
@@ -2830,6 +2835,7 @@ async def health(request):
         "ok": True,
         "service": "salf1-telegram-worker",
         "role": ROLE,
+        "standby": STANDBY,
         "telegram_configured": configured(),
         "mini_bot_configured": bot_configured(),
         "customers_loaded": len(clients),
@@ -7773,6 +7779,9 @@ def attach_events(client: TelegramClient, customer_id: str):
 
 
 async def init_loaded_sessions():
+    if STANDBY:
+        print("Standby role: customer Telegram sessions are not connected.")
+        return
     if not configured() or db_pool is None:
         return
     rows=await db_pool.fetch(
@@ -17342,6 +17351,9 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
 async def mini_bot_loop():
     global bot_username, bot_user_id, bot_supports_inline
+    if STANDBY:
+        print("Standby role: mini bot disabled, webhook is not touched.")
+        return
     if not bot_configured():
         print("Mini bot is disabled: SALF1_BOT_TOKEN and DATABASE_URL are required.")
         return
@@ -17397,6 +17409,9 @@ async def mini_bot_loop():
 
 
 async def session_supervisor_loop():
+    if STANDBY:
+        print("Standby role: session supervisor disabled.")
+        return
     while True:
         try:
             if db_pool is not None and SESSION_ENCRYPTION_KEY:
@@ -17540,7 +17555,7 @@ async def main():
     else:
         print("WARNING: DATABASE_URL is not configured; mini bot persistence is disabled.")
 
-    if db_pool is not None:
+    if db_pool is not None and not STANDBY:
         try:
             call_presence_controller = CallPresenceController(db_pool, clients)
             await call_presence_controller.init_schema()
@@ -17584,7 +17599,14 @@ async def main():
                 except Exception:
                     pass
             print("Salf1 sessions and panel caches warm.", flush=True)
-        _spawn_callback_task(_warm_sessions_and_panel())
+        if STANDBY:
+            print(
+                "Standby role: session warm-up skipped; "
+                "no Telegram session or webhook will be touched.",
+                flush=True,
+            )
+        else:
+            _spawn_callback_task(_warm_sessions_and_panel())
 
         tasks = []
         if ROLE in {"bot", "all"}:
@@ -18047,6 +18069,8 @@ async def web_login_verify(request: web.Request):
 
 
 async def bot_webhook(request: web.Request):
+    if STANDBY:
+        return web.Response(status=503, text="standby instance")
     if not WEBHOOK_SECRET:
         return web.Response(status=503, text="webhook not configured")
 

@@ -7,6 +7,7 @@ from runtime_guards import (
     clock_runtime_blocker,
     apply_clock_font,
     is_message_not_modified,
+    is_standby_role,
 )
 
 
@@ -139,6 +140,16 @@ class ClockRuntimeGuardTests(unittest.TestCase):
                 client_connected=True,
             )
         )
+
+
+class StandbyRoleTests(unittest.TestCase):
+    def test_standby_roles_never_touch_telegram(self):
+        for role in ("standby", "STANDBY", " dry-run ", "dry_run", "off", "none"):
+            self.assertTrue(is_standby_role(role), role)
+
+    def test_live_roles_are_not_standby(self):
+        for role in ("all", "bot", "billing", "", None, "primary"):
+            self.assertFalse(is_standby_role(role), role)
 
 
 if __name__ == "__main__":

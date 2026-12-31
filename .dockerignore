@@ -3,9 +3,17 @@ dist
 .wrangler
 .git
 .gitignore
+.github
 .env
 .env.*
 .dev.vars
 .dev.vars.*
 *.log
 .DS_Store
+.pytest_cache
+**/__pycache__
+test
+telegram-worker/tests
+docs
+cloudflare
+wrangler.jsonc

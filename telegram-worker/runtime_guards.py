@@ -1,6 +1,18 @@
 """Pure runtime guards shared by SALF1 event handling and clock setup."""
 from __future__ import annotations
 
+# Roles that must never touch Telegram while another instance is live.
+# A standby/dry-run instance (for example an Altare image test next to the
+# Railway primary) serves only its HTTP health/panel surface: it must not
+# connect customer sessions, supervise/reconnect them, or call setWebhook.
+STANDBY_ROLES = frozenset({"standby", "dry-run", "dry_run", "dryrun", "off", "none"})
+
+
+def is_standby_role(role: str | None) -> bool:
+    """Return True when SALF1_ROLE selects the no-Telegram standby mode."""
+    return str(role or "").strip().lower() in STANDBY_ROLES
+
+
 CLOCK_DESTINATION_KEYS = (
     "destination_name",
     "destination_bio",
