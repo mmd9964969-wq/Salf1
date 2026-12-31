@@ -9309,7 +9309,7 @@ def cch_main_markup(config):
         [_cch_btn("› ظاهر و فرمت", "cch:page:app:g"),
          _cch_btn("› متن هوشمند", "cch:page:tpl:g")],
         [_cch_btn("› زمان‌بندی", "cch:page:sched:g"),
-         _cch_btn("› موتور بروزرسانی", "cch:page:eng:g")],
+         _cch_btn("› فاصله بروزرسانی", "cch:page:eng:g")],
         [_cch_btn("› پیش‌نمایش", "cch:page:prev:g"),
          _cch_btn("› آمار و گزارش", "cch:page:stats:g")],
         [_cch_btn("› پروفایل‌های ساعت کانال", "cch:page:prof:g"),
@@ -9384,7 +9384,7 @@ async def cch_page_text(user_id, page, scope):
 وضعیت : {"فعال" if entry.get('enabled') else "خاموش"}
 حالت : {"فقط ساعت" if eff.get('mode') == CHANNEL_CLOCK_ONLY else "کنار اسم کانال"}
 جای ساعت : {"قبل از اسم" if eff.get('position') == 'before' else "بعد از اسم"}
-تنظیم : {"جدا برای همین کانال" if entry.get('custom_enabled') else "مرکز ساعت"}
+تنظیم : {"جدا برای همین کانال" if entry.get('custom_enabled') else "ساعت پروفایل"}
 عنوان فعلی : {html.escape(str(current))}
 اسم اصلی : {html.escape(str(entry.get('base_title') or '-'))}
 آخرین بروزرسانی : {html.escape(stats['last_success'] or '-')}
@@ -9406,7 +9406,7 @@ async def cch_page_text(user_id, page, scope):
 منطقه زمانی : {html.escape(str(eff.get('timezone') or 'UTC'))}
 شهر : {html.escape(str(eff.get('city') or eff.get('timezone') or 'UTC'))}
 زمان محلی : {local.strftime('%H:%M')}
-منبع تنظیم : {"تنظیم جدا" if entry and entry.get('custom_enabled') else "مرکز ساعت" if section.get('timezone') is None and scope is None else "ساعت کانال"}"""
+منبع تنظیم : {"تنظیم جدا" if entry and entry.get('custom_enabled') else "ساعت پروفایل" if section.get('timezone') is None and scope is None else "ساعت کانال"}"""
     if page == "fmt":
         return head + f"""
 قالب : {"12 ساعته" if str(eff.get('format') or '').startswith('12') else "24 ساعته"}
@@ -9421,7 +9421,7 @@ async def cch_page_text(user_id, page, scope):
 فونت فعلی : {CLOCK_FONT_NAMES.get(str(eff.get('font')), 'ساده')}
 پیش‌نمایش : {html.escape(title)}
 
-همان فونت‌های موجود مرکز ساعت به کار می‌روند و فونت تازه‌ای ساخته نمی‌شود."""
+همان فونت‌های موجود ساعت پروفایل به کار می‌روند و فونت تازه‌ای ساخته نمی‌شود."""
     if page == "app":
         def on(key):
             return "فعال" if eff.get(key) else "خاموش"
@@ -9578,7 +9578,7 @@ def cch_page_markup(page, scope, config):
                 for i, (_tz, city) in enumerate(CLOCK_TIMEZONE_PRESETS)]
         rows.append([_cch_btn("› ورود منطقه IANA",
                               f"cch:act:tz_custom:{s}")])
-        rows.append([_cch_btn("استفاده از مرکز ساعت",
+        rows.append([_cch_btn("استفاده از ساعت پروفایل",
                               f"cch:act:inherit:{s}:timezone")])
     elif page == "fmt":
         rows = [
@@ -9593,7 +9593,7 @@ def cch_page_markup(page, scope, config):
              _cch_btn("جداکننده |", f"cch:act:tsep:{s}:pipe")],
             [_cch_btn("AM و PM : فعال" if eff.get("show_ampm", True)
                       else "AM و PM : خاموش", f"cch:act:ampm:{s}")],
-            [_cch_btn("استفاده از مرکز ساعت",
+            [_cch_btn("استفاده از ساعت پروفایل",
                       f"cch:act:inherit:{s}:format")],
         ]
     elif page == "font":
@@ -9602,7 +9602,7 @@ def cch_page_markup(page, scope, config):
             rows.append([_cch_btn(CLOCK_FONT_NAMES[k],
                                   f"cch:act:font:{s}:{k}")
                          for k in keys[i:i + 2]])
-        rows.append([_cch_btn("استفاده از مرکز ساعت",
+        rows.append([_cch_btn("استفاده از ساعت پروفایل",
                               f"cch:act:inherit:{s}:font")])
     elif page == "app":
         for label, key in (("شهر", "show_city"),
@@ -10736,7 +10736,7 @@ def _presence_v2_error_text(code):
         "DESTINATION_FORBIDDEN":"دسترسی به مقصد مجاز نیست.",
         "TELEGRAM_FLOOD_WAIT":"تلگرام موقتاً نرخ درخواست را محدود کرده است.",
         "TELEGRAM_CONNECTION_ERROR":"اتصال به تلگرام ناپایدار است.",
-        "HEARTBEAT_FAILED":"Heartbeat فعالیت از دست رفته است.",
+        "HEARTBEAT_FAILED":"بررسی خودکار فعالیت انجام نشد.",
         "ACTION_FAILED":"اجرای فعالیت ناموفق بود.",
     }.get(code or "","بدون خطا")
 
@@ -11137,9 +11137,9 @@ async def presence_activity_page(user_id):
 <blockquote><b>لحظه‌ای</b>
 اکنون : {html.escape(str(item.get("label"))) if item else "بدون فعالیت"}
 مقصد : {html.escape(str(item.get("peer"))) if item else "—"}
-Heartbeat : {"سالم" if hb_ok else "—"}</blockquote>
+بررسی خودکار : {"سالم" if hb_ok else "—"}</blockquote>
 
-<blockquote><b>قواعد موتور</b>
+<blockquote><b>قواعد اجرا</b>
 یک Action برای هر مقصد
 توقف خارج از برنامه
 Rate Limit امن
@@ -11300,7 +11300,7 @@ Watchdog : {"فعال" if cfg.get("watchdog") else "خاموش"}</blockquote>
 
 <blockquote><b>محدودیت داخلی</b>
 فاصله امن Action : حداقل ۳ ثانیه
-Heartbeat : هر ۴ ثانیه
+بررسی خودکار : هر ۴ ثانیه
 مقصدهای هم‌زمان : {int(cfg.get("max_targets_per_cycle") or 8)}
 هیچ پیام واقعی توسط Activity Engine ارسال نمی‌شود.</blockquote>
 
@@ -11308,7 +11308,7 @@ Heartbeat : هر ۴ ثانیه
 {rich_button_row(rich_button("Retry","prs_adv_retry","success" if cfg.get("retry") else "danger"))}
 {rich_button_row(rich_button("Logging","prs_adv_log","success" if cfg.get("logging") else "danger"))}
 {rich_button_row(rich_button("Watchdog","prs_adv_watchdog","success" if cfg.get("watchdog") else "danger"))}
-{rich_button_row(rich_button("› سلامت موتور","prs_stats","primary"))}
+{rich_button_row(rich_button("› وضعیت اجرا","prs_stats","primary"))}
 {rich_button_row(rich_button("› بروزرسانی","prs_advanced_refresh","primary"))}
 {rich_button_row(rich_button("‹ بازگشت","presence","primary"))}"""
 
@@ -11324,7 +11324,7 @@ async def presence_stats_page(user_id):
 Activity : {html.escape(str(r.get("activity_state") or "idle"))}
 Action : {html.escape(str(r.get("active_action") or "—"))}
 مقصد : {html.escape(str(r.get("destination_peer") or "—"))}
-Heartbeat : {"سالم" if hb_ok else "—"}</blockquote>
+بررسی خودکار : {"سالم" if hb_ok else "—"}</blockquote>
 
 <blockquote><b>خطا</b>
 {html.escape(_presence_v2_error_text(str(r.get("last_error_code") or "")))}</blockquote>
@@ -11704,15 +11704,15 @@ async def presence_page(user_id):
     mode_text = {"always": "همیشه آنلاین", "schedule": "برنامه هفتگی", "manual": "دستی"}.get(mode, "همیشه آنلاین")
 
     if not connected:
-        live_text = "اکانت متصل نیست"
+        live_text = "حساب متصل نیست"
     elif not salf_enabled:
         live_text = "سلف خاموش است"
     elif not enabled:
         live_text = "متوقف"
     elif active and runtime.get("online_state") == "online":
-        live_text = "آنلاین · تأییدشده"
+        live_text = "آنلاین"
     elif active:
-        live_text = "فعال · در انتظار همگام‌سازی"
+        live_text = "در حال آماده‌سازی"
     else:
         live_text = "خارج از بازه برنامه"
 
@@ -11738,33 +11738,31 @@ async def presence_page(user_id):
     always_style = "success" if enabled and mode in {"always", "manual"} else "primary"
     schedule_style = "success" if enabled and mode == "schedule" else "primary"
 
-    return f"""<b>Sᴀʟғ1 · مرکز وضعیت حضور</b>
+    return f"""<b>Sᴀʟғ1 · وضعیت حضور</b>
 
-<blockquote><b>وضعیت حساب</b>
-اکانت : <b>{"متصل" if connected else "متصل نیست"}</b>
-سرویس سلف : <b>{"فعال" if salf_enabled else "خاموش"}</b>
-قابلیت آنلاین : <b>{"فعال" if enabled else "متوقف"}</b>
-وضعیت لحظه‌ای : <b>{html.escape(live_text)}</b>
+حساب تلگرام : {"متصل" if connected else "متصل نیست"}
+سلف : {"روشن" if salf_enabled else "خاموش"}
+آنلاین بودن : {"روشن" if enabled else "خاموش"}
+وضعیت اکنون : {html.escape(live_text)}
 حالت اجرا : {html.escape(mode_text)}
-منطقه زمانی : <code>{html.escape(str(config.get("timezone") or "UTC"))}</code></blockquote>
-
-<blockquote><b>برنامه هفتگی آنلاین</b>
-{html.escape(windows)}
-وضعیت اکنون : {"داخل بازه" if active else "خارج از بازه"}
+منطقه زمانی : {html.escape(str(config.get("timezone") or "UTC"))}
+برنامه هفتگی : {html.escape(windows)}
 فعالیت جاری : {html.escape(str(action.get("label") or "بدون فعالیت")) if action else "بدون فعالیت"}
-Heartbeat : {"سالم" if heartbeat_ok else "—"}</blockquote>
 
-<blockquote><b>سلامت موتور</b>
-{html.escape(health)}</blockquote>
+[[RICH_DIVIDER]]
+
+<blockquote>حالت اجرا را انتخاب کنید. همیشه آنلاین حساب شما را آنلاین نگه می‌دارد. برنامه هفتگی فقط در ساعت‌های انتخاب شده آنلاین می‌کند.</blockquote>
+
+[[RICH_DIVIDER]]
 
 {rich_button_row(rich_button("› همیشه آنلاین", "prs_online_always", always_style))}
 {rich_button_row(rich_button("› تنظیم برنامه هفتگی", "prs_online_schedule", schedule_style))}
 {stop_button}
-{rich_button_row(rich_button("› فعالیت داخل چت", "prs_activity", "primary"), rich_button("› برنامه و استثناها", "prs_schedule", "primary"))}
-{rich_button_row(rich_button("› مقصدها", "prs_destinations", "primary"), rich_button("› پروفایل‌ها", "prs_profiles", "primary"))}
-{rich_button_row(rich_button("› منطقه زمانی", "prs_timezone", "primary"), rich_button("› تنظیمات پیشرفته", "prs_advanced", "primary"))}
-{rich_button_row(rich_button("› بروزرسانی", "prs_refresh", "primary"))}
-{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))}"""
+{rich_button_row(rich_button("› فعالیت داخل چت", "prs_activity"), rich_button("› برنامه و استثناها", "prs_schedule"))}
+{rich_button_row(rich_button("› مقصدها", "prs_destinations"), rich_button("› پروفایل‌ها", "prs_profiles"))}
+{rich_button_row(rich_button("› منطقه زمانی", "prs_timezone"), rich_button("› تنظیمات پیشرفته", "prs_advanced"))}
+{rich_button_row(rich_button("› بروزرسانی", "prs_refresh"))}
+{rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"), rich_button("› بستن پنل", "panel_close", "primary"))}"""
 
 
 async def salf_settings_text(user_id: int):
@@ -13554,32 +13552,31 @@ async def clock_settings_text(user_id: int):
     time_text, _ = clock_format_time(datetime.now(timezone.utc), config)
     destinations = len(clock_destination_keys(config))
     effective_interval = max(1, int(config.get("update_interval_seconds") or 1))
-    return f"""<b>Sᴀʟғ1 · مرکز ساعت</b>
+    return f"""<b>Sᴀʟғ1 · ساعت پروفایل</b>
 
 <b>وضعیت ساعت</b>
 
-سیستم ساعت : {"فعال" if config.get("enabled") else "خاموش"}
+ساعت پروفایل : {"فعال" if config.get("enabled") else "خاموش"}
 منطقه زمانی : {html.escape(str(config.get("timezone") or "UTC"))}
 شهر : {html.escape(str(config.get("city") or "UTC"))}
 زمان محلی : {html.escape(time_text)}
 فرمت : {CLOCK_FORMAT_NAMES.get(str(config.get("format")), "24 ساعته + ثانیه")}
 فونت : {CLOCK_FONT_NAMES.get(str(config.get("font")), "ساده")}
-بروزرسانی داخلی : چرخه بررسی ۱ ثانیه
-فاصله تغییر پروفایل : حداقل {effective_interval} ثانیه
+فاصله بروزرسانی : {effective_interval} ثانیه
 
 <b>مقصدهای فعال</b>
 
 تعداد مقصد : {destinations}
 کنار نام : {"فعال" if config.get("destination_name") else "خاموش"}
-Bio : {"فعال" if config.get("destination_bio") else "خاموش"}
+بیوگرافی : {"فعال" if config.get("destination_bio") else "خاموش"}
 نام خانوادگی : {"فعال" if config.get("destination_last_name") else "خاموش"}
 تصویر پروفایل : {"غیرفعال" if not config.get("destination_profile") else "آماده توسعه"}
 
-<b>وضعیت اجرای واقعی</b>
+<b>وضعیت اجرا</b>
 
 نشست حساب : {"متصل" if client_connected and account_connected else "قطع"}
 سرویس سلف : {"فعال" if salf_enabled else "خاموش"}
-آمادگی موتور : {readiness}
+آمادگی اجرا : {readiness}
 
 <b>آمار</b>
 
@@ -13607,14 +13604,14 @@ async def clock_page_text(user_id: int, page: str):
 <b>وضعیت مقصدها</b>
 
 کنار نام : {"فعال" if config.get("destination_name") else "خاموش"}
-Bio : {"فعال" if config.get("destination_bio") else "خاموش"}
+بیوگرافی : {"فعال" if config.get("destination_bio") else "خاموش"}
 نام خانوادگی : {"فعال" if config.get("destination_last_name") else "خاموش"}
 تصویر پروفایل : غیرفعال
 
 <b>قالب‌های فعلی</b>
 
 نام : <code>{html.escape(str(config.get("name_template") or ""))}</code>
-Bio : <code>{html.escape(str(config.get("bio_template") or ""))}</code>
+بیوگرافی : <code>{html.escape(str(config.get("bio_template") or ""))}</code>
 نام خانوادگی : <code>{html.escape(str(config.get("last_name_template") or ""))}</code>
 
 راهنما
@@ -13670,7 +13667,7 @@ IANA : {html.escape(tz_name)}
         return f"""<b>Sᴀʟғ1 · متن هوشمند</b>
 
 قالب نام : <code>{html.escape(str(config.get("name_template") or ""))}</code>
-قالب Bio : <code>{html.escape(str(config.get("bio_template") or ""))}</code>
+قالب بیوگرافی : <code>{html.escape(str(config.get("bio_template") or ""))}</code>
 
 متغیرهای مجاز
 
@@ -13701,7 +13698,7 @@ IANA : {html.escape(tz_name)}
 زمان شروع و پایان را مشخص کنید و روزهای فعال را انتخاب کنید. بیرون از این بازه، ساعت روی مقصدهای انتخاب‌شده اجرا نمی‌شود."""
     if page == "engine":
         effective_interval = max(1, int(config.get("update_interval_seconds") or 1))
-        return f"""<b>Sᴀʟғ1 · موتور بروزرسانی</b>
+        return f"""<b>Sᴀʟғ1 · فاصله بروزرسانی</b>
 
 چرخه داخلی : ۱ ثانیه
 محاسبه منطقه زمانی : فعال
@@ -13772,7 +13769,7 @@ Cache : {"فعال" if config.get("cache") else "خاموش"}
 
 راهنما
 
-گزینه‌های پیشرفته را فقط برای تغییر رفتار موتور استفاده کنید. Debug را هنگام بررسی خطا روشن و پس از پایان بررسی خاموش کنید."""
+گزینه‌های پیشرفته را فقط برای تغییر رفتار ساعت استفاده کنید. Debug را هنگام بررسی خطا روشن و پس از پایان بررسی خاموش کنید."""
     if page == "channel":
         return cch_main_text(config)
     if page == "profiles":
@@ -13795,7 +13792,7 @@ def clock_page_markup(page: str, config: dict):
     if page == "destinations":
         rows = [
             [{"text":"نام : فعال" if config.get("destination_name") else "نام : خاموش","callback_data":"clock_dest_name"}],
-            [{"text":"Bio : فعال" if config.get("destination_bio") else "Bio : خاموش","callback_data":"clock_dest_bio"}],
+            [{"text":"بیوگرافی : فعال" if config.get("destination_bio") else "بیوگرافی : خاموش","callback_data":"clock_dest_bio"}],
             [{"text":"نام خانوادگی : فعال" if config.get("destination_last_name") else "نام خانوادگی : خاموش","callback_data":"clock_dest_last"}],
             [{"text":"تصویر پروفایل : فعلاً غیرفعال","callback_data":"clock_profile_info"}],
         ]
@@ -13881,7 +13878,7 @@ async def clock_main_markup_async(user_id: int):
         [{"text":"› منطقه زمانی","callback_data":"clock_timezone"},{"text":"› قالب ساعت","callback_data":"clock_format"}],
         [{"text":"› فونت ساعت","callback_data":"clock_font"},{"text":"› ظاهر و فرمت","callback_data":"clock_appearance"}],
         [{"text":"› متن هوشمند","callback_data":"clock_template"},{"text":"› زمان‌بندی","callback_data":"clock_schedule"}],
-        [{"text":"› موتور بروزرسانی","callback_data":"clock_engine"},{"text":"› پیش‌نمایش","callback_data":"clock_preview"}],
+        [{"text":"› فاصله بروزرسانی","callback_data":"clock_engine"},{"text":"› پیش‌نمایش","callback_data":"clock_preview"}],
         [{"text":"› آمار و گزارش","callback_data":"clock_stats"},{"text":"› پروفایل‌های ساعت","callback_data":"clock_profiles"}],
         [{"text":"› ساعت کانال","callback_data":"clock_channel"},{"text":"› تنظیمات پیشرفته","callback_data":"clock_advanced"}],
         [{"text":"› خاموش‌کردن ساعت" if config.get("enabled") else "› فعال‌سازی ساعت","callback_data":"clock_toggle"}],
@@ -16377,14 +16374,14 @@ PV یا گروه را در پیام بعدی ارسال کنید.
                     await bot_edit(
                         chat_id,
                         message_id,
-                        destination_text + "\n\n<b>موتور ساعت هنوز روشن نشد</b>\n" + messages[blocker],
+                        destination_text + "\n\n<b>ساعت پروفایل روشن نشد</b>\n" + messages[blocker],
                         clock_page_markup("destinations", destination_config),
                     )
                 else:
                     await bot_edit(
                         chat_id,
                         message_id,
-                        await clock_settings_text(user_id) + "\n\n<b>موتور ساعت روشن نشد</b>\n" + messages[blocker],
+                        await clock_settings_text(user_id) + "\n\n<b>ساعت پروفایل روشن نشد</b>\n" + messages[blocker],
                         await clock_main_markup_async(user_id),
                     )
                 return
@@ -16402,7 +16399,7 @@ PV یا گروه را در پیام بعدی ارسال کنید.
             elif reason == "unauthorized":
                 note = "\n\nنشست تلگرام نیاز به اتصال مجدد دارد."
             elif reason == "client_offline":
-                note = "\n\nاتصال نشست قطع است؛ موتور ساعت تا اتصال مجدد اجرا نمی‌شود."
+                note = "\n\nاتصال نشست قطع است؛ ساعت پروفایل تا اتصال مجدد اجرا نمی‌شود."
         await bot_edit(
             chat_id,
             message_id,
@@ -16837,7 +16834,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             chat_id, message_id,
             """<b>Sᴀʟғ1 · قابلیت سلف</b>
 
-این ماژول در ساختار قابلیت‌های سلف ثبت شده است.
+این بخش در قابلیت‌های سلف قرار دارد.
 
 راهنما
 
