@@ -209,8 +209,10 @@ def test_panel_pages_period_only_and_parallel():
     feature_rows = main.normalize_markup(
         extract_rich_buttons(pages[2]))["inline_keyboard"]
     assert all(len(row) >= 2 for row in feature_rows)
+    feature_labels = [b["text"] for row in feature_rows for b in row]
+    assert "› بازی‌های تلگرام" in feature_labels
     assert [b["text"] for b in feature_rows[-1]] == [
-        "› بستن پنل", "› حضور در تماس صوتی", "‹ بازگشت"]
+        "› بستن پنل", "‹ بازگشت"]
 
 
 def test_rapid_callback_answers_immediate():

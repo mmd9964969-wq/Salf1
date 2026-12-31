@@ -177,6 +177,7 @@ from media_download import (
 from video_note import (
     is_video_note_command, message_is_video, send_video_note,
 )
+from telegram_games import GAMES as TELEGRAM_GAMES, parse_game_command, send_game
 from music_search import (
     PAGE_SIZE as MUSIC_PAGE_SIZE,
     claim_due_music_jobs, claim_music_job, create_music_session,
@@ -3218,7 +3219,7 @@ PANEL_CALLBACKS = {
     "tr_delete_confirm", "tr_send_saved", "tr_refresh",
     "delete_reply",
     "tag_members",
-    "video_note",
+    "video_note", "telegram_games",
     "music_search", "download_media",
     "panel_account",
     "panel_self",
@@ -7584,6 +7585,79 @@ async def handle_video_note_command(event, customer_id: str, text: str) -> bool:
     return True
 
 
+def telegram_games_view() -> str:
+    rows = [("وضعیت", "آماده"), ("مقصد", "همان گفتگو")]
+    rows.extend(
+        (name, " یا ".join(words)) for name, words, _emoji in TELEGRAM_GAMES
+    )
+    return capability_page(
+        "بازی‌های تلگرام",
+        "بازی متحرک تلگرام را با یک دستور کوتاه در همان گفتگو بفرستید.",
+        rows,
+        "دستور هر بازی را در پیوی یا گروه یا تاپیک یا کامنت بنویسید. پیام دستور حذف می‌شود و فقط یک بازی متحرک ارسال می‌شود. نتیجه را خود تلگرام به صورت تصادفی تعیین می‌کند و سلف نتیجه را تغییر نمی‌دهد.",
+        [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))])
+
+
+async def handle_telegram_game_command(event, customer_id: str, text: str) -> bool:
+    parsed = parse_game_command(text)
+    if parsed is None:
+        return False
+    if not panel_sender_is_self(
+            getattr(event, "out", False), getattr(event, "sender_id", None),
+            getattr(event, "chat_id", None), customer_id):
+        return False
+    name, emoticon = parsed
+    client = getattr(event, "client", None) or clients.get(str(customer_id))
+    if client is None:
+        return True
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    message = getattr(event, "message", None)
+    command_id = int(getattr(message, "id", 0) or 0)
+    context = panel_delivery_context(
+        message, getattr(event, "sender_id", None), chat_id, customer_id)
+    if getattr(event, "is_channel", False) \
+            and not getattr(event, "is_group", False) \
+            and not context.get("send_as"):
+        context["send_as"] = "chat"
+
+    async def _entity():
+        getter = getattr(event, "get_input_chat", None)
+        if callable(getter):
+            try:
+                return await getter()
+            except Exception:
+                pass
+        return getattr(event, "chat", None) or chat_id
+
+    async def _delete_command():
+        if not await delete_command_message(client, event, chat_id, command_id):
+            print({"type": "telegram_game.delete_failed",
+                   "customer": customer_key(customer_id)}, flush=True)
+
+    async def _run():
+        try:
+            await send_game(client, await _entity(), emoticon, context=context)
+            print({"type": "telegram_game.sent",
+                   "customer": customer_key(customer_id),
+                   "game": name}, flush=True)
+        except Exception as exc:
+            print({"type": "telegram_game.failed",
+                   "customer": customer_key(customer_id),
+                   "game": name,
+                   "error": type(exc).__name__}, flush=True)
+            try:
+                await client.send_message(
+                    "me",
+                    f"ارسال بازی {name} انجام نشد. دستور را در همان گفتگو دوباره بنویسید.",
+                    parse_mode="html", link_preview=False)
+            except Exception:
+                pass
+
+    _spawn_callback_task(_delete_command())
+    _spawn_callback_task(_run())
+    return True
+
+
 def _profile_posts_result_text(result: dict) -> str:
     if result.get("status") in {"reuploaded", "restored", "restored_and_reuploaded"}:
         return (
@@ -7756,6 +7830,9 @@ async def message_event(event, customer_id: str):
             return
 
     if await handle_profile_posts_command(event, customer_id, text):
+        return
+
+    if await handle_telegram_game_command(event, customer_id, text):
         return
 
     if await handle_music_command(event, customer_id, text):
@@ -13519,7 +13596,8 @@ async def _self_features_text_fresh(user_id: int):
 {rich_button_row(rich_button("› ترجمه", "tr_main"), rich_button("› حذف پیام", "delete_reply"))}
 {rich_button_row(rich_button("› منشن اعضا", "tag_members"), rich_button("› دانلود رسانه", "download_media"))}
 {rich_button_row(rich_button("› جستجوی آهنگ", "music_search"), rich_button("› ویدیوی گرد", "video_note"))}
-{rich_button_row(rich_button("› حضور در تماس صوتی", "call_presence"), rich_button("‹ بازگشت", "panel", "primary"))}
+{rich_button_row(rich_button("› بازی‌های تلگرام", "telegram_games"), rich_button("› حضور در تماس صوتی", "call_presence"))}
+{rich_button_row(rich_button("‹ بازگشت", "panel", "primary"))}
 """
 
 
@@ -15456,6 +15534,10 @@ async def process_callback(callback_query: dict):
 
     if data == "video_note":
         await bot_edit(chat_id, message_id, video_note_view())
+        return
+
+    if data == "telegram_games":
+        await bot_edit(chat_id, message_id, telegram_games_view())
         return
 
     if data in {"member_automation", "ma_groups"}:
