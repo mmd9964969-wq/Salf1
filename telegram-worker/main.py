@@ -8215,6 +8215,81 @@ async def mini_manage_text(user_id: int):
 """
 
 
+
+CLOCK_DEFAULTS = {
+    "enabled": False,
+    "timezone": "UTC",
+    "city": "UTC",
+    "format": "24_seconds",
+    "digits": "latin",
+    "separator": ":",
+    "font": "simple",
+    "destination_name": False,
+    "destination_bio": False,
+    "destination_last_name": False,
+    "destination_profile": False,
+    "name_template": "{BASE_NAME} | {TIME}",
+    "bio_template": "{TIME}",
+    "last_name_template": "{TIME}",
+    "show_city": False,
+    "show_timezone": False,
+    "show_date": False,
+    "show_day": False,
+    "show_seconds": True,
+    "schedule_enabled": False,
+    "schedule_start": "00:00",
+    "schedule_end": "23:59",
+    "schedule_days": [0, 1, 2, 3, 4, 5, 6],
+    "update_interval_seconds": 1,
+    "smart_update": True,
+    "retry": True,
+    "queue": True,
+    "rate_limit_guard": True,
+    "logging": True,
+    "debug": False,
+    "cache": True,
+    "custom_template": "",
+    "profiles": [],
+    "channels": [],
+    "channel_clock": None,
+}
+
+CLOCK_FONT_NAMES = {
+    "simple": "ساده",
+    "bold": "Bold",
+    "sans_bold": "سن ضخیم",
+    "light": "Light",
+    "monospace": "Monospace",
+    "digital": "Digital",
+    "elegant": "Elegant",
+    "compact": "Compact",
+    "minimal": "Minimal",
+    "custom": "Custom",
+}
+
+CLOCK_FORMAT_NAMES = {
+    "24": "24 ساعته",
+    "12": "12 ساعته",
+    "24_seconds": "24 ساعته + ثانیه",
+    "12_seconds": "12 ساعته + ثانیه",
+}
+
+CLOCK_TIMEZONE_PRESETS = [
+    ("Asia/Baku", "Baku"),
+    ("Asia/Tehran", "Tehran"),
+    ("Europe/Berlin", "Berlin"),
+    ("Europe/London", "London"),
+    ("America/New_York", "New York"),
+    ("Asia/Tokyo", "Tokyo"),
+    ("UTC", "UTC"),
+]
+
+CLOCK_DIGIT_NAMES = {
+    "latin": "انگلیسی",
+    "persian": "فارسی",
+    "arabic": "عربی",
+}
+
 def _clock_json(value, fallback):
     if isinstance(value, dict):
         return value
