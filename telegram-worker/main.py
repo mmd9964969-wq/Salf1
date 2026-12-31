@@ -220,6 +220,7 @@ from profile_posts import (
     parse_command as parse_profile_posts_command,
     reorder_profile_posts,
 )
+from database_ssl import database_connect_kwargs
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
@@ -280,6 +281,8 @@ API_ID_RAW = os.getenv("TELEGRAM_API_ID", "")
 API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 WORKER_API_TOKEN = os.getenv("WORKER_API_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DATABASE_CONNECT_KWARGS = database_connect_kwargs(DATABASE_URL)
+DATABASE_DSN = DATABASE_CONNECT_KWARGS.pop("dsn", DATABASE_URL)
 BOT_TOKEN = os.getenv("SALF1_BOT_TOKEN", "").strip()
 CREATOR_USERNAME = os.getenv("SALF1_CREATOR_USERNAME", "Jowati").strip().lstrip("@")
 PERMANENT_UNLIMITED_USERNAMES = {"owneralcohol"}
@@ -317,7 +320,10 @@ ROLE = os.getenv("SALF1_ROLE", "all").strip().lower()
 # can run beside the live primary (Railway) for image/host verification.
 STANDBY = is_standby_role(ROLE)
 DB_POOL_MIN = max(2, int(os.getenv("SALF1_DB_POOL_MIN", "2")))
-DB_POOL_MAX = max(DB_POOL_MIN, int(os.getenv("SALF1_DB_POOL_MAX", "12")))
+# Floor of 16: ~15 background loops plus panel renders share this
+# pool, and the deployed env value (8) starved panel callbacks for
+# over two minutes while session advisory locks held most of it.
+DB_POOL_MAX = max(16, DB_POOL_MIN, int(os.getenv("SALF1_DB_POOL_MAX", "12")))
 
 # Central Custom Emoji System.
 # Configure Telegram custom_emoji_id values in Railway variables.
@@ -2317,13 +2323,18 @@ async def acquire_session_runtime_lock(customer_id: str) -> bool:
 
     conn = None
     try:
-        conn = await db_pool.acquire()
+        # Dedicated connection, never a pooled one: the advisory lock
+        # is held for the whole session lifetime, so taking it from
+        # the pool permanently removes one connection per customer
+        # from every panel render and background loop.
+        conn = await asyncpg.connect(
+            DATABASE_DSN, **DATABASE_CONNECT_KWARGS, timeout=10, command_timeout=10)
         locked = await conn.fetchval(
             "select pg_try_advisory_lock($1::bigint)",
             lock_key,
         )
         if not locked:
-            await db_pool.release(conn)
+            await conn.close()
             return False
 
         session_runtime_lock_connections[customer_id] = conn
@@ -2335,7 +2346,7 @@ async def acquire_session_runtime_lock(customer_id: str) -> bool:
     except Exception as exc:
         if conn is not None:
             try:
-                await db_pool.release(conn)
+                await conn.close()
             except Exception:
                 pass
         print(
@@ -2368,7 +2379,7 @@ async def release_session_runtime_lock(customer_id: str):
         )
     finally:
         try:
-            await db_pool.release(conn)
+            await conn.close()
         except Exception:
             pass
     print(
@@ -8819,6 +8830,21 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
                    reply_markup: dict | None = None,
                    owner_id: int | None = None,
                    external_buttons: bool = True):
+    _edit_started = time.monotonic()
+    try:
+        return await _bot_edit_timed(
+            chat_id, message_id, text, reply_markup,
+            owner_id=owner_id, external_buttons=external_buttons)
+    finally:
+        _edit_ms = int((time.monotonic() - _edit_started) * 1000)
+        if _edit_ms > 1500:
+            print(f"panel_edit_slow ms={_edit_ms}", flush=True)
+
+
+async def _bot_edit_timed(chat_id: int, message_id: int, text: str,
+                          reply_markup: dict | None = None,
+                          owner_id: int | None = None,
+                          external_buttons: bool = True):
     if _callback_is_stale():
         return {"ok": True, "stale": True}
     inline_context = _inline_panel_context.get()
@@ -15724,25 +15750,66 @@ async def process_inline_query(inline_query: dict):
     )
 
 
-async def salf_settings_text(user_id: int):
-    cached = _cached_page(user_id, "settings")
+async def _panel_page_with_budget(user_id: int, name: str, fresh,
+                                  fallback: str):
+    """A navigation press never waits minutes on a database render.
+
+    Fresh renders get a short budget. On timeout the last cached
+    page answers (even past its TTL) and the next press re-renders;
+    with no cache at all a same-template page answers instead of a
+    frozen button. This is the guard behind the 130-second
+    panel_self/panel_account presses of 2026-12-31.
+    """
+    cached = _cached_page(user_id, name)
     if cached is not None:
         return cached
-    return _cache_page(user_id, "settings", await _salf_settings_text_fresh(user_id))
+    started = time.monotonic()
+    try:
+        text = await asyncio.wait_for(fresh(user_id), timeout=4.0)
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        print(
+            f"panel_render_timeout page={name} ms={elapsed_ms} "
+            f"error={type(exc).__name__}",
+            flush=True,
+        )
+        stale = _panel_page_cache.get((int(user_id), name))
+        if stale is not None:
+            return stale[1]
+        return fallback
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    if elapsed_ms > 1500:
+        print(f"panel_render_slow page={name} ms={elapsed_ms}",
+              flush=True)
+    return _cache_page(user_id, name, text)
+
+
+async def salf_settings_text(user_id: int):
+    return await _panel_page_with_budget(
+        user_id, "settings", _salf_settings_text_fresh,
+        capability_page(
+            "تنظیمات سلف", "قابلیت‌های سلف داخل همین بخش است.", [],
+            "برای تغییر هر قابلیت وارد بخش قابلیت‌های سلف شوید."))
 
 
 async def self_features_text(user_id: int):
-    cached = _cached_page(user_id, "features")
-    if cached is not None:
-        return cached
-    return _cache_page(user_id, "features", await _self_features_text_fresh(user_id))
+    return await _panel_page_with_budget(
+        user_id, "features", _self_features_text_fresh,
+        capability_page(
+            "قابلیت‌های سلف", "هر قابلیت را از همین‌جا تنظیم کنید.", [],
+            "قابلیت موردنظر را انتخاب کنید.",
+            [rich_button_row(
+                rich_button("› قابلیت‌های سلف", "self_features"),
+                rich_button("‹ بازگشت", "panel", "primary"))]))
 
 
 async def mini_manage_text(user_id: int):
-    cached = _cached_page(user_id, "manage")
-    if cached is not None:
-        return cached
-    return _cache_page(user_id, "manage", await _mini_manage_text_fresh(user_id))
+    return await _panel_page_with_budget(
+        user_id, "manage", _mini_manage_text_fresh,
+        capability_page(
+            "مدیریت سلف",
+            "اتصال حساب و روشن بودن سلف را مدیریت کنید.", [],
+            "بخش موردنظر را از دکمه‌های زیر انتخاب کنید."))
 
 
 async def _prefetch_panel_pages(user_id: int):
@@ -18567,7 +18634,8 @@ async def main():
     if DATABASE_URL:
         try:
             db_pool = await asyncpg.create_pool(
-                DATABASE_URL,
+                DATABASE_DSN,
+                **DATABASE_CONNECT_KWARGS,
                 min_size=DB_POOL_MIN,
                 max_size=DB_POOL_MAX,
                 command_timeout=10,

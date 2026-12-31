@@ -7,13 +7,14 @@ import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
 import { generateRegistrationOptions, verifyRegistrationResponse, generateAuthenticationOptions, verifyAuthenticationResponse } from "@simplewebauthn/server";
 import { validateTelegramMiniAppInitData } from "./lib/telegram-miniapp-auth.js";
+import { databasePoolConfig } from "./lib/database-ssl.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "dist");
 const scrypt = promisify(scryptCallback);
 const port = Number(process.env.PORT || 4173);
 
 const authDb = process.env.DATABASE_URL ? new Pool({
-  connectionString: process.env.DATABASE_URL,
+  ...databasePoolConfig(process.env.DATABASE_URL),
   max: 5,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 8000
