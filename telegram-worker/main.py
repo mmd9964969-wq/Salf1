@@ -62,6 +62,7 @@ from panel_entry import (
     panel_redirect_text,
     parse_bound_callback,
     plain_html_text,
+    strip_rich_buttons,
     unified_panel_markup,
 )
 from timed_media import (
@@ -8038,7 +8039,12 @@ def normalize_markup(markup: dict | None) -> dict | None:
 
 
 async def bot_send(chat_id: int, text: str, reply_markup: dict | None = None,
-                   owner_id: int | None = None):
+                   owner_id: int | None = None,
+                   external_buttons: bool = True):
+    if external_buttons:
+        if reply_markup is None:
+            reply_markup = extract_rich_buttons(text)
+        text = strip_rich_buttons(text)
     rich_html = render_custom_emoji(rich_message_html(text))
     if owner_id is not None:
         rich_html = bind_rich_button_data(rich_html, int(owner_id))
@@ -8084,10 +8090,12 @@ def plain_panel_html(text: str) -> str:
 
 async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
                           reply_markup: dict | None = None,
-                          external_buttons: bool = False):
+                          external_buttons: bool = True):
     """Edit the inline panel message in place, buttons owner-bound."""
     markup = reply_markup if reply_markup is not None else (
         extract_rich_buttons(text) if external_buttons else None)
+    if external_buttons:
+        text = strip_rich_buttons(text)
     markup = normalize_markup(markup)
     bound_markup = bind_markup(markup, owner_id) if markup else None
     rich_html = bind_rich_button_data(
@@ -8119,7 +8127,7 @@ async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
 async def bot_edit(chat_id: int, message_id: int, text: str,
                    reply_markup: dict | None = None,
                    owner_id: int | None = None,
-                   external_buttons: bool = False):
+                   external_buttons: bool = True):
     inline_context = _inline_panel_context.get()
     if inline_context and not message_id:
         inline_message_id, context_owner_id = inline_context
@@ -8130,6 +8138,10 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
         )
     # Bot API Rich Messages are edited with editMessageText and its
     # rich_message parameter. There is no editRichMessage endpoint.
+    if external_buttons:
+        if reply_markup is None:
+            reply_markup = extract_rich_buttons(text)
+        text = strip_rich_buttons(text)
     rich_html = render_custom_emoji(rich_message_html(text))
     if owner_id is not None:
         rich_html = bind_rich_button_data(rich_html, int(owner_id))

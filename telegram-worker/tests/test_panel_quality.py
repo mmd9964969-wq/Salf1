@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import main
-from panel_entry import extract_rich_buttons, unified_panel_markup
+from panel_entry import extract_rich_buttons, strip_rich_buttons, unified_panel_markup
 from panel_text import clean_button_label, clean_panel_text
 
 BAD_PUNCT = "،؛؟!«»"
@@ -241,3 +241,19 @@ def test_rapid_callback_answers_immediate():
         (main.bot_answer_callback, main.bot_edit,
          main.salf_panel_text, main._prefetch_panel_pages) = saved
     assert len(answers) == 5
+
+
+def test_no_in_text_buttons_on_panel_pages():
+    page = (
+        "<b>Sᴀʟғ1 · قابلیت‌های سلف</b>\n\n"
+        "ساعت پروفایل : روشن\n\n"
+        + main.rich_button_row(
+            main.rich_button("‹ بازگشت", "panel", "primary"),
+            main.rich_button("› بستن پنل", "panel_close", "primary"),
+        )
+    )
+    stripped = strip_rich_buttons(page)
+    assert "tg-button" not in stripped
+    assert "ساعت پروفایل : روشن" in stripped
+    markup = extract_rich_buttons(page)
+    assert markup["inline_keyboard"][0][0]["callback_data"] == "panel"

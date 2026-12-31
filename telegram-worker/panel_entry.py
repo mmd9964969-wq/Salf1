@@ -216,3 +216,16 @@ def inline_panel_result(owner_id: int, rich_html: str, markup: dict,
         "input_message_content": content,
         "reply_markup": bind_markup(markup, owner_id),
     }
+
+
+def strip_rich_buttons(text: str) -> str:
+    """Remove in text button rows from a rich panel page.
+
+    Panel pages show title and status and explanation in the rich
+    text only. The glass buttons live below the message.
+    """
+    source = str(text or "")
+    source = _RICH_BUTTON_ROW_RE.sub("", source)
+    source = _RICH_BUTTON_RE.sub("", source)
+    source = re.sub(r"\n{3,}", "\n\n", source)
+    return source.strip()
