@@ -5,9 +5,7 @@ The panel is the bot main menu. When the owner writes «پنل» anywhere
 the same menu opens right there through @FarvahrSelfBot as an inline
 result of the bot, so the message carries the bot buttons and shows
 «via @FarvahrSelfBot». It is never replaced by a notice telling the
-owner to go open the panel somewhere else; the redirect notice below
-remains only as a last resort when inline mode is unavailable and the
-bot cannot post to the destination either.
+owner to go open the panel somewhere else.
 
 Inline panel buttons are bound to the panel owner: another person who
 sees the panel in a shared chat cannot drive the owner self account
@@ -25,28 +23,6 @@ def panel_bot_username(bot_username: str | None) -> str:
     """Live bot username when known, otherwise the official one."""
     username = str(bot_username or "").strip().lstrip("@")
     return username or DEFAULT_PANEL_BOT_USERNAME
-
-
-def panel_deep_link(bot_username: str | None) -> str:
-    return f"https://t.me/{panel_bot_username(bot_username)}?start={PANEL_START_PAYLOAD}"
-
-
-def panel_redirect_text(bot_username: str | None) -> str:
-    username = panel_bot_username(bot_username)
-    return (
-        "<b>پنل سلف</b>\n\n"
-        f"پنل از طریق @{username} باز می‌شود.\n"
-        "برای باز کردن پنل دکمه زیر را بزنید."
-    )
-
-
-def panel_redirect_markup(bot_username: str | None) -> dict:
-    """Bot API inline markup for the redirect notice."""
-    return {
-        "inline_keyboard": [
-            [{"text": "› باز کردن پنل", "url": panel_deep_link(bot_username)}]
-        ]
-    }
 
 
 def is_panel_start_payload(payload: str | None) -> bool:
