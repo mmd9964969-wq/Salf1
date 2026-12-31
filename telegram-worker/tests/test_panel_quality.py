@@ -67,10 +67,11 @@ def test_rich_template_like_farvahrbot():
         )
     )
     rich = main.rich_message_html(page)
-    assert '<td align="center"><b>Sᴀʟғ1 پنل سلف' in rich
+    assert '<h2 align="center">Sᴀʟғ1 پنل سلف</h2>' in rich
+    assert "&nbsp;" not in rich
     assert "<b>مشخصات</b>" in rich and "<b>مقدار</b>" in rich
     assert '<td align="right"><b>نام</b></td>' in rich
-    assert '<td align="left"><b>جواد</b></td>' in rich
+    assert '<td align="center"><b>جواد</b></td>' in rich
     assert "<hr/>" in rich
     assert "<blockquote>سلف روشن است.</blockquote>" in rich
     for mark in BAD_PUNCT:
@@ -95,12 +96,16 @@ def test_glass_button_colors_and_formal_names():
         {"text": "› حذف پیام", "callback_data": "delete_reply"},
     ]]}
     buttons = main.normalize_markup(markup)["inline_keyboard"][0]
-    assert buttons[0]["style"] == "primary"
-    assert buttons[1]["style"] == "primary"
-    assert buttons[2]["text"] == "› خرید جم"
-    assert buttons[3]["style"] == "danger"
-    assert buttons[4]["style"] == "success"
-    assert "style" not in buttons[5]
+    by_text = {b["text"]: b for b in buttons}
+    # Close renders left and back right.
+    assert buttons[0]["text"] == "› بستن پنل"
+    assert buttons[-1]["text"] == "‹ بازگشت"
+    assert by_text["‹ بازگشت"]["style"] == "primary"
+    assert by_text["› بستن پنل"]["style"] == "primary"
+    assert by_text["› خرید جم"]["callback_data"] == "shop"
+    assert by_text["› غیرفعال کردن"]["style"] == "danger"
+    assert by_text["› فعال کردن"]["style"] == "success"
+    assert "style" not in by_text["› حذف پیام"]
 
 
 def test_extract_rich_buttons_keeps_style():
@@ -200,7 +205,12 @@ def test_panel_pages_period_only_and_parallel():
         for mark in BAD_PUNCT:
             assert mark not in visible(rich)
     assert "قابلیت‌های سلف" in pages[2]
-    assert "‹ بازگشت" in pages[2] and "› بستن پنل" in pages[2]
+    assert "‹ بازگشت" in pages[2]
+    feature_rows = main.normalize_markup(
+        extract_rich_buttons(pages[2]))["inline_keyboard"]
+    assert all(len(row) >= 2 for row in feature_rows)
+    assert [b["text"] for b in feature_rows[-1]] == [
+        "› بستن پنل", "› حضور در تماس صوتی", "‹ بازگشت"]
 
 
 def test_rapid_callback_answers_immediate():
@@ -288,7 +298,8 @@ def test_capability_pages_farvahrbot_template():
         stripped = strip_rich_buttons(page)
         assert "tg-button" not in stripped
         rich = main.rich_message_html(stripped)
-        assert '<td align="center"><b>Sᴀʟғ1 ' + title in rich
+        assert '<h2 align="center">Sᴀʟғ1 ' + title + '</h2>' in rich
+        assert "&nbsp;" not in rich
         assert "توضیح کوتاه این قابلیت اینجاست." in rich
         assert "<b>مشخصات</b>" in rich and "<b>مقدار</b>" in rich
         assert rich.count("<hr/>") >= 2
@@ -306,3 +317,59 @@ def test_normalize_adds_close_left_of_back():
     row = main.normalize_markup(markup)["inline_keyboard"][0]
     assert [b["text"] for b in row] == ["› بستن پنل", "‹ بازگشت"]
     assert row[0]["callback_data"] == "panel_close"
+
+
+def test_normalize_close_joins_back_row_balanced():
+    markup = {"inline_keyboard": [
+        [{"text": "› خاموش کردن همه", "callback_data": "a"},
+         {"text": "› تگ پیام پین‌شده", "callback_data": "b"}],
+        [{"text": "‹ بازگشت به گروه‌ها", "callback_data": "ma_groups:0"},
+         {"text": "‹ بازگشت", "callback_data": "self_features"}],
+    ]}
+    rows = main.normalize_markup(markup)["inline_keyboard"]
+    assert [b["text"] for b in rows[-1]] == [
+        "› بستن پنل", "‹ بازگشت به گروه‌ها", "‹ بازگشت"]
+    assert rows[-1][0]["callback_data"] == "panel_close"
+    assert all(len(row) >= 2 for row in rows)
+
+
+def test_welcome_page_alignment_and_balanced_buttons():
+    async def fake_resolve(user_id, chat_id):
+        return None, None, "Glory"
+
+    async def fake_settings(pool, user_id, chat_id):
+        return {"enabled": True, "welcome_enabled": True,
+                "pin_enabled": False,
+                "welcome_text": "{mention} سلام خوش اومدی رفیق",
+                "pin_text": "یادت نره جواب بدی و لایک کنی."}
+
+    async def fake_pinned(pool, user_id, chat_id):
+        return {"link": "https://t.me/c/1/2", "tag_text": "سلام"}
+
+    saved = (main.member_automation_resolve_group,
+             main.get_member_automation_settings,
+             main.get_pinned_tag_settings)
+    main.member_automation_resolve_group = fake_resolve
+    main.get_member_automation_settings = fake_settings
+    main.get_pinned_tag_settings = fake_pinned
+    try:
+        page = asyncio.run(main.member_automation_group_view(1, -1001))
+    finally:
+        (main.member_automation_resolve_group,
+         main.get_member_automation_settings,
+         main.get_pinned_tag_settings) = saved
+    markup = main.normalize_markup(extract_rich_buttons(page))
+    rows = markup["inline_keyboard"]
+    # No button balloons alone. Close left and back right on last row.
+    assert all(len(row) >= 2 for row in rows)
+    assert [b["text"] for b in rows[-1]] == [
+        "› بستن پنل", "‹ بازگشت به گروه‌ها", "‹ بازگشت"]
+    stripped = strip_rich_buttons(page)
+    assert "tg-button" not in stripped
+    rich = main.rich_message_html(stripped)
+    assert '<h2 align="center">Sᴀʟғ1 خوشامدگویی گروه</h2>' in rich
+    assert "&nbsp;" not in rich
+    assert "متن خوشامدگویی" in rich and "متن یادآوری پیام پین‌شده" in rich
+    assert "روی گروه‌های دیگر اثر ندارد" in rich
+    for mark in BAD_PUNCT:
+        assert mark not in visible(rich)
