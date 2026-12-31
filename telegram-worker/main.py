@@ -319,11 +319,11 @@ ROLE = os.getenv("SALF1_ROLE", "all").strip().lower()
 # customer Telegram sessions and never call setWebhook, so this instance
 # can run beside the live primary (Railway) for image/host verification.
 STANDBY = is_standby_role(ROLE)
-DB_POOL_MIN = max(2, int(os.getenv("SALF1_DB_POOL_MIN", "2")))
-# Floor of 16: ~15 background loops plus panel renders share this
-# pool, and the deployed env value (8) starved panel callbacks for
-# over two minutes while session advisory locks held most of it.
-DB_POOL_MAX = max(16, DB_POOL_MIN, int(os.getenv("SALF1_DB_POOL_MAX", "12")))
+DB_POOL_MIN = max(1, int(os.getenv("SALF1_DB_POOL_MIN", "2")))
+# Respect the configured maximum: small managed Postgres plans can cap
+# total connections below the old Railway-sized pool. Session advisory
+# locks use dedicated connections outside this pool.
+DB_POOL_MAX = max(DB_POOL_MIN, int(os.getenv("SALF1_DB_POOL_MAX", "12")))
 
 # Central Custom Emoji System.
 # Configure Telegram custom_emoji_id values in Railway variables.

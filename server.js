@@ -15,7 +15,7 @@ const port = Number(process.env.PORT || 4173);
 
 const authDb = process.env.DATABASE_URL ? new Pool({
   ...databasePoolConfig(process.env.DATABASE_URL),
-  max: 5,
+  max: Math.max(1, Math.min(10, Number(process.env.SALF1_NODE_DB_POOL_MAX || 5))),
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 8000
 }) : null;
