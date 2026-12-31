@@ -348,18 +348,36 @@ def test_welcome_page_alignment_and_balanced_buttons():
     async def fake_pinned(pool, user_id, chat_id):
         return {"link": "https://t.me/c/1/2", "tag_text": "سلام"}
 
+    class FakeClient:
+        def is_connected(self):
+            return True
+
+        async def get_entity(self, chat_id):
+            raise AssertionError("group page must not look up the entity")
+
     saved = (main.member_automation_resolve_group,
              main.get_member_automation_settings,
-             main.get_pinned_tag_settings)
+             main.get_pinned_tag_settings,
+             main.clients.get("1"))
     main.member_automation_resolve_group = fake_resolve
     main.get_member_automation_settings = fake_settings
     main.get_pinned_tag_settings = fake_pinned
+    main.clients["1"] = FakeClient()
+    main.remember_group_title(1, -1001, "Glory")
+    main._member_settings_cache.pop((1, -1001), None)
+    main._pinned_settings_cache.pop((1, -1001), None)
     try:
         page = asyncio.run(main.member_automation_group_view(1, -1001))
     finally:
         (main.member_automation_resolve_group,
          main.get_member_automation_settings,
-         main.get_pinned_tag_settings) = saved
+         main.get_pinned_tag_settings) = saved[:3]
+        if saved[3] is None:
+            main.clients.pop("1", None)
+        else:
+            main.clients["1"] = saved[3]
+        main._member_settings_cache.pop((1, -1001), None)
+        main._pinned_settings_cache.pop((1, -1001), None)
     markup = main.normalize_markup(extract_rich_buttons(page))
     rows = markup["inline_keyboard"]
     # No button balloons alone. Close left and back right on last row.
