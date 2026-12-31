@@ -399,6 +399,116 @@ def capability_page(title, intro, rows=(), guide="", buttons=(), extra=""):
     return "\n".join(lines).strip()
 
 
+def _selection_pairs(items):
+    """Pair adjacent short labels. Long names keep the full row."""
+    buttons = []
+    for item in items:
+        label, callback = item[0], item[1]
+        style = item[2] if len(item) > 2 else None
+        buttons.append((str(label), str(callback), style))
+    pairs = []
+    index = 0
+    while index < len(buttons):
+        label = buttons[index][0]
+        if index + 1 < len(buttons):
+            next_label = buttons[index + 1][0]
+            if (len(label) <= 22 and len(next_label) <= 22
+                    and len(label) + len(next_label) <= 40):
+                pairs.append(buttons[index:index + 2])
+                index += 2
+                continue
+        pairs.append(buttons[index:index + 1])
+        index += 1
+    return pairs
+
+
+def selection_button_rows(items):
+    """Balanced selection buttons.
+
+    Adjacent short names share one row. A long group or channel name
+    keeps the full row so it stays readable instead of being squeezed
+    into half a button. Order never changes.
+    """
+    return [
+        rich_button_row(*(
+            rich_button(label, callback, style)
+            for label, callback, style in pair))
+        for pair in _selection_pairs(items)
+    ]
+
+
+def selection_keyboard_rows(items):
+    """Same balanced pairing for a plain inline keyboard."""
+    rows = []
+    for pair in _selection_pairs(items):
+        row = []
+        for label, callback, style in pair:
+            button = {"text": label, "callback_data": callback}
+            if style:
+                button["style"] = style
+            row.append(button)
+        rows.append(row)
+    return rows
+
+
+def selection_page_slice(items, page, row_budget=4):
+    """Slice a selection list by button rows, not by item count.
+
+    Six items with one long name used to leave the last short name
+    alone on a full row. Filling four balanced rows instead keeps
+    every page compact and aligned whatever the name lengths are.
+    """
+    items = list(items)
+    pages = []
+    current = []
+    rows = 0
+    index = 0
+    while index < len(items):
+        pair_len = 1
+        if index + 1 < len(items):
+            label = str(items[index][0])
+            next_label = str(items[index + 1][0])
+            if (len(label) <= 22 and len(next_label) <= 22
+                    and len(label) + len(next_label) <= 40):
+                pair_len = 2
+        if current and rows + 1 > row_budget:
+            pages.append(current)
+            current = []
+            rows = 0
+            continue
+        current.extend(items[index:index + pair_len])
+        rows += 1
+        index += pair_len
+    if current or not pages:
+        pages.append(current)
+    page = max(0, min(int(page), len(pages) - 1))
+    start = sum(len(chunk) for chunk in pages[:page])
+    return pages[page], start, len(pages), page
+
+
+def selection_page(title, intro, page, pages, total, shown, total_label,
+                   guide, buttons, extra_rows=(), start_index=None):
+    """Fuller list page so the card balances with its buttons.
+
+    Short list pages used to render as a narrow card floating beside
+    full width buttons. The range row and the fuller intro and guide
+    give the card its natural width without invisible padding.
+    """
+    if start_index is None:
+        start = page * shown + 1 if total else 0
+        end = min(total, start + shown - 1) if total else 0
+    else:
+        start = int(start_index) + 1 if total else 0
+        end = min(total, int(start_index) + shown) if total else 0
+    rows = [
+        ("صفحه", f"{page + 1} از {pages}"),
+        (total_label, total),
+        ("نمایش این صفحه", f"{start} تا {end} از {total}" if total else "0"),
+    ]
+    rows.extend(extra_rows or ())
+    return capability_page(title, intro, rows, guide, buttons)
+
+
 def _clean_rich_inline(value: str) -> str:
     source = str(value or "").strip()
     source = source.replace("● ", "").replace("○ ", "")
@@ -776,6 +886,13 @@ _panel_page_cache: dict[tuple[int, str], tuple[float, str]] = {}
 _bot_entity_cache: dict[int, object] = {}
 _markup_cache: dict[str, dict] = {}
 _dialog_list_cache: dict[tuple[int, int], tuple[float, list]] = {}
+_dialog_refresh_tasks: dict[tuple[int, int], asyncio.Task] = {}
+_group_title_cache: dict[tuple[int, int], tuple[float, str]] = {}
+_member_settings_cache: dict[tuple[int, int], tuple[float, dict]] = {}
+_pinned_settings_cache: dict[tuple[int, int], tuple[float, dict]] = {}
+_panel_edit_locks: dict[tuple, asyncio.Lock] = {}
+_active_loop_users_cache: dict[str, tuple[float, list[int]]] = {}
+_panel_close_table_ready = False
 _callback_sequence: dict[tuple[int, int], int] = {}
 _callback_locks: dict[tuple[int, int], asyncio.Lock] = {}
 _callback_sequence_context = contextvars.ContextVar(
@@ -808,16 +925,72 @@ def _cache_page(user_id: int, name: str, text: str) -> str:
     return text
 
 
-async def cached_dialogs(user_id: int, client, limit: int = 200):
-    key = (int(user_id), int(limit))
-    entry = _dialog_list_cache.get(key)
-    if entry and time.monotonic() - entry[0] < 60.0:
-        return list(entry[1])
+async def _fetch_dialogs(user_id: int, client, limit: int):
     dialogs = []
     async for dialog in client.iter_dialogs(limit=limit):
         dialogs.append(dialog)
-    _dialog_list_cache[key] = (time.monotonic(), dialogs)
+        title = str(getattr(dialog, "name", "") or "").strip()
+        if title:
+            _group_title_cache[(int(user_id), int(dialog.id))] = (
+                time.monotonic(), title[:100])
+    if len(_dialog_list_cache) > 128:
+        _dialog_list_cache.clear()
+    if len(_group_title_cache) > 2048:
+        _group_title_cache.clear()
+    _dialog_list_cache[(int(user_id), int(limit))] = (
+        time.monotonic(), dialogs)
+    return dialogs
+
+
+async def cached_dialogs(user_id: int, client, limit: int = 200):
+    """Dialog list with stale while revalidate.
+
+    A button press never waits for a full dialog scan when a recent
+    list exists. The refresh runs behind the panel and the next press
+    sees the fresh list. A first scan is time bounded so one slow
+    Telegram response cannot freeze the panel for a minute.
+    """
+    key = (int(user_id), int(limit))
+    entry = _dialog_list_cache.get(key)
+    age = time.monotonic() - entry[0] if entry else None
+    if entry and age < 60.0:
+        return list(entry[1])
+    if entry and age < 600.0:
+        task = _dialog_refresh_tasks.get(key)
+        if task is None or task.done():
+            async def _refresh():
+                try:
+                    await asyncio.wait_for(
+                        _fetch_dialogs(user_id, client, limit), timeout=20)
+                except Exception:
+                    pass
+            _dialog_refresh_tasks[key] = asyncio.create_task(_refresh())
+        return list(entry[1])
+    try:
+        dialogs = await asyncio.wait_for(
+            _fetch_dialogs(user_id, client, limit), timeout=12)
+    except Exception:
+        if entry:
+            return list(entry[1])
+        raise
     return list(dialogs)
+
+
+def cached_group_title(user_id: int, chat_id: int) -> str:
+    entry = _group_title_cache.get((int(user_id), int(chat_id)))
+    if entry and time.monotonic() - entry[0] < 600.0:
+        return entry[1]
+    return ""
+
+
+def remember_group_title(user_id: int, chat_id: int, title: str):
+    title = str(title or "").strip()[:100]
+    if title:
+        if len(_group_title_cache) > 2048:
+            _group_title_cache.clear()
+        _group_title_cache[(int(user_id), int(chat_id))] = (
+            time.monotonic(), title)
+    return title
 
 
 def _panel_cache_get(cache, key):
@@ -832,6 +1005,23 @@ def _panel_cache_put(cache, key, value):
         cache.clear()
     cache[key] = (time.monotonic(), value)
     return value
+
+
+async def _active_loop_users(name: str, query: str, ttl: float = 5.0):
+    """Active customer ids for a background loop, briefly cached.
+
+    The clock loop ticks every second and the presence loop every
+    three seconds. Scanning the settings JSON on every tick was pure
+    database load. The list is cached for a few seconds and every
+    settings save clears it, so a toggle still applies at once.
+    """
+    entry = _active_loop_users_cache.get(name)
+    if entry and time.monotonic() - entry[0] < ttl:
+        return list(entry[1])
+    rows = await db_pool.fetch(query)
+    users = [int(row["customer_id"]) for row in rows]
+    _active_loop_users_cache[name] = (time.monotonic(), users)
+    return list(users)
 session_runtime_lock_connections: dict[str, object] = {}
 timed_media_semaphore = asyncio.Semaphore(3)
 _timed_media_wakeup = asyncio.Event()
@@ -1543,8 +1733,16 @@ async def bot_presence_loop():
                     from salf1_telegram_sessions
                     """
                 )
-                for row in rows:
-                    await check_bot_presence(str(int(row["telegram_user_id"])))
+                semaphore = asyncio.Semaphore(4)
+
+                async def _check(row):
+                    async with semaphore:
+                        await check_bot_presence(
+                            str(int(row["telegram_user_id"])))
+
+                await asyncio.gather(
+                    *(_check(row) for row in rows),
+                    return_exceptions=True)
         except Exception as exc:
             print(f"Bot presence monitor error: {type(exc).__name__}: {exc}")
         await asyncio.sleep(45)
@@ -3429,7 +3627,8 @@ async def command_audit(
         "message_id": message_id,
         "delivery": delivery,
     }
-    print(payload)
+    if status in {"executed", "error"}:
+        print(payload)
     if db_pool is None:
         return
     try:
@@ -4356,7 +4555,7 @@ async def timed_media_loop():
         except Exception as exc:
             print(f"Timed media loop error: {type(exc).__name__}: {exc}", flush=True)
         try:
-            await asyncio.wait_for(_timed_media_wakeup.wait(), timeout=5)
+            await asyncio.wait_for(_timed_media_wakeup.wait(), timeout=20)
         except asyncio.TimeoutError:
             pass
         _timed_media_wakeup.clear()
@@ -4370,6 +4569,8 @@ async def timed_media_loop():
 # ---------------------------------------------------------------------------
 
 def _par_log(event, customer_id, peer_id=0, message_id=0, **extra):
+    if extra.get("reason") in {"bot", "self", "deleted"}:
+        return
     try:
         print(par_log_event(
             event, customer_key(str(customer_id)), peer_id, message_id,
@@ -4895,10 +5096,12 @@ async def handle_private_auto_reply_raw(update, customer_id: str):
 
 
 async def private_auto_reply_view(user_id: int, note: str = "") -> str:
-    settings = await _par_settings(str(user_id))
-    state = await _par_owner_online_state(str(user_id))
-    stats = await par_stats(db_pool, int(user_id))
-    exceptions = await par_list_exceptions(db_pool, int(user_id))
+    settings, state, stats, exceptions = await asyncio.gather(
+        _par_settings(str(user_id)),
+        _par_owner_online_state(str(user_id)),
+        par_stats(db_pool, int(user_id)),
+        par_list_exceptions(db_pool, int(user_id)),
+    )
     enabled = bool(settings.get("enabled"))
     text = str(settings.get("reply_text") or "").strip()
     owner_line = {
@@ -5099,26 +5302,27 @@ async def animation_category_view(user_id: int, category_index: int,
                                   page: int = 0) -> str:
     category_index = min(max(0, category_index), len(ANIM_CATEGORIES) - 1)
     items = [i for i in ANIM_ITEMS if i["category_index"] == category_index]
-    pages = max(1, (len(items) + 9) // 10)
+    page_size = 8
+    pages = max(1, (len(items) + page_size - 1) // page_size)
     page = min(max(0, page), pages - 1)
-    shown = items[page * 10:(page + 1) * 10]
-    guide = "انیمیشن مورد نظر را انتخاب کنید."
-    rows = _anim_rows([rich_button(f"› {i['name']}", f"anim_item:{i['id']}")
-                       for i in shown])
+    shown = items[page * page_size:(page + 1) * page_size]
+    rows = selection_button_rows(
+        (f"› {i['name']}", f"anim_item:{i['id']}") for i in shown)
     nav = []
     if page > 0:
-        nav.append(rich_button("› صفحه قبل", f"anim_cat:{category_index}:{page - 1}"))
+        nav.append(rich_button("‹ صفحه قبل", f"anim_cat:{category_index}:{page - 1}", "primary"))
     if page < pages - 1:
-        nav.append(rich_button("› صفحه بعد", f"anim_cat:{category_index}:{page + 1}"))
+        nav.append(rich_button("› صفحه بعد", f"anim_cat:{category_index}:{page + 1}", "primary"))
     if nav:
         rows.append(rich_button_row(*nav))
     rows.append(rich_button_row(rich_button("‹ بازگشت", "anim", "primary")))
-    return capability_page(
+    return selection_page(
         f"انیمیشن {html.escape(ANIM_CATEGORIES[category_index])}",
-        "انیمیشن‌های این دسته را ببینید.",
-        [("دسته", html.escape(ANIM_CATEGORIES[category_index])),
-         ("صفحه", f"{page + 1} از {pages}"),
-         ("تعداد انیمیشن", len(items))], guide, rows)
+        "انیمیشن‌های این دسته در این صفحه آمده است و هر کدام با یک دکمه باز می‌شود.",
+        page, pages, len(items), page_size, "تعداد انیمیشن",
+        "انیمیشن مورد نظر را انتخاب کنید. برای دیدن بقیه انیمیشن‌های این دسته صفحه بعد را بزنید.",
+        rows,
+        extra_rows=[("دسته", html.escape(ANIM_CATEGORIES[category_index]))])
 
 
 async def animation_item_view(user_id: int, item_id: str, note: str = "") -> str:
@@ -5175,35 +5379,33 @@ async def animation_settings_view(user_id: int, note: str = "") -> str:
 
 
 async def animation_list_view(user_id: int, kind: str, note: str = "") -> str:
-    rows: list[str] = []
     if kind == "mine":
         title = "انیمیشن‌های من"
         custom = await anim_list_custom(db_pool, user_id)
-        buttons = [rich_button(f"› {c['name']}", f"anim_custom:{c['id']}")
-                   for c in custom]
-        empty = "هنوز انیمیشن دلخواهی نساخته‌اید."
-        rows = _anim_rows(buttons)
-        rows.append(rich_button_row(rich_button("› ساخت انیمیشن", "anim_create", "success")))
+        items = [(f"› {c['name']}", f"anim_custom:{c['id']}") for c in custom]
+        empty = "هنوز انیمیشن دلخواهی نساخته‌اید. ساخت انیمیشن را بزنید و قاب‌ها را یکی یکی بفرستید."
     elif kind == "favs":
         title = "انیمیشن محبوب"
         favorites = await anim_list_favorites(db_pool, user_id)
-        rows = _anim_rows([rich_button(f"› {f['name']}", f"anim_item:{f['id']}")
-                           for f in favorites])
-        empty = "فهرست محبوب خالی است."
+        items = [(f"› {f['name']}", f"anim_item:{f['id']}") for f in favorites]
+        empty = "فهرست محبوب خالی است. از صفحه هر انیمیشن می‌توانید آن را به محبوب اضافه کنید."
     else:
         title = "انیمیشن اخیر"
         recent = await anim_list_recent(db_pool, user_id)
-        rows = _anim_rows([rich_button(f"› {name}", f"anim_recent_run:{index}")
-                           for index, name in enumerate(recent)])
-        empty = "هنوز انیمیشنی اجرا نشده است."
-    guide = "انیمیشن مورد نظر را انتخاب کنید."
+        items = [(f"› {name}", f"anim_recent_run:{index}")
+                 for index, name in enumerate(recent)]
+        empty = "هنوز انیمیشنی اجرا نشده است. بعد از اولین اجرا نام آن در این فهرست می‌آید."
+    rows = selection_button_rows(items)
+    if kind == "mine":
+        rows.append(rich_button_row(rich_button("› ساخت انیمیشن", "anim_create", "success")))
+    guide = "انیمیشن مورد نظر را از دکمه‌های زیر انتخاب کنید."
     if note:
         guide += " " + html.escape(note)
-    extra = empty if not rows else ""
     rows.append(rich_button_row(rich_button("‹ بازگشت", "anim", "primary")))
-    return capability_page(title, "فهرست انیمیشن‌های شما اینجاست.",
-                           [("تعداد", max(0, len(rows) - 1))], guide, rows,
-                           extra=extra)
+    return capability_page(
+        title, "فهرست انیمیشن‌های شما در این صفحه آمده است.",
+        [("تعداد انیمیشن", len(items))], guide, rows,
+        extra=empty if not items else "")
 
 
 async def animation_custom_view(user_id: int, custom_id: int,
@@ -6638,7 +6840,7 @@ async def copy_loop():
         except Exception as exc:
             print(f"Copy loop error: {type(exc).__name__}", flush=True)
         try:
-            await asyncio.wait_for(_copy_wakeup.wait(), timeout=5)
+            await asyncio.wait_for(_copy_wakeup.wait(), timeout=20)
         except asyncio.TimeoutError:
             pass
         _copy_wakeup.clear()
@@ -6768,6 +6970,11 @@ def _download_quality_text(job: dict, note: str = "",
     if int(probe.get("count") or 1) > 1:
         meta.append(f"{int(probe['count'])} رسانه")
     lines.append(html.escape(" · ".join(meta)))
+    option_count = sum(
+        1 for option in probe.get("options") or []
+        if int(option.get("height") or 0))
+    if option_count and not closed:
+        lines.append(f"کیفیت‌های موجود : {option_count}")
     if note:
         lines.append(html.escape(note))
     elif not closed:
@@ -6905,7 +7112,7 @@ async def download_loop():
         except Exception as exc:
             print(f"Download loop error: {type(exc).__name__}", flush=True)
         try:
-            await asyncio.wait_for(_download_wakeup.wait(), timeout=5)
+            await asyncio.wait_for(_download_wakeup.wait(), timeout=20)
         except asyncio.TimeoutError:
             pass
         _download_wakeup.clear()
@@ -7071,8 +7278,11 @@ def _music_playlist_text(session: dict, page: int | None = None,
     if status_note:
         lines.append(html.escape(status_note))
     if results and not closed:
+        start = page * MUSIC_PAGE_SIZE + 1
+        end = min(len(results), start + MUSIC_PAGE_SIZE - 1)
         lines.append(f"صفحه {page + 1} از {total_pages} · "
-                     f"{len(results)} نتیجه")
+                     f"{len(results)} نتیجه · نمایش {start} تا {end}")
+        lines.append("آهنگ مورد نظر را از دکمه زیر همان نتیجه انتخاب کنید.")
     lines.extend(["", RICH_DIVIDER, ""])
 
     if closed:
@@ -7546,7 +7756,7 @@ async def music_loop():
         except Exception as exc:
             print(f"Music loop error: {type(exc).__name__}", flush=True)
         try:
-            await asyncio.wait_for(_music_wakeup.wait(), timeout=5)
+            await asyncio.wait_for(_music_wakeup.wait(), timeout=20)
         except asyncio.TimeoutError:
             pass
         _music_wakeup.clear()
@@ -8345,7 +8555,13 @@ def normalize_markup(markup: dict | None) -> dict | None:
             if not candidate or len(candidate) != 1:
                 return False
             label = str(candidate[0].get("text") or "")
-            return "بستن پنل" not in label and len(label) <= 24
+            # Navigation keeps its own centred row. Pairing صفحه بعد
+            # beside the last group name broke the page alignment.
+            return (
+                len(label) <= 24
+                and not any(word in label for word in (
+                    "بستن پنل", "بازگشت", "صفحه بعد", "صفحه قبل"))
+            )
         if _pairable(row) and _pairable(nxt):
             paired_rows.append([row[0], nxt[0]])
             index += 2
@@ -8411,15 +8627,16 @@ async def bot_send(chat_id: int, text: str, reply_markup: dict | None = None,
         **({"reply_parameters": {"message_id": int(reply_to_message_id)}}
            if reply_to_message_id else {}),
     }
-    result = await bot_api("sendRichMessage", payload)
+    result = await bot_api("sendRichMessage", payload, timeout=15)
     if isinstance(result, dict) and result.get("ok"):
         return result
     # Rich send is retried once. A panel never falls back to plain text.
-    return await bot_api("sendRichMessage", payload)
+    return await bot_api("sendRichMessage", payload, timeout=15)
 
 
 async def ensure_panel_close_table():
-    if db_pool is None:
+    global _panel_close_table_ready
+    if db_pool is None or _panel_close_table_ready:
         return
     await db_pool.execute(
         """
@@ -8431,6 +8648,7 @@ async def ensure_panel_close_table():
         )
         """
     )
+    _panel_close_table_ready = True
 
 
 async def schedule_panel_close_delete(chat_id: int, message_id: int):
@@ -8502,10 +8720,40 @@ def plain_panel_html(text: str) -> str:
     return plain_html_text(render_custom_emoji(clean_panel_text(text)))
 
 
-async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
-                          reply_markup: dict | None = None,
-                          external_buttons: bool = True):
-    """Edit the inline panel message in place, buttons owner-bound."""
+def _edit_error_is_permanent(result) -> bool:
+    if not isinstance(result, dict) or result.get("ok"):
+        return False
+    description = str(result.get("description") or "").lower()
+    return any(marker in description for marker in (
+        "message_id_invalid",
+        "message to edit not found",
+        "message can't be edited",
+        "message can not be edited",
+        "chat not found",
+        "bot was blocked",
+    ))
+
+
+def _panel_edit_lock(key):
+    if len(_panel_edit_locks) > 2048:
+        for old_key in [k for k, lock in _panel_edit_locks.items()
+                        if not lock.locked() and k != key]:
+            _panel_edit_locks.pop(old_key, None)
+    return _panel_edit_locks.setdefault(key, asyncio.Lock())
+
+
+def _callback_is_stale() -> bool:
+    sequence = _callback_sequence_context.get()
+    if sequence is None:
+        return False
+    key, number = sequence
+    return _callback_sequence.get(key, number) > number
+
+
+async def _bot_edit_inline_locked(inline_message_id: str, owner_id: int,
+                                  text: str,
+                                  reply_markup: dict | None = None,
+                                  external_buttons: bool = True):
     markup = reply_markup if reply_markup is not None else (
         extract_rich_buttons(text) if external_buttons else None)
     if external_buttons:
@@ -8520,14 +8768,20 @@ async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
         "rich_message": {"html": rich_html, "is_rtl": True},
         **({"reply_markup": bound_markup} if bound_markup else {}),
     }
-    result = await bot_api("editMessageText", payload)
+    result = await bot_api("editMessageText", payload, timeout=7)
     if isinstance(result, dict) and result.get("ok"):
         return result
-    result = await bot_api("editMessageText", payload)
-    if isinstance(result, dict) and result.get("ok"):
+    if _edit_error_is_permanent(result):
         return result
-    # Rich inline edit rejected twice. Same page as Bot API HTML only
-    # as the last resort so the panel never stays frozen.
+    if result is None:
+        # Network timeout only. An explicit rich rejection goes
+        # straight to the same page as HTML instead of repeating
+        # the same rejected rich edit and freezing the button.
+        result = await bot_api("editMessageText", payload, timeout=7)
+        if isinstance(result, dict) and result.get("ok"):
+            return result
+        if _edit_error_is_permanent(result):
+            return result
     payload = {
         "inline_message_id": inline_message_id,
         "text": plain_panel_html(text),
@@ -8535,26 +8789,56 @@ async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
         "link_preview_options": {"is_disabled": True},
         **({"reply_markup": bound_markup} if bound_markup else {}),
     }
-    return await bot_api("editMessageText", payload)
+    return await bot_api("editMessageText", payload, timeout=7)
+
+
+async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
+                          reply_markup: dict | None = None,
+                          external_buttons: bool = True):
+    """Edit the inline panel message in place, buttons owner-bound."""
+    if _callback_is_stale():
+        return {"ok": True, "stale": True}
+    async with _panel_edit_lock(("inline", str(inline_message_id))):
+        if _callback_is_stale():
+            return {"ok": True, "stale": True}
+        return await _bot_edit_inline_locked(
+            inline_message_id, owner_id, text, reply_markup,
+            external_buttons=external_buttons)
 
 
 async def bot_edit(chat_id: int, message_id: int, text: str,
                    reply_markup: dict | None = None,
                    owner_id: int | None = None,
                    external_buttons: bool = True):
-    sequence = _callback_sequence_context.get()
-    if sequence is not None:
-        key, number = sequence
-        if _callback_sequence.get(key, number) > number:
-            return {"ok": True, "stale": True}
+    if _callback_is_stale():
+        return {"ok": True, "stale": True}
     inline_context = _inline_panel_context.get()
-    if inline_context and not message_id:
+    if inline_context:
+        # An inline panel is edited by its inline message id even
+        # when Telegram also carries a message object. Editing the
+        # carried chat/message id is what produced MESSAGE_ID_INVALID
+        # and dead-looking buttons in Saved Messages.
         inline_message_id, context_owner_id = inline_context
-        return await bot_edit_inline(
-            inline_message_id,
-            int(owner_id) if owner_id is not None else context_owner_id,
-            text, reply_markup, external_buttons=external_buttons
-        )
+        async with _panel_edit_lock(("inline", str(inline_message_id))):
+            if _callback_is_stale():
+                return {"ok": True, "stale": True}
+            return await _bot_edit_inline_locked(
+                inline_message_id,
+                int(owner_id) if owner_id is not None else context_owner_id,
+                text, reply_markup, external_buttons=external_buttons
+            )
+    async with _panel_edit_lock((int(chat_id), int(message_id))):
+        if _callback_is_stale():
+            return {"ok": True, "stale": True}
+        return await _bot_edit_locked(
+            chat_id, message_id, text, reply_markup,
+            owner_id=owner_id, external_buttons=external_buttons)
+
+
+async def _bot_edit_locked(chat_id: int, message_id: int, text: str,
+                           reply_markup: dict | None = None,
+                           owner_id: int | None = None,
+                           external_buttons: bool = True):
     # Bot API Rich Messages are edited with editMessageText and its
     # rich_message parameter. There is no editRichMessage endpoint.
     if external_buttons:
@@ -8579,13 +8863,17 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
         },
         **({"reply_markup": markup} if markup else {}),
     }
-    result = await bot_api("editMessageText", payload)
+    result = await bot_api("editMessageText", payload, timeout=7)
     if isinstance(result, dict) and result.get("ok"):
         return result
-    result = await bot_api("editMessageText", payload)
-    if isinstance(result, dict) and result.get("ok"):
+    if _edit_error_is_permanent(result):
         return result
-
+    if result is None:
+        result = await bot_api("editMessageText", payload, timeout=7)
+        if isinstance(result, dict) and result.get("ok"):
+            return result
+        if _edit_error_is_permanent(result):
+            return result
     print(
         f"Rich Message edit failed: chat={chat_id} message={message_id} "
         f"editMessageText={result}"
@@ -8601,7 +8889,7 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
         "link_preview_options": {"is_disabled": True},
         **({"reply_markup": markup} if markup else {}),
     }
-    return await bot_api("editMessageText", fallback)
+    return await bot_api("editMessageText", fallback, timeout=7)
 
 async def bot_answer_callback(callback_id: str, text: str | None = None,
                               show_alert: bool = False):
@@ -8609,7 +8897,7 @@ async def bot_answer_callback(callback_id: str, text: str | None = None,
     if text:
         payload["text"] = clean_panel_text(text)
         payload["show_alert"] = bool(show_alert)
-    return await bot_api("answerCallbackQuery", payload, timeout=10)
+    return await bot_api("answerCallbackQuery", payload, timeout=5)
 
 
 def trial_remaining_text(row) -> str:
@@ -8809,6 +9097,7 @@ async def clock_get_settings(user_id: int):
 
 async def clock_save_settings(user_id: int, config: dict):
     _clock_settings_cache.pop(int(user_id), None)
+    _active_loop_users_cache.pop("clock", None)
     invalidate_panel_cache(user_id)
     if db_pool is None:
         return
@@ -9093,7 +9382,7 @@ async def clock_loop():
         cycle_started = time.perf_counter()
         try:
             if db_pool is not None:
-                rows = await db_pool.fetch(
+                users = await _active_loop_users("clock", 
                     """
                     select c.customer_id
                     from salf1_clock_settings c
@@ -9119,9 +9408,9 @@ async def clock_loop():
 
                 # Process independent customer sessions concurrently so one
                 # account/network response cannot shift all other clocks.
-                if rows:
+                if users:
                     results = await asyncio.gather(
-                        *(clock_cycle(int(row["customer_id"])) for row in rows),
+                        *(clock_cycle(user_id) for user_id in users),
                         return_exceptions=True,
                     )
                     for result in results:
@@ -9740,8 +10029,8 @@ def cch_main_markup(config):
          _cch_btn("› تنظیمات پیشرفته", "cch:page:adv:g")],
         [_cch_btn("› خاموش‌کردن همه" if active else "› فعال‌سازی همه",
                   "cch:act:toggle_all:g")],
-        [_cch_btn("‹ بازگشت", "clock")],
-        [_cch_btn("› بستن پنل", "cch:close")],
+        [_cch_btn("› بستن پنل", "cch:close"),
+         _cch_btn("‹ بازگشت", "clock")],
     ]}
 
 
@@ -9790,9 +10079,17 @@ async def _cch_page_text_inner(user_id, page, scope):
             return head + "\nهنوز کانالی ثبت نشده است.\n\nداخل کانال خودتان «ساعت کانال کنار اسم» یا «ساعت کانال فقط ساعت» را بنویسید."
         lines = []
         page_no = int(scope or 0)
+        pages = max(1, (len(channels) + 5) // 6)
+        page_no = max(0, min(page_no, pages - 1))
+        lines.append(
+            f"صفحه : {page_no + 1} از {pages}")
+        lines.append(f"تعداد کانال : {len(channels)}")
+        lines.append(
+            f"نمایش این صفحه : {page_no * 6 + 1} تا "
+            f"{min(len(channels), page_no * 6 + 6)} از {len(channels)}")
         for idx, item in enumerate(
-                channels[page_no * 10:page_no * 10 + 10],
-                page_no * 10):
+                channels[page_no * 6:page_no * 6 + 6],
+                page_no * 6):
             mode = "فقط ساعت" if item.get("mode") == CHANNEL_CLOCK_ONLY \
                 else "کنار اسم کانال"
             lines.append(
@@ -9945,16 +10242,19 @@ def cch_page_markup(page, scope, config):
     rows = []
     if page == "list":
         page_no = int(scope or 0)
-        start = page_no * 10
-        for idx, item in enumerate(channels[start:start + 10], start):
-            rows.append([_cch_btn(
-                f"› {_cch_channel_label(item, channels)[:32]}",
-                f"cch:chan:{idx}")])
+        pages = max(1, (len(channels) + 5) // 6)
+        page_no = max(0, min(page_no, pages - 1))
+        start = page_no * 6
+        rows.extend(selection_keyboard_rows(
+            (f"› {_cch_channel_label(item, channels)[:32]}",
+             f"cch:chan:{idx}")
+            for idx, item in enumerate(
+                channels[start:start + 6], start)))
         nav = []
         if page_no > 0:
-            nav.append(_cch_btn("‹ قبلی", f"cch:page:list:{page_no - 1}"))
-        if start + 10 < len(channels):
-            nav.append(_cch_btn("بعدی ›", f"cch:page:list:{page_no + 1}"))
+            nav.append(_cch_btn("‹ صفحه قبل", f"cch:page:list:{page_no - 1}"))
+        if start + 6 < len(channels):
+            nav.append(_cch_btn("› صفحه بعد", f"cch:page:list:{page_no + 1}"))
         if nav:
             rows.append(nav)
         rows.append([_cch_btn("‹ بازگشت", "cch:home")])
@@ -10094,10 +10394,12 @@ def cch_page_markup(page, scope, config):
                           f"cch:act:prof_save:{s}")]]
         for i, profile in enumerate(section.get("profiles") or []):
             name = str(profile.get("name") or f"پروفایل {i + 1}")[:24]
-            rows.append([_cch_btn(f"› فعال‌سازی {name}",
-                                  f"cch:act:prof_apply:{s}:{i}")])
-            rows.append([_cch_btn(f"حذف {name}",
-                                  f"cch:act:prof_delete:{s}:{i}")])
+            rows.append([
+                _cch_btn(f"› فعال‌سازی {name}",
+                         f"cch:act:prof_apply:{s}:{i}"),
+                _cch_btn(f"حذف {name}",
+                         f"cch:act:prof_delete:{s}:{i}"),
+            ])
     elif page == "adv":
         rows = [
             [_cch_btn("ثبت گزارش : فعال" if section.get("logging", True)
@@ -11023,6 +11325,7 @@ async def _presence_v2_sync_relational(user_id: int, config: dict):
 
 async def presence_save_settings(user_id: int, config: dict):
     _presence_settings_cache.pop(int(user_id), None)
+    _active_loop_users_cache.pop("presence", None)
     invalidate_panel_cache(user_id)
     if db_pool is None:
         return
@@ -11520,7 +11823,8 @@ async def presence_loop():
     while True:
         try:
             if db_pool is not None:
-                rows = await db_pool.fetch(
+                users = await _active_loop_users(
+                    "presence",
                     """select p.customer_id
                        from salf1_presence_settings p
                        join salf1_bot_users u on u.telegram_user_id=p.customer_id
@@ -11532,10 +11836,17 @@ async def presence_loop():
                            or coalesce(r.online_state,'offline')='online'
                        )
                        and u.account_connected=true
-                       and (u.salf_enabled=true or coalesce(r.online_state,'offline')='online')"""
-                )
-                for row in rows:
-                    await presence_apply_now(int(row["customer_id"]))
+                       and (u.salf_enabled=true or coalesce(r.online_state,'offline')='online')""",
+                    ttl=3.0)
+                semaphore = asyncio.Semaphore(4)
+
+                async def _apply(user_id):
+                    async with semaphore:
+                        await presence_apply_now(user_id)
+
+                await asyncio.gather(
+                    *(_apply(user_id) for user_id in users),
+                    return_exceptions=True)
         except Exception as exc:
             print(f"Presence loop error: {type(exc).__name__}: {exc}")
         await asyncio.sleep(3)
@@ -11585,14 +11896,12 @@ async def presence_activity_page(user_id):
 
 async def presence_timezone_page(user_id):
     cfg = await presence_get_settings(user_id)
-    buttons = [
-        rich_button_row(*[
-            rich_button(tz, f"prs_tz_{tz.replace('/', '_')}", "success" if str(cfg.get("timezone")) == tz else "primary")
-            for tz in PRESENCE_V2_TZ
-        ]),
-        rich_button_row(rich_button("› ورود منطقه زمانی", "prs_tz_custom", "primary")),
-        rich_button_row(rich_button("‹ بازگشت", "prs_online", "primary")),
-    ]
+    buttons = selection_button_rows(
+        (tz, f"prs_tz_{tz.replace('/', '_')}",
+         "success" if str(cfg.get("timezone")) == tz else "primary")
+        for tz in PRESENCE_V2_TZ)
+    buttons.append(rich_button_row(rich_button("› ورود منطقه زمانی", "prs_tz_custom", "primary")))
+    buttons.append(rich_button_row(rich_button("‹ بازگشت", "prs_online", "primary")))
     return capability_page(
         "منطقه زمانی",
         "برنامه حضور با این منطقه زمانی اجرا می‌شود.",
@@ -11654,33 +11963,62 @@ async def presence_exceptions_page(user_id):
         extra=html.escape("\n".join(lines) if lines else "استثنایی ثبت نشده است."))
 
 
-async def presence_targets_page(user_id):
+async def presence_targets_page(user_id, page: int = 0):
     cfg = await presence_get_settings(user_id)
+    targets = cfg.get("targets") or []
+    page_size = 6
+    pages = max(1, (len(targets) + page_size - 1) // page_size)
+    page = max(0, min(int(page), pages - 1))
     blocks = []
     buttons = []
-    for i, t in enumerate((cfg.get("targets") or [])[:20]):
+    for i, t in enumerate(
+            targets[page * page_size:(page + 1) * page_size],
+            page * page_size):
         blocks.append(f"{i + 1}. {html.escape(str(t.get('title') or t.get('peer')))} {'روشن' if t.get('enabled', True) else 'خاموش'}")
         buttons.append(rich_button_row(
             rich_button("› روشن" if t.get("enabled", True) else "› خاموش", f"prs_destination_toggle_{i}", "success" if t.get("enabled", True) else "danger"),
             rich_button("› حذف", f"prs_destination_remove_{i}", "danger")))
+    nav = []
+    if page > 0:
+        nav.append(rich_button("‹ صفحه قبل", f"prs_destinations:{page - 1}", "primary"))
+    if page < pages - 1:
+        nav.append(rich_button("› صفحه بعد", f"prs_destinations:{page + 1}", "primary"))
+    if nav:
+        buttons.append(rich_button_row(*nav))
     buttons.extend([
-        rich_button_row(rich_button("› افزودن مقصد", "prs_destination_add", "primary")),
-        rich_button_row(rich_button("› بروزرسانی", "prs_destinations_refresh", "primary")),
+        rich_button_row(rich_button("› افزودن مقصد", "prs_destination_add", "primary"),
+                        rich_button("› بروزرسانی", "prs_destinations_refresh", "primary")),
         rich_button_row(rich_button("‹ بازگشت", "prs_activity", "primary")),
     ])
-    return capability_page(
+    if not blocks:
+        return capability_page(
+            "مقصدهای فعالیت",
+            "فعالیت داخل این گفتگوها نشان داده می‌شود و هر مقصد تنظیم جدا دارد.",
+            [("تعداد مقصد", 0)],
+            "مقصدی ثبت نشده است. افزودن مقصد را بزنید و گفتگوی مورد نظر را انتخاب کنید.",
+            buttons)
+    page_text = selection_page(
         "مقصدهای فعالیت",
-        "فعالیت داخل این گفتگوها نشان داده می‌شود.",
-        [("تعداد مقصد", len(cfg.get("targets") or []))],
-        "هر مقصد را جدا روشن یا خاموش کنید.",
-        buttons, extra="\n".join(blocks) if blocks else "مقصدی ثبت نشده است.")
+        "فعالیت داخل این گفتگوها نشان داده می‌شود و هر مقصد تنظیم جدا دارد.",
+        page, pages, len(targets), page_size, "تعداد مقصد",
+        "هر مقصد را جدا روشن یا خاموش کنید. برای دیدن مقصدهای دیگر صفحه بعد را بزنید.",
+        buttons)
+    return page_text.replace(
+        "[[RICH_DIVIDER]]",
+        "\n".join(blocks) + "\n\n[[RICH_DIVIDER]]", 1)
 
 
-async def presence_scenarios_page(user_id):
+async def presence_scenarios_page(user_id, page: int = 0):
     cfg = await presence_get_settings(user_id)
+    scenarios = cfg.get("scenarios") or []
+    page_size = 6
+    pages = max(1, (len(scenarios) + page_size - 1) // page_size)
+    page = max(0, min(int(page), pages - 1))
     blocks = []
     buttons = []
-    for i, sc in enumerate((cfg.get("scenarios") or [])[:15]):
+    for i, sc in enumerate(
+            scenarios[page * page_size:(page + 1) * page_size],
+            page * page_size):
         sid = str(sc.get("id") or "")
         active = sid == str(cfg.get("active_scenario") or "")
         blocks.append(f"{i + 1}. {html.escape(str(sc.get('name') or 'سناریو'))} {'فعال' if active else 'آماده'}")
@@ -11688,41 +12026,81 @@ async def presence_scenarios_page(user_id):
         if sid.startswith("custom_"):
             row.append(rich_button("› حذف", f"prs_scenario_delete_{i}", "danger"))
         buttons.append(rich_button_row(*row))
+    nav = []
+    if page > 0:
+        nav.append(rich_button("‹ صفحه قبل", f"prs_scenarios:{page - 1}", "primary"))
+    if page < pages - 1:
+        nav.append(rich_button("› صفحه بعد", f"prs_scenarios:{page + 1}", "primary"))
+    if nav:
+        buttons.append(rich_button_row(*nav))
     buttons.extend([
-        rich_button_row(rich_button("› ساخت سناریو", "prs_scenario_new", "primary")),
-        rich_button_row(rich_button("› بروزرسانی", "prs_scenarios_refresh", "primary")),
+        rich_button_row(rich_button("› ساخت سناریو", "prs_scenario_new", "primary"),
+                        rich_button("› بروزرسانی", "prs_scenarios_refresh", "primary")),
         rich_button_row(rich_button("‹ بازگشت", "prs_activity", "primary")),
     ])
-    return capability_page(
+    if not blocks:
+        return capability_page(
+            "سناریوهای حضور",
+            "ترتیب فعالیت داخل چت را از این فهرست انتخاب کنید.",
+            [("تعداد سناریو", 0)],
+            "سناریویی ثبت نشده است. ساخت سناریو را بزنید تا ترتیب دلخواه را بسازید.",
+            buttons)
+    page_text = selection_page(
         "سناریوهای حضور",
-        "ترتیب فعالیت داخل چت را انتخاب کنید.",
-        [("تعداد سناریو", len(cfg.get("scenarios") or []))],
-        "حالت پویا فعالیت قبلی را پشت سر هم تکرار نمی‌کند.",
-        buttons, extra="\n".join(blocks) if blocks else "سناریویی ثبت نشده است.")
+        "ترتیب فعالیت داخل چت را از این فهرست انتخاب کنید.",
+        page, pages, len(scenarios), page_size, "تعداد سناریو",
+        "حالت پویا فعالیت قبلی را پشت سر هم تکرار نمی‌کند. برای دیدن سناریوهای دیگر صفحه بعد را بزنید.",
+        buttons)
+    return page_text.replace(
+        "[[RICH_DIVIDER]]",
+        "\n".join(blocks) + "\n\n[[RICH_DIVIDER]]", 1)
 
 
-async def presence_profiles_page(user_id):
+async def presence_profiles_page(user_id, page: int = 0):
     cfg = await presence_get_settings(user_id)
+    profiles = cfg.get("profiles") or []
+    page_size = 6
+    pages = max(1, (len(profiles) + page_size - 1) // page_size)
+    page = max(0, min(int(page), pages - 1))
     blocks = []
     buttons = []
-    for i, pr in enumerate((cfg.get("profiles") or [])[:12]):
+    for i, pr in enumerate(
+            profiles[page * page_size:(page + 1) * page_size],
+            page * page_size):
         active = str(pr.get("id")) == str(cfg.get("active_profile") or "")
         blocks.append(f"{i + 1}. {html.escape(str(pr.get('name') or 'پروفایل'))} {'فعال' if active else 'ذخیره‌شده'}")
         buttons.append(rich_button_row(
             rich_button("› فعال‌سازی", f"prs_profile_apply_{i}", "success" if active else "primary"),
             rich_button("› حذف", f"prs_profile_delete_{i}", "danger")))
+    nav = []
+    if page > 0:
+        nav.append(rich_button("‹ صفحه قبل", f"prs_profiles:{page - 1}", "primary"))
+    if page < pages - 1:
+        nav.append(rich_button("› صفحه بعد", f"prs_profiles:{page + 1}", "primary"))
+    if nav:
+        buttons.append(rich_button_row(*nav))
     buttons.extend([
-        rich_button_row(rich_button("› ذخیره وضعیت فعلی", "prs_profile_save", "primary")),
+        rich_button_row(rich_button("› ذخیره وضعیت فعلی", "prs_profile_save", "primary"),
+                        rich_button("› بروزرسانی", "prs_profiles_refresh", "primary")),
         rich_button_row(rich_button("› پاک‌سازی", "prs_profile_clear", "danger")),
-        rich_button_row(rich_button("› بروزرسانی", "prs_profiles_refresh", "primary")),
         rich_button_row(rich_button("‹ بازگشت", "presence", "primary")),
     ])
-    return capability_page(
+    if not blocks:
+        return capability_page(
+            "پروفایل‌های حضور",
+            "تنظیمات حضور را ذخیره و دوباره اجرا کنید.",
+            [("تعداد پروفایل", 0)],
+            "پروفایلی ذخیره نشده است. ذخیره وضعیت فعلی را بزنید تا تنظیم امروز نگه داشته شود.",
+            buttons)
+    page_text = selection_page(
         "پروفایل‌های حضور",
         "تنظیمات حضور را ذخیره و دوباره اجرا کنید.",
-        [("تعداد پروفایل", len(cfg.get("profiles") or []))],
-        "پروفایل وضعیت آنلاین و فعالیت و برنامه و مقصدها را نگه می‌دارد.",
-        buttons, extra="\n".join(blocks) if blocks else "پروفایلی ذخیره نشده است.")
+        page, pages, len(profiles), page_size, "تعداد پروفایل",
+        "پروفایل وضعیت آنلاین و فعالیت و برنامه و مقصدها را نگه می‌دارد. برای دیدن پروفایل‌های دیگر صفحه بعد را بزنید.",
+        buttons)
+    return page_text.replace(
+        "[[RICH_DIVIDER]]",
+        "\n".join(blocks) + "\n\n[[RICH_DIVIDER]]", 1)
 
 
 async def presence_advanced_page(user_id):
@@ -12256,7 +12634,7 @@ def salf_settings_markup():
 
 
 
-async def auto_reply_groups_view(user_id: int):
+async def auto_reply_groups_view(user_id: int, page: int = 0):
     client = clients.get(str(user_id))
     back = [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))]
     if client is None or not client.is_connected():
@@ -12271,30 +12649,46 @@ async def auto_reply_groups_view(user_id: int):
             groups.append((int(dialog.id), str(getattr(dialog, "name", "") or dialog.id).strip()[:48]))
     except Exception as exc:
         print(f"Auto-reply group listing failed for {customer_key(str(user_id))}: {type(exc).__name__}")
-        return capability_page("انتخاب گروه", "گروه پاسخ خودکار را انتخاب کنید.",
-            [("فهرست گروه‌ها", "در دسترس نیست")],
-            "اتصال حساب را بررسی کنید و دوباره تلاش کنید.",
+        return capability_page("انتخاب گروه", "گروه پاسخ خودکار را از فهرست گروه‌های حساب انتخاب کنید.",
+            [("فهرست گروه‌ها", "در دسترس نیست"), ("تنظیمات هر گروه", "جدا ذخیره می‌شود")],
+            "اتصال حساب را بررسی کنید و دوباره تلاش کنید. تنظیمات قبلی گروه‌ها پاک نشده است.",
             [rich_button_row(rich_button("› تلاش دوباره", "ar_groups", "success"),
                              rich_button("‹ بازگشت", "self_features", "primary"))])
     if not groups:
-        return capability_page("انتخاب گروه", "گروه پاسخ خودکار را انتخاب کنید.",
-            [("تعداد گروه", 0)], "گروهی در گفتگوهای حساب پیدا نشد.",
+        return capability_page("انتخاب گروه", "گروه پاسخ خودکار را از فهرست گروه‌های حساب انتخاب کنید.",
+            [("تعداد گروه", 0), ("تنظیمات هر گروه", "جدا ذخیره می‌شود")], "گروهی در گفتگوهای حساب پیدا نشد. بعد از عضو شدن در گروه تازه‌سازی را بزنید.",
             [rich_button_row(rich_button("› تازه‌سازی", "ar_groups", "success"),
                              rich_button("‹ بازگشت", "self_features", "primary"))])
-    rows = [rich_button_row(rich_button("› " + title, f"ar_group:{group_id}"))
-            for group_id, title in groups[:20]]
+    shown, start, pages, page = selection_page_slice(
+        [("› " + title, f"ar_group:{group_id}")
+         for group_id, title in groups], page)
+    rows = selection_button_rows(shown)
+    navigation = []
+    if page > 0:
+        navigation.append(rich_button("‹ صفحه قبل", f"ar_groups:{page - 1}", "primary"))
+    if page < pages - 1:
+        navigation.append(rich_button("› صفحه بعد", f"ar_groups:{page + 1}", "primary"))
+    if navigation:
+        rows.append(rich_button_row(*navigation))
     rows.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
-    return capability_page("انتخاب گروه", "قانون‌های پاسخ هر گروه جدا تنظیم می‌شود.",
-        [("تعداد گروه", len(groups))], "گروه مورد نظر را انتخاب کنید.", rows)
+    return selection_page(
+        "انتخاب گروه",
+        "قانون‌های پاسخ هر گروه جدا تنظیم می‌شود و تغییر یک گروه روی گروه‌های دیگر اثر ندارد.",
+        page, pages, len(groups), len(shown), "تعداد گروه",
+        "گروه مورد نظر را از دکمه‌های زیر انتخاب کنید. برای دیدن گروه‌های دیگر صفحه بعد را بزنید.",
+        rows, start_index=start)
 
 
 async def auto_reply_group_view(user_id: int, chat_id: int, note: str = ""):
     client = clients.get(str(user_id))
-    title = str(chat_id)
-    if client is not None and client.is_connected():
+    title = cached_group_title(user_id, chat_id) or str(chat_id)
+    if title == str(chat_id) and client is not None and client.is_connected():
         try:
-            entity = await client.get_entity(int(chat_id))
-            title = str(getattr(entity, "title", None) or getattr(entity, "username", None) or title)[:64]
+            entity = await asyncio.wait_for(
+                client.get_entity(int(chat_id)), timeout=4)
+            title = remember_group_title(user_id, chat_id, str(
+                getattr(entity, "title", None)
+                or getattr(entity, "username", None) or title)[:64])
         except Exception:
             pass
     rules = await list_auto_reply_rules(db_pool, int(user_id), int(chat_id)) if db_pool is not None else []
@@ -12342,19 +12736,63 @@ def member_automation_is_group(entity) -> bool:
     )
 
 
-async def member_automation_resolve_group(user_id: int, chat_id: int):
+async def member_automation_resolve_group(user_id: int, chat_id: int,
+                                          require_entity: bool = False):
     client = clients.get(str(user_id))
     if client is None or not client.is_connected():
         raise RuntimeError("ابتدا حساب تلگرام را متصل کنید.")
-    entity = await client.get_entity(int(chat_id))
+    cached_title = cached_group_title(user_id, chat_id)
+    if cached_title and not require_entity:
+        # The group was just listed from the account dialogs. Opening
+        # its page must not wait for another Telegram entity lookup.
+        return client, None, cached_title
+    try:
+        entity = await asyncio.wait_for(
+            client.get_entity(int(chat_id)), timeout=4)
+    except Exception:
+        if cached_title and not require_entity:
+            return client, None, cached_title
+        raise
     if not member_automation_is_group(entity):
         raise ValueError("این مقصد یک گروه خصوصی یا عمومی معتبر نیست.")
-    title = str(
+    title = remember_group_title(user_id, chat_id, str(
         getattr(entity, "title", None)
         or getattr(entity, "username", None)
         or chat_id
-    ).strip()[:100]
+    ).strip()[:100])
     return client, entity, title
+
+
+def invalidate_group_settings_cache(user_id: int, chat_id: int):
+    key = (int(user_id), int(chat_id))
+    _member_settings_cache.pop(key, None)
+    _pinned_settings_cache.pop(key, None)
+
+
+async def cached_member_settings(user_id: int, chat_id: int):
+    key = (int(user_id), int(chat_id))
+    entry = _member_settings_cache.get(key)
+    if entry and time.monotonic() - entry[0] < 30.0:
+        return dict(entry[1])
+    settings = await get_member_automation_settings(db_pool, user_id, chat_id)
+    if len(_member_settings_cache) > 1024:
+        _member_settings_cache.clear()
+    _member_settings_cache[key] = (time.monotonic(), dict(settings))
+    if settings.get("chat_title"):
+        remember_group_title(user_id, chat_id, settings["chat_title"])
+    return settings
+
+
+async def cached_pinned_settings(user_id: int, chat_id: int):
+    key = (int(user_id), int(chat_id))
+    entry = _pinned_settings_cache.get(key)
+    if entry and time.monotonic() - entry[0] < 30.0:
+        return dict(entry[1])
+    settings = await get_pinned_tag_settings(db_pool, user_id, chat_id)
+    if len(_pinned_settings_cache) > 1024:
+        _pinned_settings_cache.clear()
+    _pinned_settings_cache[key] = (time.monotonic(), dict(settings))
+    return settings
 
 
 
@@ -12367,7 +12805,7 @@ async def member_automation_groups_view(user_id: int, page: int = 0):
             "برای انتخاب گروه اول حساب تلگرام را متصل کنید.", back)
     groups = []
     try:
-        async for dialog in client.iter_dialogs():
+        for dialog in await cached_dialogs(user_id, client, 300):
             entity = getattr(dialog, "entity", None)
             if not (getattr(dialog, "is_group", False) or getattr(entity, "megagroup", False)
                     or getattr(entity, "gigagroup", False)):
@@ -12377,22 +12815,21 @@ async def member_automation_groups_view(user_id: int, page: int = 0):
             groups.append((int(dialog.id), str(getattr(dialog, "name", "") or dialog.id).strip()[:52]))
     except Exception as exc:
         print(f"Member automation group listing failed for {customer_key(str(user_id))}: {type(exc).__name__}")
-        return capability_page("انتخاب گروه", "گروه خوشامدگویی را انتخاب کنید.",
-            [("فهرست گروه‌ها", "در دسترس نیست")],
-            "اتصال حساب را بررسی کنید و دوباره تلاش کنید.",
+        return capability_page("انتخاب گروه", "گروه خوشامدگویی را از فهرست گروه‌های حساب انتخاب کنید.",
+            [("فهرست گروه‌ها", "در دسترس نیست"), ("تنظیمات هر گروه", "جدا ذخیره می‌شود")],
+            "اتصال حساب را بررسی کنید و دوباره تلاش کنید. تنظیمات قبلی گروه‌ها پاک نشده است.",
             [rich_button_row(rich_button("› تلاش دوباره", "ma_groups:0", "success"),
                              rich_button("‹ بازگشت", "self_features", "primary"))])
     if not groups:
-        return capability_page("انتخاب گروه", "گروه خوشامدگویی را انتخاب کنید.",
-            [("تعداد گروه", 0)], "گروهی در گفتگوهای حساب پیدا نشد.",
+        return capability_page("انتخاب گروه", "گروه خوشامدگویی را از فهرست گروه‌های حساب انتخاب کنید.",
+            [("تعداد گروه", 0), ("تنظیمات هر گروه", "جدا ذخیره می‌شود")], "گروهی در گفتگوهای حساب پیدا نشد. بعد از عضو شدن در گروه تازه‌سازی را بزنید.",
             [rich_button_row(rich_button("› تازه‌سازی", "ma_groups:0", "success"),
                              rich_button("‹ بازگشت", "self_features", "primary"))])
-    page_size = 8
-    max_page = max(0, (len(groups) - 1) // page_size)
-    page = max(0, min(int(page), max_page))
-    start = page * page_size
-    buttons = [rich_button_row(rich_button("› " + title, f"ma_group:{group_id}"))
-               for group_id, title in groups[start:start + page_size]]
+    shown, start, pages, page = selection_page_slice(
+        [("› " + title, f"ma_group:{group_id}")
+         for group_id, title in groups], page)
+    max_page = pages - 1
+    buttons = selection_button_rows(shown)
     navigation = []
     if page > 0:
         navigation.append(rich_button("‹ صفحه قبل", f"ma_groups:{page - 1}", "primary"))
@@ -12401,27 +12838,40 @@ async def member_automation_groups_view(user_id: int, page: int = 0):
     if navigation:
         buttons.append(rich_button_row(*navigation))
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "self_features", "primary")))
-    return capability_page("انتخاب گروه", "تنظیمات هر گروه جدا ذخیره می‌شود.",
-        [("صفحه", f"{page + 1} از {max_page + 1}"), ("تعداد گروه", len(groups))],
-        "گروه مورد نظر را انتخاب کنید.", buttons)
+    return selection_page(
+        "انتخاب گروه",
+        "تنظیمات خوشامدگویی هر گروه جدا ذخیره می‌شود و تغییر یک گروه روی گروه‌های دیگر اثر ندارد.",
+        page, pages, len(groups), len(shown), "تعداد گروه",
+        "گروه مورد نظر را از دکمه‌های زیر انتخاب کنید. برای دیدن گروه‌های دیگر صفحه بعد را بزنید.",
+        buttons, start_index=start)
 
 
 async def member_automation_group_view(user_id: int, chat_id: int, note: str = ""):
     try:
-        _client, _entity, title = await member_automation_resolve_group(user_id, chat_id)
-        settings = await get_member_automation_settings(db_pool, user_id, chat_id)
+        client = clients.get(str(user_id))
+        if client is None or not client.is_connected():
+            raise RuntimeError("ابتدا حساب تلگرام را متصل کنید.")
+        settings, pinned_settings = await asyncio.gather(
+            cached_member_settings(user_id, chat_id),
+            cached_pinned_settings(user_id, chat_id),
+            return_exceptions=True,
+        )
+        if isinstance(settings, Exception):
+            raise settings
+        if isinstance(pinned_settings, Exception):
+            pinned_settings = {}
+        title = (cached_group_title(user_id, chat_id)
+                 or str(settings.get("chat_title") or "").strip()
+                 or str(chat_id))
+        remember_group_title(user_id, chat_id, title)
     except Exception as exc:
-        return capability_page("خوشامدگویی گروه", "به عضو تازه گروه خوشامد می‌گوید.",
-            [("وضعیت", "در دسترس نیست")], html.escape(str(exc)),
+        return capability_page("خوشامدگویی گروه", "به عضو تازه این گروه خوشامد می‌گوید و یادآوری پیام پین‌شده را برای عضو تازه می‌فرستد.",
+            [("وضعیت", "در دسترس نیست"), ("تنظیمات گروه", "پاک نشده است")], html.escape(str(exc)),
             [rich_button_row(rich_button("‹ بازگشت به گروه‌ها", "ma_groups:0", "primary"),
                              rich_button("‹ بازگشت", "self_features", "primary"))])
     enabled = bool(settings.get("enabled"))
     welcome_enabled = bool(settings.get("welcome_enabled"))
     pin_enabled = bool(settings.get("pin_enabled"))
-    try:
-        pinned_settings = await get_pinned_tag_settings(db_pool, user_id, chat_id)
-    except Exception:
-        pinned_settings = {}
     pinned_ready = pinned_tag_is_configured(pinned_settings)
     guide = ("متن خوشامدگویی و یادآوری پیام پین‌شده را اینجا تنظیم کنید. "
              "تغییرها فقط برای همین گروه ذخیره می‌شود و روی گروه‌های دیگر اثر ندارد.")
@@ -12515,7 +12965,7 @@ def _pinned_tag_time_text(value) -> str:
 async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
     try:
         _client, _entity, title = await member_automation_resolve_group(user_id, chat_id)
-        settings = await get_pinned_tag_settings(db_pool, user_id, chat_id)
+        settings = await cached_pinned_settings(user_id, chat_id)
         pending = await pinned_tag_pending_counts(
             db_pool, user_id, chat_id, int(settings.get("target_message_id") or 0))
     except Exception as exc:
@@ -12942,7 +13392,7 @@ async def pinned_tag_loop():
             print(f"Pinned tag loop error: {type(exc).__name__}",
                   flush=True)
         try:
-            await asyncio.wait_for(_pinned_tag_wakeup.wait(), timeout=5)
+            await asyncio.wait_for(_pinned_tag_wakeup.wait(), timeout=15)
         except asyncio.TimeoutError:
             pass
         _pinned_tag_wakeup.clear()
@@ -13675,20 +14125,26 @@ async def call_presence_page(user_id: int, note: str = ""):
     buttons = []
     if not records:
         extra_lines.append("هنوز مقصدی انتخاب نشده است.")
-    for record in records:
+    all_stats = await asyncio.gather(*(
+        call_presence_controller.get_stats(user_id, int(r["chat_id"]))
+        for r in records), return_exceptions=True)
+    stop_items = []
+    for record, stats in zip(records, all_stats):
+        if isinstance(stats, Exception):
+            stats = {}
         cid = int(record["chat_id"])
         title = html.escape(str(record.get("chat_title") or cid))
         status = html.escape(CallPresenceController.status_label(record.get("status")))
-        stats = await call_presence_controller.get_stats(user_id, cid)
         total = int(stats.get("total_seconds", 0) or 0) + int(stats.get("current_seconds", 0) or 0)
         extra_lines.extend([title, f"وضعیت {status}",
                             f"زمان حضور {html.escape(format_duration(total))}", ""])
         if record.get("last_error"):
             extra_lines.append("خطا " + html.escape(str(record["last_error"])[:80]))
         if record.get("enabled"):
-            buttons.append(rich_button_row(rich_button(
+            stop_items.append((
                 f"› توقف {str(record.get('chat_title') or cid)[:24]}",
-                f"call_stop:{cid}", "danger")))
+                f"call_stop:{cid}", "danger"))
+    buttons.extend(selection_button_rows(stop_items))
     guide = "میکروفون و دوربین خاموش می‌ماند. هر مقصد وضعیت و آمار جدا دارد."
     if note:
         guide += " " + html.escape(note)
@@ -13791,22 +14247,21 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
                            f"{kind} {str(getattr(dialog, 'name', '') or dialog.id).strip()[:52]}"))
     except Exception as exc:
         print(f"Call presence group listing failed for {customer_key(str(user_id))}: {type(exc).__name__}")
-        return capability_page("انتخاب مقصد تماس", "گروه یا کانال تماس صوتی را انتخاب کنید.",
-            [("فهرست مقصدها", "در دسترس نیست")],
-            "اتصال حساب را بررسی کنید و دوباره تلاش کنید.",
+        return capability_page("انتخاب مقصد تماس", "گروه یا کانال تماس صوتی را از فهرست گفتگوهای حساب انتخاب کنید.",
+            [("فهرست مقصدها", "در دسترس نیست"), ("حضور در تماس", "فقط در مقصد انتخاب شده")],
+            "اتصال حساب را بررسی کنید و دوباره تلاش کنید. مقصد قبلی پاک نشده است.",
             [rich_button_row(rich_button("› تلاش دوباره", "call_groups:0"),
                              rich_button("‹ بازگشت", "call_presence", "primary"))])
     if not groups:
-        return capability_page("انتخاب مقصد تماس", "گروه یا کانال تماس صوتی را انتخاب کنید.",
-            [("تعداد مقصد", 0)], "گروه یا کانالی در گفتگوهای حساب پیدا نشد.",
+        return capability_page("انتخاب مقصد تماس", "گروه یا کانال تماس صوتی را از فهرست گفتگوهای حساب انتخاب کنید.",
+            [("تعداد مقصد", 0), ("حضور در تماس", "فقط در مقصد انتخاب شده")], "گروه یا کانالی در گفتگوهای حساب پیدا نشد. بعد از عضو شدن تازه‌سازی را بزنید.",
             [rich_button_row(rich_button("› تازه‌سازی", "call_groups:0"),
                              rich_button("‹ بازگشت", "call_presence", "primary"))])
-    page_size = 8
-    max_page = max(0, (len(groups) - 1) // page_size)
-    page = max(0, min(int(page), max_page))
-    start = page * page_size
-    buttons = [rich_button_row(rich_button("› " + title, f"call_select:{group_id}"))
-               for group_id, title in groups[start:start + page_size]]
+    shown, start, pages, page = selection_page_slice(
+        [("› " + title, f"call_select:{group_id}")
+         for group_id, title in groups], page)
+    max_page = pages - 1
+    buttons = selection_button_rows(shown)
     navigation = []
     if page > 0:
         navigation.append(rich_button("‹ صفحه قبل", f"call_groups:{page - 1}"))
@@ -13815,11 +14270,12 @@ async def call_presence_groups_page(user_id: int, page: int = 0):
     if navigation:
         buttons.append(rich_button_row(*navigation))
     buttons.append(rich_button_row(rich_button("‹ بازگشت", "call_presence", "primary")))
-    return capability_page(
-        "انتخاب مقصد تماس", "حساب هنگام تماس در این مقصد می‌ماند.",
-        [("صفحه", f"{page + 1} از {max_page + 1}"), ("تعداد مقصد", len(groups))],
-        "گروه یا کانال مورد نظر را انتخاب کنید. برای کانال خصوصی اول با همین حساب عضو شوید.",
-        buttons)
+    return selection_page(
+        "انتخاب مقصد تماس",
+        "حساب هنگام تماس صوتی در مقصد انتخاب شده می‌ماند و میکروفون آن خاموش است.",
+        page, pages, len(groups), len(shown), "تعداد مقصد",
+        "گروه یا کانال مورد نظر را از دکمه‌های زیر انتخاب کنید. برای کانال خصوصی اول با همین حساب عضو شوید.",
+        buttons, start_index=start)
 
 async def call_presence_start_background(user_id: int, chat_id: int, message_id: int):
     try:
@@ -14013,13 +14469,14 @@ def clock_page_markup(page: str, config: dict):
     rows = []
     if page == "destinations":
         rows = [
-            [{"text":"نام : فعال" if config.get("destination_name") else "نام : خاموش","callback_data":"clock_dest_name"}],
-            [{"text":"بیوگرافی : فعال" if config.get("destination_bio") else "بیوگرافی : خاموش","callback_data":"clock_dest_bio"}],
-            [{"text":"نام خانوادگی : فعال" if config.get("destination_last_name") else "نام خانوادگی : خاموش","callback_data":"clock_dest_last"}],
-            [{"text":"تصویر پروفایل : فعلاً غیرفعال","callback_data":"clock_profile_info"}],
+            [{"text":"نام : فعال" if config.get("destination_name") else "نام : خاموش","callback_data":"clock_dest_name"},
+             {"text":"بیوگرافی : فعال" if config.get("destination_bio") else "بیوگرافی : خاموش","callback_data":"clock_dest_bio"}],
+            [{"text":"نام خانوادگی : فعال" if config.get("destination_last_name") else "نام خانوادگی : خاموش","callback_data":"clock_dest_last"},
+             {"text":"تصویر پروفایل : فعلاً غیرفعال","callback_data":"clock_profile_info"}],
         ]
     elif page == "timezone":
-        rows = [[{"text":city,"callback_data":f"clock_tz_{tz}"}] for tz, city in CLOCK_TIMEZONE_PRESETS]
+        rows = selection_keyboard_rows(
+            (city, f"clock_tz_{tz}") for tz, city in CLOCK_TIMEZONE_PRESETS)
         rows.append([{"text":"› ورود منطقه زمانی","callback_data":"clock_tz_custom"}])
     elif page == "format":
         rows = [
@@ -14040,10 +14497,10 @@ def clock_page_markup(page: str, config: dict):
         ]
     elif page == "appearance":
         rows = [
-            [{"text":"شهر : فعال" if config.get("show_city") else "شهر : خاموش","callback_data":"clock_show_city"}],
-            [{"text":"منطقه زمانی : فعال" if config.get("show_timezone") else "منطقه زمانی : خاموش","callback_data":"clock_show_tz"}],
-            [{"text":"تاریخ : فعال" if config.get("show_date") else "تاریخ : خاموش","callback_data":"clock_show_date"}],
-            [{"text":"روز هفته : فعال" if config.get("show_day") else "روز هفته : خاموش","callback_data":"clock_show_day"}],
+            [{"text":"شهر : فعال" if config.get("show_city") else "شهر : خاموش","callback_data":"clock_show_city"},
+             {"text":"منطقه زمانی : فعال" if config.get("show_timezone") else "منطقه زمانی : خاموش","callback_data":"clock_show_tz"}],
+            [{"text":"تاریخ : فعال" if config.get("show_date") else "تاریخ : خاموش","callback_data":"clock_show_date"},
+             {"text":"روز هفته : فعال" if config.get("show_day") else "روز هفته : خاموش","callback_data":"clock_show_day"}],
             [{"text":"ثانیه : فعال" if config.get("show_seconds") else "ثانیه : خاموش","callback_data":"clock_show_seconds"}],
         ]
     elif page == "template":
@@ -14065,27 +14522,29 @@ def clock_page_markup(page: str, config: dict):
             [{"text":"فاصله ۱ ثانیه","callback_data":"clock_interval_1"},{"text":"فاصله ۵ ثانیه","callback_data":"clock_interval_5"}],
             [{"text":"فاصله ۱۰ ثانیه","callback_data":"clock_interval_10"},{"text":"فاصله ۳۰ ثانیه","callback_data":"clock_interval_30"}],
             [{"text":"فاصله ۶۰ ثانیه","callback_data":"clock_interval_60"}],
-            [{"text":"تشخیص تغییر","callback_data":"clock_engine_smart"}],
-            [{"text":"تلاش مجدد","callback_data":"clock_engine_retry"}],
-            [{"text":"صف بروزرسانی","callback_data":"clock_engine_queue"}],
-            [{"text":"محافظ محدودیت","callback_data":"clock_engine_rate"}],
+            [{"text":"تشخیص تغییر","callback_data":"clock_engine_smart"},
+             {"text":"تلاش مجدد","callback_data":"clock_engine_retry"}],
+            [{"text":"صف بروزرسانی","callback_data":"clock_engine_queue"},
+             {"text":"محافظ محدودیت","callback_data":"clock_engine_rate"}],
             [{"text":"› بروزرسانی فوری","callback_data":"clock_force_sync"}],
         ]
     elif page == "stats":
         rows = [[{"text":"پاک‌کردن آمار","callback_data":"clock_stats_reset"}]]
     elif page == "advanced":
         rows = [
-            [{"text":"ثبت گزارش","callback_data":"clock_adv_logging"}],
-            [{"text":"بررسی خطا","callback_data":"clock_adv_debug"}],
-            [{"text":"حافظه موقت","callback_data":"clock_adv_cache"}],
-            [{"text":"بازنشانی تنظیمات ساعت","callback_data":"clock_reset"}],
+            [{"text":"ثبت گزارش","callback_data":"clock_adv_logging"},
+             {"text":"بررسی خطا","callback_data":"clock_adv_debug"}],
+            [{"text":"حافظه موقت","callback_data":"clock_adv_cache"},
+             {"text":"بازنشانی تنظیمات ساعت","callback_data":"clock_reset"}],
         ]
     elif page == "profiles":
         rows = [[{"text":"› ذخیره تنظیم فعلی","callback_data":"clock_profile_save"}]]
         for idx, item in enumerate((config.get("profiles") or [])[:10]):
             name = str(item.get("name") or f"پروفایل {idx + 1:02d}")
-            rows.append([{"text":f"› فعال‌سازی {name}","callback_data":f"clock_profile_apply_{idx}"}])
-            rows.append([{"text":f"حذف {name}","callback_data":f"clock_profile_delete_{idx}"}])
+            rows.append([
+                {"text":f"› فعال‌سازی {name}","callback_data":f"clock_profile_apply_{idx}"},
+                {"text":f"حذف {name}","callback_data":f"clock_profile_delete_{idx}"},
+            ])
     elif page == "channel":
         return cch_main_markup(config)
     elif page == "preview":
@@ -14850,6 +15309,7 @@ async def process_bot_message(message: dict, edited: bool = False):
                 settings = await get_member_automation_settings(db_pool, user_id, target_group)
                 settings[field] = new_template
                 await save_member_automation_settings(db_pool, user_id, target_group, group_title, settings)
+                invalidate_group_settings_cache(user_id, target_group)
             except Exception as exc:
                 print(f"Member automation template save failed for {customer_key(str(user_id))}: {type(exc).__name__}: {exc}")
                 await bot_send(chat["id"], "ذخیره متن انجام نشد. متن را بررسی کنید و دوباره تلاش کنید.")
@@ -14871,7 +15331,7 @@ async def process_bot_message(message: dict, edited: bool = False):
                 if state == "member_auto_pin_tag_link":
                     client, entity, group_title = \
                         await member_automation_resolve_group(
-                            user_id, target_group)
+                            user_id, target_group, require_entity=True)
                     parsed = await pinned_tag_validate_target(
                         client, entity, target_group, text.strip())
                     settings["link"] = parsed["url"]
@@ -14902,6 +15362,7 @@ async def process_bot_message(message: dict, edited: bool = False):
                     note = "فاصله تگ ذخیره شد."
                 await save_pinned_tag_settings(
                     db_pool, user_id, target_group, group_title, settings)
+                invalidate_group_settings_cache(user_id, target_group)
             except Exception as exc:
                 # Keep the state so the owner can send a corrected value
                 # or write «لغو»; nothing was saved.
@@ -15278,13 +15739,23 @@ async def mini_manage_text(user_id: int):
 async def _prefetch_panel_pages(user_id: int):
     """Warm the short caches for the pages opened next from the panel."""
     try:
-        await asyncio.gather(
+        tasks = [
             salf_panel_text(user_id),
             salf_settings_text(user_id),
             self_features_text(user_id),
             mini_manage_text(user_id),
-            return_exceptions=True,
-        )
+        ]
+        client = clients.get(str(user_id))
+        if client is not None and client.is_connected():
+            # Group selection must never scan dialogs on the press.
+            tasks.append(cached_dialogs(user_id, client, 300))
+            if bot_username and _bot_entity_cache.get(id(client)) is None:
+                async def _warm_bot_entity():
+                    entity = await client.get_entity(
+                        "@" + panel_bot_username(bot_username))
+                    _bot_entity_cache[id(client)] = entity
+                tasks.append(_warm_bot_entity())
+        await asyncio.gather(*tasks, return_exceptions=True)
     except Exception:
         pass
 
@@ -15685,6 +16156,7 @@ async def process_callback(callback_query: dict, sequence=None,
             await save_member_automation_settings(
                 db_pool, user_id, target_group, group_title, settings
             )
+            invalidate_group_settings_cache(user_id, target_group)
             view = await member_automation_group_view(user_id, target_group, note)
         except Exception as exc:
             view = (
@@ -15827,7 +16299,8 @@ async def process_callback(callback_query: dict, sequence=None,
                       "ma_pin_tag_stop"}:
             try:
                 client, entity, group_title = \
-                    await member_automation_resolve_group(user_id, target_group)
+                    await member_automation_resolve_group(
+                        user_id, target_group, require_entity=True)
                 settings = await get_pinned_tag_settings(
                     db_pool, user_id, target_group)
                 if action == "ma_pin_tag_new":
@@ -15835,6 +16308,7 @@ async def process_callback(callback_query: dict, sequence=None,
                         settings.get("new_joiner_enabled"))
                     await save_pinned_tag_settings(
                         db_pool, user_id, target_group, group_title, settings)
+                    invalidate_group_settings_cache(user_id, target_group)
                     if settings["new_joiner_enabled"]:
                         # New joiners get the welcome AND the pinned tag:
                         # turning this on also enables this group's
@@ -15846,6 +16320,7 @@ async def process_callback(callback_query: dict, sequence=None,
                         await save_member_automation_settings(
                             db_pool, user_id, target_group, group_title,
                             member_settings)
+                        invalidate_group_settings_cache(user_id, target_group)
                     if settings["new_joiner_enabled"]:
                         note = (
                             "خوشامدگویی و تگ تازه‌واردها همیشه فعال شد."
@@ -15859,6 +16334,7 @@ async def process_callback(callback_query: dict, sequence=None,
                     settings["campaign_status"] = CAMPAIGN_STOPPED
                     await save_pinned_tag_settings(
                         db_pool, user_id, target_group, group_title, settings)
+                    invalidate_group_settings_cache(user_id, target_group)
                     await cancel_pending_campaign_tags(
                         db_pool, user_id, target_group,
                         int(settings.get("target_message_id") or 0))
@@ -15886,6 +16362,7 @@ async def process_callback(callback_query: dict, sequence=None,
                             or MIN_INTERVAL_SECONDS))
                     await save_pinned_tag_settings(
                         db_pool, user_id, target_group, group_title, settings)
+                    invalidate_group_settings_cache(user_id, target_group)
                     note = "تگ شروع شد. فقط عضو آنلاین یا فعال و با فاصله تنظیم‌شده تگ می‌شود."
                     _pinned_tag_wakeup.set()
                 view = await pinned_tag_view(user_id, target_group, note)
@@ -16098,8 +16575,13 @@ async def process_callback(callback_query: dict, sequence=None,
         await bot_edit(chat_id, message_id, tag_members_view())
         return
 
-    if data in {"auto_reply", "ar_groups"}:
-        await bot_edit(chat_id, message_id, await auto_reply_groups_view(user_id))
+    if data in {"auto_reply", "ar_groups"} or data.startswith("ar_groups:"):
+        try:
+            page = int(data.split(":", 1)[1]) if ":" in data else 0
+        except (ValueError, IndexError):
+            page = 0
+        await bot_edit(chat_id, message_id,
+                       await auto_reply_groups_view(user_id, page))
         return
 
     if data.startswith("ar_group:"):
@@ -16555,8 +17037,13 @@ async def process_callback(callback_query: dict, sequence=None,
         await bot_edit(chat_id,message_id,await presence_exceptions_page(user_id))
         return
 
-    if data == "prs_destinations":
-        await bot_edit(chat_id,message_id,await presence_targets_page(user_id))
+    if data == "prs_destinations" or data.startswith("prs_destinations:"):
+        try:
+            page = int(data.split(":", 1)[1]) if ":" in data else 0
+        except ValueError:
+            page = 0
+        await bot_edit(chat_id, message_id,
+                       await presence_targets_page(user_id, page))
         return
     if data == "prs_destinations_refresh":
         await bot_edit(chat_id,message_id,await presence_targets_page(user_id))
@@ -16589,8 +17076,13 @@ PV یا گروه را در پیام بعدی ارسال کنید.
         await bot_edit(chat_id,message_id,await presence_targets_page(user_id))
         return
 
-    if data == "prs_scenarios":
-        await bot_edit(chat_id,message_id,await presence_scenarios_page(user_id))
+    if data == "prs_scenarios" or data.startswith("prs_scenarios:"):
+        try:
+            page = int(data.split(":", 1)[1]) if ":" in data else 0
+        except ValueError:
+            page = 0
+        await bot_edit(chat_id, message_id,
+                       await presence_scenarios_page(user_id, page))
         return
     if data == "prs_scenarios_refresh":
         await bot_edit(chat_id,message_id,await presence_scenarios_page(user_id))
@@ -16626,8 +17118,13 @@ PV یا گروه را در پیام بعدی ارسال کنید.
 نام سناریو را در پیام بعدی ارسال کنید.""")
         return
 
-    if data == "prs_profiles":
-        await bot_edit(chat_id,message_id,await presence_profiles_page(user_id))
+    if data == "prs_profiles" or data.startswith("prs_profiles:"):
+        try:
+            page = int(data.split(":", 1)[1]) if ":" in data else 0
+        except ValueError:
+            page = 0
+        await bot_edit(chat_id, message_id,
+                       await presence_profiles_page(user_id, page))
         return
     if data == "prs_profiles_refresh":
         await bot_edit(chat_id,message_id,await presence_profiles_page(user_id))
@@ -17819,22 +18316,71 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
     )
 
 
-async def _run_callback_serialized(callback_query: dict, sequence):
-    """Run one panel press at a time for that exact panel message.
+_NAVIGATION_CALLBACKS = {
+    "panel", "panel_self", "panel_account", "panel_automation",
+    "panel_protection", "panel_tools", "panel_system", "panel_close",
+    "self_features", "home", "manage", "status", "referral", "shop",
+    "shop_buy", "shop_packages", "shop_balance", "balance_consumption",
+    "balance_transactions", "shop_history", "shop_discount",
+    "shop_support", "support", "channel", "channel_missing",
+    "download_media", "music_search", "video_note", "telegram_games",
+    "member_automation", "ma_groups", "call_presence", "call_refresh",
+    "par_main", "par_refresh", "par_cooldown", "par_exceptions",
+    "anim", "anim_mine", "anim_favs", "anim_recent", "anim_settings",
+    "tr_main", "tr_refresh", "tr_default", "delete_reply",
+    "tag_members", "auto_reply", "ar_groups", "self_status_center",
+    "presence", "prs_refresh", "prs_online", "prs_online_refresh",
+    "prs_activity", "prs_activity_refresh", "prs_timezone",
+    "prs_schedule", "prs_schedule_online", "prs_schedule_activity",
+    "prs_schedule_refresh_online", "prs_schedule_refresh_activity",
+    "prs_exceptions", "prs_exception_refresh", "prs_destinations",
+    "prs_destinations_refresh", "prs_scenarios",
+    "prs_scenarios_refresh", "prs_profiles", "prs_profiles_refresh",
+    "prs_advanced", "prs_advanced_refresh", "prs_stats",
+    "prs_stats_refresh", "clock", "clock_status", "clock_channel",
+    "clock_font", "clock_timezone", "clock_destinations",
+    "clock_format", "clock_appearance", "clock_template",
+    "clock_schedule", "clock_engine", "clock_preview", "clock_stats",
+    "clock_advanced", "clock_profiles", "clock_profile_info",
+    "account_status", "account_refresh", "account_details",
+    "account_presence", "account_salf", "account_health",
+    "account_check", "admin_balance", "admin_charge", "admin_close",
+    "feature_date", "feature_counter", "feature_activity",
+    "feature_auto_text",
+}
+_NAVIGATION_PREFIXES = (
+    "ma_groups:", "ma_group:", "ma_pin_tag:", "ma_pin_tag_confirm:",
+    "ar_groups:", "ar_group:", "call_groups:", "anim_cat:",
+    "anim_item:", "anim_custom:", "prs_destinations:",
+    "prs_scenarios:", "prs_profiles:", "cch:home", "cch:page:",
+    "cch:chan:", "cch:close", "music:page:", "package_", "payment_",
+    "panel_",
+)
 
-    The callback itself is already answered in the webhook, so this
-    lock only orders page edits. An older queued press is skipped
-    when a newer press on the same panel has already arrived, and
-    the newest press always edits last.
+
+def _callback_is_navigation(data: str) -> bool:
+    """Page-opening presses never wait behind a slow older press.
+
+    Only consequential actions (toggles, deletes, starts, stops,
+    state input) are serialized per panel. A navigation press runs
+    at once and the stale-edit guard stops an older slow page from
+    overwriting it. This is the fix for buttons looking disabled
+    for half a minute after one slow group page.
     """
+    return data in _NAVIGATION_CALLBACKS or data.startswith(
+        _NAVIGATION_PREFIXES)
+
+
+async def _run_callback_serialized(callback_query: dict, sequence):
+    """Latest press wins. Actions stay ordered, navigation is free."""
     key, number = sequence
-    lock = _callback_locks.setdefault(key, asyncio.Lock())
     started = time.monotonic()
     raw_data = str(callback_query.get("data") or "")
     bound = parse_bound_callback(raw_data)
-    safe_data = (bound[1] if bound else raw_data).split(":", 1)[0]
+    data = bound[1] if bound else raw_data
+    safe_data = data.split(":", 1)[0]
     try:
-        async with lock:
+        if _callback_is_navigation(data):
             if _callback_sequence.get(key, number) > number:
                 print(
                     f"callback_timing data={safe_data} stale=1 "
@@ -17844,6 +18390,15 @@ async def _run_callback_serialized(callback_query: dict, sequence):
                 return
             await process_callback(
                 callback_query, sequence=sequence, answered=True)
+        else:
+            if len(_callback_locks) > 2048:
+                for old_key in [k for k, lock in _callback_locks.items()
+                                if not lock.locked() and k != key]:
+                    _callback_locks.pop(old_key, None)
+            lock = _callback_locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                await process_callback(
+                    callback_query, sequence=sequence, answered=True)
         print(
             f"callback_timing data={safe_data} "
             f"ms={int((time.monotonic() - started) * 1000)}",
@@ -17944,16 +18499,23 @@ async def session_supervisor_loop():
         try:
             if db_pool is not None and SESSION_ENCRYPTION_KEY:
                 rows = await db_pool.fetch(
-                    "select telegram_user_id, ciphertext from salf1_telegram_sessions"
+                    "select telegram_user_id from salf1_telegram_sessions"
                 )
                 for row in rows:
                     customer_id = str(row["telegram_user_id"])
                     client = clients.get(customer_id)
                     if client is None:
                         try:
+                            ciphertext = await db_pool.fetchval(
+                                "select ciphertext from "
+                                "salf1_telegram_sessions "
+                                "where telegram_user_id=$1",
+                                int(customer_id))
+                            if not ciphertext:
+                                continue
                             client = client_for(
                                 customer_id,
-                                decrypt_session_string(customer_id, row["ciphertext"]),
+                                decrypt_session_string(customer_id, ciphertext),
                             )
                         except Exception as exc:
                             print(
@@ -18615,19 +19177,22 @@ async def bot_webhook(request: web.Request):
             bound = parse_bound_callback(
                 str(callback_query.get("data") or ""))
             if bound is not None and bound[0] != user_id:
-                await bot_answer_callback(
+                _spawn_callback_task(bot_answer_callback(
                     callback_id,
                     "این پنل برای صاحب سلف است.",
                     show_alert=True,
-                )
+                ))
             elif bound is None and callback_query.get("inline_message_id"):
-                await bot_answer_callback(
+                _spawn_callback_task(bot_answer_callback(
                     callback_id,
                     "پنل را دوباره با نوشتن پنل باز کنید.",
                     show_alert=True,
-                )
+                ))
             else:
-                await bot_answer_callback(callback_id)
+                # Answer and page work start together. The button
+                # never waits for the answer round trip, and the
+                # answer never waits for a slow page build.
+                _spawn_callback_task(bot_answer_callback(callback_id))
                 _spawn_callback_task(
                     _run_callback_serialized(callback_query, sequence))
         elif update.get("message"):
