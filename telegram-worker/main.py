@@ -17567,13 +17567,24 @@ async def main():
         limit=64, limit_per_host=32, ttl_dns_cache=300,
         keepalive_timeout=30, enable_cleanup_closed=True))
     try:
-        await init_loaded_sessions()
-        await repair_salf_activation_states()
+        # Webhook first. Panel callbacks must not wait for every
+        # Telegram session to load after a Railway wake or deploy.
         runner = web.AppRunner(build_app())
         await runner.setup()
         site = web.TCPSite(runner, HOST, PORT)
         await site.start()
-        print(f"Salf1 Telegram Worker listening on {HOST}:{PORT}")
+        print(f"Salf1 Telegram Worker listening on {HOST}:{PORT}", flush=True)
+
+        async def _warm_sessions_and_panel():
+            await init_loaded_sessions()
+            await repair_salf_activation_states()
+            for customer_id in list(clients):
+                try:
+                    await _prefetch_panel_pages(int(customer_id))
+                except Exception:
+                    pass
+            print("Salf1 sessions and panel caches warm.", flush=True)
+        _spawn_callback_task(_warm_sessions_and_panel())
 
         tasks = []
         if ROLE in {"bot", "all"}:
