@@ -8084,7 +8084,7 @@ def plain_panel_html(text: str) -> str:
 
 async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
                           reply_markup: dict | None = None,
-                          external_buttons: bool = True):
+                          external_buttons: bool = False):
     """Edit the inline panel message in place, buttons owner-bound."""
     markup = reply_markup if reply_markup is not None else (
         extract_rich_buttons(text) if external_buttons else None)
@@ -8119,7 +8119,7 @@ async def bot_edit_inline(inline_message_id: str, owner_id: int, text: str,
 async def bot_edit(chat_id: int, message_id: int, text: str,
                    reply_markup: dict | None = None,
                    owner_id: int | None = None,
-                   external_buttons: bool = True):
+                   external_buttons: bool = False):
     inline_context = _inline_panel_context.get()
     if inline_context and not message_id:
         inline_message_id, context_owner_id = inline_context
@@ -8187,10 +8187,13 @@ async def mini_main_text(user_id: int, user_first_name: str | None = None):
     return await salf_panel_text(user_id)
 
 async def mini_manage_text(user_id: int):
-    row, health = await asyncio.gather(
-        db_user_cached(str(user_id)),
-        account_health_snapshot(str(user_id), force=False),
-    )
+    row = await db_user_cached(str(user_id))
+    health = account_health_cache.get(str(user_id)) or {
+        "account_connected": bool(row and row["account_connected"]),
+        "username": row["username"] if row and "username" in row.keys() else None,
+    }
+    _spawn_callback_task(
+        account_health_snapshot(str(user_id), force=False))
     connected = bool(health.get("account_connected"))
     enabled = bool(row["salf_enabled"]) if row else False
     unlimited = bool(row and row["unlimited"]) or await is_owner_account(
@@ -11778,9 +11781,13 @@ async def salf_settings_text(user_id: int):
 
 
 def salf_settings_markup():
+    # Capabilities live inside the self settings page. The main panel
+    # never lists capability names.
     return {"inline_keyboard": [
         [custom_emoji_button("› قابلیت‌های سلف", "self_features", "self")],
-        [custom_emoji_button("‹ بازگشت", "panel", "self")],
+        [custom_emoji_button("› دعوت دوستان", "referral", "self")],
+        [custom_emoji_button("‹ بازگشت", "panel", "self"),
+         custom_emoji_button("› بستن پنل", "panel_close", "self")],
     ]}
 
 
@@ -13882,10 +13889,17 @@ async def clock_save_profile(user_id: int):
 
 
 async def salf_panel_text(user_id: int):
-    row, health = await asyncio.gather(
-        db_user_cached(str(user_id)),
-        account_health_snapshot(str(user_id), force=False),
-    )
+    row = await db_user_cached(str(user_id))
+    health = account_health_cache.get(str(user_id)) or {
+        "account_connected": bool(row and row["account_connected"]),
+        "bot_presence": "unknown",
+        "state": "checking",
+        "username": row["username"] if row and "username" in row.keys() else None,
+    }
+    # Refresh health behind the render. The panel never waits for a
+    # Telegram probe to open.
+    _spawn_callback_task(
+        account_health_snapshot(str(user_id), force=False))
     connected = bool(health.get("account_connected"))
     enabled = bool(row["salf_enabled"]) if row else False
     unlimited = bool(row and row["unlimited"]) or await is_owner_account(
@@ -16838,7 +16852,19 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         return
 
     if data == "manage":
-        await bot_edit(chat_id, message_id, await mini_manage_text(user_id), manage_menu_markup())
+        await bot_edit(
+            chat_id, message_id,
+            await mini_manage_text(user_id),
+            await user_manage_markup(user_id),
+        )
+        return
+
+    if data == "status":
+        await bot_edit(
+            chat_id, message_id,
+            await mini_manage_text(user_id),
+            await user_manage_markup(user_id),
+        )
         return
 
     if data == "login":

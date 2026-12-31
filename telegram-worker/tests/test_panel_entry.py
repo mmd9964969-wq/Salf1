@@ -52,10 +52,8 @@ class PanelEntryTest(unittest.TestCase):
         ]
         # Panel sections and main-menu entries on one screen.
         for expected in (
-            "panel_account", "panel_self", "self_features",
-            "download_media", "music_search", "clock",
-            "manage", "referral", "shop", "support", "channel",
-            "panel_close",
+            "panel_self", "panel_account", "manage", "support",
+            "shop", "channel", "panel_close",
         ):
             self.assertIn(expected, callbacks)
         # It is the main menu itself: no back/home loop button.
@@ -67,8 +65,8 @@ class PanelEntryTest(unittest.TestCase):
 
         markup = unified_panel_markup(factory)
         first = markup["inline_keyboard"][0][0]
-        self.assertEqual(first["callback_data"], "panel_account")
-        self.assertEqual(first["emoji"], "account")
+        self.assertEqual(first["callback_data"], "panel_self")
+        self.assertEqual(first["emoji"], "self")
 
 
     def test_inline_query_opens_panel(self):
@@ -99,7 +97,7 @@ class PanelEntryTest(unittest.TestCase):
         plain = unified_panel_markup()
         bind_markup(plain, 123)
         self.assertEqual(
-            plain["inline_keyboard"][0][0]["callback_data"], "panel_account"
+            plain["inline_keyboard"][0][0]["callback_data"], "panel_self"
         )
 
     def test_inline_result_plain_fallback_is_same_menu(self):

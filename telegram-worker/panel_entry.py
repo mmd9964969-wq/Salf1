@@ -67,17 +67,12 @@ def unified_panel_markup(button_factory=None) -> dict:
 
     return {
         "inline_keyboard": [
-            [btn("› حساب من", "panel_account", "account"),
-             btn("› تنظیمات سلف", "panel_self", "self")],
-            [btn("› قابلیت‌های سلف", "self_features", "automation"),
-             btn("› دانلود رسانه", "download_media", "tools")],
-            [btn("› جستجوی آهنگ", "music_search", "tools"),
-             btn("› ساعت پروفایل", "clock", "system")],
+            [btn("› تنظیمات سلف", "panel_self", "self"),
+             btn("› حساب من", "panel_account", "account")],
             [btn("› مدیریت سلف", "manage"),
-             btn("› دعوت دوستان", "referral")],
-            [btn("› خرید جم", "shop"),
              btn("› پشتیبانی", "support")],
-            [btn("› کانال فروهر سلف", "channel")],
+            [btn("› خرید جم", "shop"),
+             btn("› کانال فروهر سلف", "channel")],
             [btn("› بستن پنل", "panel_close")],
         ]
     }

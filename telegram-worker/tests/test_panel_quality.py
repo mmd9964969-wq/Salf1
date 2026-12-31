@@ -128,9 +128,10 @@ def test_main_menu_no_dead_buttons():
     labels = [
         b["text"] for row in markup["inline_keyboard"] for b in row
     ]
-    assert "› خرید جم" in labels
-    assert "› دعوت دوستان" in labels
-    assert "› کانال فروهر سلف" in labels
+    assert labels == [
+        "› تنظیمات سلف", "› حساب من", "› مدیریت سلف", "› پشتیبانی",
+        "› خرید جم", "› کانال فروهر سلف", "› بستن پنل",
+    ]
     assert not any("پرشین" in label for label in labels)
 
 
