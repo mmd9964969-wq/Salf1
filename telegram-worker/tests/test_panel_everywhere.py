@@ -155,8 +155,8 @@ def _run_owner_panel(event, *, inline_status="sent", direct_ok=True,
     calls = {"inline": [], "direct": [], "redirect_edit": []}
     client = _FakeClient()
 
-    async def fake_inline(cl, entity, username, owner_id=None, context=None):
-        calls["inline"].append((entity, owner_id, context))
+    async def fake_inline(cl, entity, username, owner_id=None, context=None, query="panel", result_prefix="panel"):
+        calls["inline"].append((entity, owner_id, context, query, result_prefix))
         return inline_status
 
     async def fake_bot_send(chat_id, text, markup=None, **kwargs):
@@ -295,7 +295,7 @@ def test_duplicate_claim_opens_one_panel():
 def _run_self_command(event, customer_id=str(OWNER), text="پنل"):
     opened = []
 
-    async def fake_panel(ev, cid, is_owner, claim_suffix=""):
+    async def fake_panel(ev, cid, is_owner, claim_suffix="", page="panel"):
         opened.append((cid, claim_suffix))
         return True
 

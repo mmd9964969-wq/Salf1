@@ -49,12 +49,14 @@ def unified_panel_markup(button_factory=None) -> dict:
              btn("› مدیریت سلف", "manage")],
             [btn("› خرید جم", "shop"),
              btn("› کانال فروهر سلف", "channel")],
-            [btn("› بستن پنل", "panel_close")],
+            [btn("› راهنما", "guide"),
+             btn("› بستن پنل", "panel_close")],
         ]
     }
 
 
 INLINE_PANEL_QUERY = "panel"
+INLINE_GUIDE_QUERY = "guide"
 INLINE_CALLBACK_PREFIX = "ip"
 
 _PANEL_COMMANDS = {"پنل", "panel", "/panel"}
@@ -202,6 +204,19 @@ def is_inline_panel_query(query: str | None) -> bool:
     return normalized in {"", "panel", "پنل"}
 
 
+def is_inline_guide_query(query: str | None) -> bool:
+    normalized = str(query or "").strip().lstrip("/").casefold()
+    return normalized in {"guide", "راهنما"}
+
+
+def is_guide_command_text(text: str | None) -> bool:
+    normalized = " ".join(str(text or "").replace("‌", "").split()).casefold()
+    normalized = normalized.rstrip(".!؟?。")
+    if normalized.startswith("/guide@"):
+        normalized = "/guide"
+    return normalized in {"راهنما", "guide", "/guide"}
+
+
 def bind_callback_data(data: str, owner_id: int) -> str:
     data = str(data or "")
     if parse_bound_callback(data) is not None:
@@ -305,7 +320,10 @@ def plain_html_text(source: str) -> str:
 
 
 def inline_panel_result(owner_id: int, rich_html: str, markup: dict,
-                        plain_html: str | None = None) -> dict:
+                        plain_html: str | None = None,
+                        result_id: str | None = None,
+                        title: str = "پنل سلف",
+                        description: str = "منوی اصلی سلف") -> dict:
     """The panel itself as an inline result of @FarvahrSelfBot."""
     if plain_html is not None:
         content = {
@@ -317,9 +335,9 @@ def inline_panel_result(owner_id: int, rich_html: str, markup: dict,
         content = {"rich_message": {"html": rich_html, "is_rtl": True}}
     return {
         "type": "article",
-        "id": f"panel-{int(owner_id)}",
-        "title": "پنل سلف",
-        "description": "منوی اصلی سلف",
+        "id": result_id or f"panel-{int(owner_id)}",
+        "title": title,
+        "description": description,
         "input_message_content": content,
         "reply_markup": bind_markup(markup, owner_id),
     }

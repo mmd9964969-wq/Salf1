@@ -50,12 +50,16 @@ from member_automation import (
     MEMBER_RECONCILE_WINDOW_SECONDS,
 )
 from call_presence import CallPresenceController, format_duration
+from customer_guide import GUIDE_CALLBACKS, guide_page, guide_section_page
 from panel_entry import (
+    INLINE_GUIDE_QUERY,
     INLINE_PANEL_QUERY,
     bind_markup,
     bind_rich_button_data,
     extract_rich_buttons,
     inline_panel_result,
+    is_guide_command_text,
+    is_inline_guide_query,
     is_inline_panel_query,
     is_panel_command_text,
     panel_bot_username,
@@ -415,6 +419,16 @@ def capability_page(title, intro, rows=(), guide="", buttons=(), extra=""):
         lines.extend([RICH_DIVIDER, "", f"<blockquote>{guide}</blockquote>", ""])
     lines.extend(str(button) for button in buttons or () if button)
     return "\n".join(lines).strip()
+
+
+def customer_guide_text():
+    return guide_page(capability_page, rich_button, rich_button_row)
+
+
+def customer_guide_section_text(callback):
+    return guide_section_page(
+        callback, capability_page, rich_button, rich_button_row,
+        support_username=CREATOR_USERNAME)
 
 
 def _selection_pairs(items):
@@ -1472,6 +1486,7 @@ async def ensure_bot_users_table():
             tron_balance BIGINT NOT NULL DEFAULT 0,
             account_connected BOOLEAN NOT NULL DEFAULT FALSE,
             salf_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            salf_user_disabled BOOLEAN NOT NULL DEFAULT FALSE,
             unlimited BOOLEAN NOT NULL DEFAULT FALSE,
             trial_expires_at TIMESTAMPTZ,
             bot_presence_state TEXT NOT NULL DEFAULT 'unknown',
@@ -1493,6 +1508,7 @@ async def ensure_bot_users_table():
           ADD COLUMN IF NOT EXISTS tron_balance BIGINT NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS account_connected BOOLEAN NOT NULL DEFAULT FALSE,
           ADD COLUMN IF NOT EXISTS salf_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+          ADD COLUMN IF NOT EXISTS salf_user_disabled BOOLEAN NOT NULL DEFAULT FALSE,
           ADD COLUMN IF NOT EXISTS unlimited BOOLEAN NOT NULL DEFAULT FALSE,
           ADD COLUMN IF NOT EXISTS trial_expires_at TIMESTAMPTZ,
           ADD COLUMN IF NOT EXISTS bot_presence_state TEXT NOT NULL DEFAULT 'unknown',
@@ -1768,7 +1784,7 @@ async def bot_presence_loop():
         await asyncio.sleep(45)
 
 
-async def set_salf_enabled(customer_id: str, enabled: bool):
+async def set_salf_enabled(customer_id: str, enabled: bool, *, user_choice: bool = False):
     # Owner is an unlimited service account. Balance controls can never turn
     # SALF off for the owner.
     try:
@@ -1785,11 +1801,16 @@ async def set_salf_enabled(customer_id: str, enabled: bool):
                     """
                     update salf1_bot_users
                     set salf_enabled = $2,
+                        salf_user_disabled = case
+                            when $3 then not $2
+                            else salf_user_disabled
+                        end,
                         updated_at = now()
                     where telegram_user_id = $1
                     """,
                     user_id,
                     enabled,
+                    user_choice,
                 )
         except (ValueError, asyncpg.PostgresError) as exc:
             print(f"State update error: {type(exc).__name__}: {exc}")
@@ -1801,6 +1822,91 @@ async def set_salf_enabled(customer_id: str, enabled: bool):
         except Exception as exc:
             print(f"Presence cleanup after SALF disable failed: {type(exc).__name__}")
 
+
+
+def activation_eligible(row, unlimited: bool = False) -> bool:
+    if unlimited or has_infinite_gems(row):
+        return True
+    if not row:
+        return False
+    trial = row["trial_expires_at"] if "trial_expires_at" in row.keys() else None
+    if trial is not None and trial > datetime.now(trial.tzinfo):
+        return True
+    return int(row["tron_balance"] or 0) > 0
+
+
+async def has_session_vault(customer_id: str) -> bool:
+    if db_pool is None:
+        return False
+    try:
+        return bool(await db_pool.fetchval(
+            "select exists(select 1 from salf1_telegram_sessions "
+            "where telegram_user_id=$1)", int(customer_id)))
+    except Exception:
+        return False
+
+
+async def reconcile_account_activation(customer_id: str, *, probe: bool = True) -> dict:
+    """Make DB/panel state follow a valid stored Telegram session.
+
+    A Telegram device-list entry alone is not usable: FarvahrSelf needs the
+    encrypted session in its vault. When that session exists and Telegram
+    authorizes it, connected/enabled are repaired immediately. A deliberate
+    user switch-off is preserved through salf_user_disabled.
+    """
+    row = await db_user(customer_id)
+    has_session = await has_session_vault(customer_id)
+    unlimited = bool(row and row["unlimited"]) or await is_owner_account(customer_id)
+    eligible = activation_eligible(row, unlimited)
+    if not has_session:
+        if row and row["account_connected"]:
+            await update_account_state(customer_id, False)
+        if row and row["salf_enabled"]:
+            await set_salf_enabled(customer_id, False)
+        enabled_cache[customer_id] = False
+        return {"connected": False, "authorized": False,
+                "has_session": False, "eligible": eligible,
+                "enabled": False, "unlimited": unlimited,
+                "state": "reauth_required"}
+    health = {}
+    if probe:
+        # Force a probe when stored flags disagree with the vault. This is
+        # the panel-open repair path; healthy accounts use the short cache.
+        force = bool(not row or not row["account_connected"]
+                     or customer_id not in clients)
+        try:
+            health = await asyncio.wait_for(
+                account_health_snapshot(customer_id, force=force), timeout=6.0)
+        except Exception as exc:
+            health = {"account_connected": bool(row and row["account_connected"]),
+                      "authorized": None, "state": "degraded",
+                      "error": type(exc).__name__}
+    connected = bool(health.get("account_connected")
+                     or (row and row["account_connected"] and not probe))
+    authorized = health.get("authorized")
+    if authorized is False:
+        return {"connected": False, "authorized": False,
+                "has_session": await has_session_vault(customer_id),
+                "eligible": eligible, "enabled": False,
+                "unlimited": unlimited, "state": health.get("state")}
+    row = await db_user(customer_id) or row
+    eligible = activation_eligible(row, unlimited)
+    user_disabled = bool(row and "salf_user_disabled" in row.keys()
+                         and row["salf_user_disabled"])
+    enabled = bool(connected and eligible and not user_disabled)
+    if connected and not bool(row and row["account_connected"]):
+        await update_account_state(customer_id, True)
+    if bool(row and row["salf_enabled"]) != enabled:
+        await set_salf_enabled(customer_id, enabled)
+    else:
+        enabled_cache[customer_id] = enabled
+    invalidate_panel_cache(customer_id)
+    _panel_row_cache.pop(str(customer_id), None)
+    return {"connected": connected, "authorized": authorized,
+            "has_session": True, "eligible": eligible,
+            "enabled": enabled, "unlimited": unlimited,
+            "user_disabled": user_disabled,
+            "state": health.get("state", "healthy" if connected else "degraded")}
 
 
 async def reset_customer_session(customer_id: str):
@@ -2134,6 +2240,9 @@ async def repair_salf_activation_states():
             updated_at = now()
         where account_connected = true
           and salf_enabled = false
+          and coalesce(salf_user_disabled,false) = false
+          and exists (select 1 from salf1_telegram_sessions s
+                      where s.telegram_user_id = salf1_bot_users.telegram_user_id)
           and lower(coalesce(username,'')) <> lower($1)
           and (
               (trial_expires_at is not null and trial_expires_at > now())
@@ -2984,6 +3093,7 @@ async def verify_customer_login(customer_id: str, code: str, password: str = "")
     await set_salf_enabled(
         str(me.id),
         bool(login_trial_active or login_balance > 0 or owner_unlimited(str(me.id), me.username)),
+        user_choice=True,
     )
     await check_bot_presence(str(me.id), force=True)
     # A fresh session must be accepted by the panel immediately: drop
@@ -3547,7 +3657,8 @@ PANEL_POLICY = {
 }
 
 PANEL_CALLBACKS = {
-    "panel",
+    "panel", "guide", "guide_start", "guide_panel", "guide_commands",
+    "guide_group", "guide_gems", "guide_reconnect",
     "auto_reply", "ar_groups",
     "par_main", "par_toggle", "par_set_text", "par_cooldown",
     "par_exceptions", "par_exception_add", "par_exception_remove",
@@ -3863,7 +3974,9 @@ def _forwarded_message_id(forwarded) -> int | None:
 
 async def send_inline_panel(client, entity, username: str | None,
                             owner_id: int | None = None,
-                            context: dict | None = None) -> str:
+                            context: dict | None = None,
+                            query: str = INLINE_PANEL_QUERY,
+                            result_prefix: str = "panel") -> str:
     """Open the panel menu in this chat as an inline result of the bot.
 
     The self account asks @FarvahrSelfBot for its panel inline result
@@ -3898,7 +4011,7 @@ async def send_inline_panel(client, entity, username: str | None,
         for attempt in range(3):
             try:
                 results = await client.inline_query(
-                    bot_entity, INLINE_PANEL_QUERY)
+                    bot_entity, query)
                 break
             except Exception as exc:
                 # Telegram gives the bot a short window to answer an
@@ -3920,7 +4033,7 @@ async def send_inline_panel(client, entity, username: str | None,
         result = results[0]
         if owner_id is not None:
             for candidate in results:
-                if str(getattr(getattr(candidate, "result", None), "id", "")) == f"panel-{int(owner_id)}":
+                if str(getattr(getattr(candidate, "result", None), "id", "")) == f"{result_prefix}-{int(owner_id)}":
                     result = candidate
                     break
         if addressed:
@@ -3993,7 +4106,7 @@ async def _delete_panel_command(client, entity, message_id, customer_id):
 
 
 async def send_owner_panel(event, customer_id: str, is_owner: bool,
-                           claim_suffix: str = ""):
+                           claim_suffix: str = "", page: str = "panel"):
     """
     Execute پنل in the exact Telegram location where the connected
     self-account issued it.
@@ -4015,7 +4128,7 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
     if destination_id is None:
         await command_audit(
             customer_id,
-            PANEL_COMMAND_NAME,
+            command_name,
             "ignored",
             reason="destination_missing",
             source="self",
@@ -4026,10 +4139,11 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
     destination_id = int(destination_id)
     message_id = int(message_id) if message_id else None
 
-    if not claim_command(PANEL_COMMAND_NAME, customer_id, destination_id, message_id, suffix=claim_suffix):
+    command_name = "راهنما" if page == "guide" else PANEL_COMMAND_NAME
+    if not claim_command(command_name, customer_id, destination_id, message_id, suffix=claim_suffix):
         await command_audit(
             customer_id,
-            PANEL_COMMAND_NAME,
+            command_name,
             "duplicate",
             reason="message_already_claimed",
             source="self",
@@ -4043,7 +4157,7 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
     if not await acquire_session_runtime_lock(customer_id):
         await command_audit(
             customer_id,
-            PANEL_COMMAND_NAME,
+            command_name,
             "error",
             reason="session_lock_busy",
             source="self",
@@ -4063,7 +4177,7 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
         except Exception as exc:
             await command_audit(
                 customer_id,
-                PANEL_COMMAND_NAME,
+                command_name,
                 "error",
                 reason=f"owner_lookup:{type(exc).__name__}",
                 source="self",
@@ -4109,6 +4223,8 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
             inline_status = await send_inline_panel(
                 client, entity, bot_username,
                 owner_id=owner_id, context=context,
+                query=INLINE_GUIDE_QUERY if page == "guide" else INLINE_PANEL_QUERY,
+                result_prefix="guide" if page == "guide" else "panel",
             )
         if inline_status == "sent":
             print(f"panel_timing delivery=inline_via_bot ms={int((time.monotonic()-started)*1000)}", flush=True)
@@ -4116,10 +4232,10 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
                 client, entity, message_id, customer_id))
             _spawn_callback_task(panel_session_upsert(
                 customer_id, destination_id, None,
-                source_message_id=message_id, section="main",
+                source_message_id=message_id, section=page,
                 delivery="inline_via_bot"))
             _spawn_callback_task(command_audit(
-                customer_id, PANEL_COMMAND_NAME, "executed", source="self",
+                customer_id, command_name, "executed", source="self",
                 scope="ANYWHERE", chat_id=destination_id, chat_type=chat_type,
                 message_id=message_id, delivery="inline_via_bot"))
             _spawn_callback_task(_prefetch_panel_pages(owner_id))
@@ -4129,7 +4245,7 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
             # second one beside it. Keep the command message too, so
             # nothing is lost if it truly never landed.
             _spawn_callback_task(command_audit(
-                customer_id, PANEL_COMMAND_NAME, "executed", source="self",
+                customer_id, command_name, "executed", source="self",
                 scope="ANYWHERE", chat_id=destination_id, chat_type=chat_type,
                 message_id=message_id, delivery="inline_ambiguous"))
             return True
@@ -4142,8 +4258,10 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
         # chats are served by the inline route above, with retries.
         if chat_type in {"group", "supergroup", "channel", "bot_private"} \
                 and BOT_TOKEN and http_session is not None:
-            panel_text = await salf_panel_text(owner_id)
-            panel_markup = salf_panel_markup()
+            panel_text = (customer_guide_text() if page == "guide"
+                          else await salf_panel_text(owner_id))
+            panel_markup = (extract_rich_buttons(panel_text)
+                            if page == "guide" else salf_panel_markup())
             try:
                 direct_result = await bot_send(
                     delivery_chat_id,
@@ -4163,9 +4281,9 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
                     _spawn_callback_task(panel_session_upsert(
                         customer_id, delivery_chat_id,
                         int(direct_message_id) if direct_message_id else None,
-                        section="main", delivery="bot_api_direct"))
+                        section=page, delivery="bot_api_direct"))
                     _spawn_callback_task(command_audit(
-                        customer_id, PANEL_COMMAND_NAME, "executed", source="self",
+                        customer_id, command_name, "executed", source="self",
                         scope="ANYWHERE", chat_id=destination_id,
                         chat_type=chat_type, message_id=message_id,
                         delivery="bot_api_direct"))
@@ -4192,7 +4310,7 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
             f"destination={destination_id} chat_type={chat_type}")
         await command_audit(
             customer_id,
-            PANEL_COMMAND_NAME,
+            command_name,
             "error",
             reason="panel_not_delivered",
             source="self",
@@ -6186,7 +6304,7 @@ async def handle_self_command(event, customer_id: str, text: str,
     # anonymous-admin post where Telegram reports the channel/group as
     # the sender. A forwarded «پنل», an inline-bot result, or a message
     # our own automation produced is not the owner writing the command.
-    if is_panel_command_text(text):
+    if is_panel_command_text(text) or is_guide_command_text(text):
         message = getattr(event, "message", None)
         if getattr(message, "fwd_from", None) is not None:
             return False
@@ -6208,8 +6326,9 @@ async def handle_self_command(event, customer_id: str, text: str,
         ):
             return False
         bot_states.pop(user_id, None)
-        await send_owner_panel(event, customer_id, True,
-                               claim_suffix=claim_suffix)
+        await send_owner_panel(
+            event, customer_id, True, claim_suffix=claim_suffix,
+            page="guide" if is_guide_command_text(text) else "panel")
         return True
 
     # Other self-account commands are intentionally slashless.
@@ -6649,8 +6768,9 @@ async def handle_self_command(event, customer_id: str, text: str,
         return True
 
     if normalized in {"سلف روشن", "self on", "روشن کردن سلف"}:
+        state = await reconcile_account_activation(customer_id)
         row = await db_user(customer_id)
-        if not row or not bool(row["account_connected"]):
+        if not row or not state.get("connected"):
             await self_respond(event, 
                 "اول حساب تلگرام را از مدیریت سلف متصل کنید.",
                 parse_mode="html",
@@ -6665,14 +6785,14 @@ async def handle_self_command(event, customer_id: str, text: str,
                 parse_mode="html",
             )
             return True
-        await set_salf_enabled(customer_id, True)
+        await set_salf_enabled(customer_id, True, user_choice=True)
         await self_respond(event, 
             "سلف روشن شد. قابلیت‌های شما از این لحظه کار می‌کند.",
             parse_mode="html",
         )
         return True
 
-    await set_salf_enabled(customer_id, False)
+    await set_salf_enabled(customer_id, False, user_choice=True)
     await self_respond(event, 
         "سلف خاموش شد. قابلیت‌های خودکار متوقف شد.",
         parse_mode="html",
@@ -8208,7 +8328,7 @@ async def message_event(event, customer_id: str):
     # written commands never wait behind private auto reply, timed
     # media checks or group message processing.
     if text and getattr(event, "out", False):
-        if is_panel_command_text(text):
+        if is_panel_command_text(text) or is_guide_command_text(text):
             await handle_self_command(event, customer_id, text)
             return
         # Other owner written commands go straight to the cheap parsers.
@@ -8457,7 +8577,8 @@ async def init_loaded_sessions():
                 if str(int(me.id))!=cid: raise RuntimeError("Telegram session identity mismatch")
                 me_cache[cid]=int(me.id)
                 await update_account_state(cid,True)
-                enabled_cache[cid]=bool(row["salf_enabled"])
+                state=await reconcile_account_activation(cid,probe=False)
+                enabled_cache[cid]=bool(state.get("enabled"))
                 print(f"Loaded encrypted customer session: {customer_key(cid)}")
             else:
                 await invalidate_customer_session(cid)
@@ -8474,7 +8595,8 @@ def support_markup():
     rows = []
     if CREATOR_USERNAME:
         rows.append([{"text": "› ارتباط با پشتیبانی", "url": f"https://t.me/{CREATOR_USERNAME}"}])
-    rows.append([{"text": "‹ بازگشت", "callback_data": "home"}])
+    rows.append([{"text": "‹ بازگشت", "callback_data": "home"},
+                 {"text": "› بستن پنل", "callback_data": "panel_close"}])
     return {"inline_keyboard": rows}
 
 def channel_markup():
@@ -8612,14 +8734,12 @@ def manage_menu_markup(connected: bool = False, enabled: bool = False):
         ],
     ]
 
+    keyboard.append([
+        {"text": "› خاموش کردن سلف" if enabled else "› روشن کردن سلف",
+         "callback_data": "disable" if enabled else "enable"},
+        {"text": "› وضعیت سلف", "callback_data": "status"},
+    ])
     if connected:
-        keyboard.extend([
-            [
-                {"text": "› خاموش کردن سلف" if enabled else "› روشن کردن سلف",
-                 "callback_data": "disable" if enabled else "enable"},
-                {"text": "› وضعیت سلف", "callback_data": "status"},
-            ],
-        ])
         keyboard.append([
             {"text": "قطع اتصال حساب ›", "callback_data": "disconnect"},
         ])
@@ -8629,10 +8749,9 @@ def manage_menu_markup(connected: bool = False, enabled: bool = False):
 
 
 async def user_manage_markup(user_id: int):
-    row = await db_user(str(user_id))
-    connected = bool(row["account_connected"]) if row else False
-    enabled = bool(row["salf_enabled"]) if row else False
-    return manage_menu_markup(connected, enabled)
+    state = await reconcile_account_activation(str(user_id))
+    return manage_menu_markup(bool(state.get("connected")),
+                              bool(state.get("enabled")))
 
 
 async def bot_api(method: str, payload: dict | None = None, timeout: int = 35):
@@ -9091,18 +9210,16 @@ async def mini_main_text(user_id: int, user_first_name: str | None = None):
     return await salf_panel_text(user_id)
 
 async def _mini_manage_text_fresh(user_id: int):
-    row = await db_user_cached(str(user_id))
+    cached_row = await db_user_cached(str(user_id))
+    await reconcile_account_activation(str(user_id))
+    row = await db_user(str(user_id)) or cached_row
     health = account_health_cache.get(str(user_id)) or {
         "account_connected": bool(row and row["account_connected"]),
         "username": row["username"] if row and "username" in row.keys() else None,
     }
     _spawn_callback_task(
         account_health_snapshot(str(user_id), force=False))
-    live_client = clients.get(str(user_id))
-    connected = bool(
-        health.get("account_connected")
-        or (row and row["account_connected"])
-        or (live_client and live_client.is_connected()))
+    connected = bool(row and row["account_connected"])
     enabled = bool(row["salf_enabled"]) if row else False
     unlimited = bool(row and row["unlimited"]) or await is_owner_account(
         str(user_id), health.get("username"))
@@ -14873,10 +14990,15 @@ async def clock_save_profile(user_id: int):
 
 
 async def salf_panel_text(user_id: int):
-    cached = _panel_text_cache.get(int(user_id))
-    if cached and time.monotonic() - cached[0] < 5.0:
-        return cached[1]
     row = await db_user_cached(str(user_id))
+    needs_reconcile = bool(
+        row and (not row["account_connected"] or not row["salf_enabled"]))
+    cached = _panel_text_cache.get(int(user_id))
+    if cached and time.monotonic() - cached[0] < 5.0 and not needs_reconcile:
+        return cached[1]
+    if needs_reconcile:
+        await reconcile_account_activation(str(user_id))
+        row = await db_user(str(user_id)) or row
     health = account_health_cache.get(str(user_id)) or {
         "account_connected": bool(row and row["account_connected"]),
         "bot_presence": "unknown",
@@ -14887,12 +15009,11 @@ async def salf_panel_text(user_id: int):
     # Telegram probe to open.
     _spawn_callback_task(
         account_health_snapshot(str(user_id), force=False))
-    connected = bool(health.get("account_connected"))
+    connected = bool(row and row["account_connected"])
     enabled = bool(row["salf_enabled"]) if row else False
     unlimited = bool(row and row["unlimited"]) or await is_owner_account(
         str(user_id), health.get("username"),
     )
-    balance = int(row["tron_balance"]) if row else 0
     balance_text = gem_balance_text(row, unlimited)
     name = row["first_name"] if row else health.get("username") or "کاربر"
     if not connected:
@@ -15791,6 +15912,56 @@ async def process_bot_message(message: dict, edited: bool = False):
     # The self worker generates the canonical bot message and forwards it to the
     # exact place where the owner typed «پنل».
 
+
+    if normalized in {
+        "سلف روشن", "self on", "روشن کردن سلف",
+        "سلف خاموش", "self off", "خاموش کردن سلف",
+        "وضعیت سلف", "self status", "status", "موجودی", "balance",
+    }:
+        if normalized in {"سلف خاموش", "self off", "خاموش کردن سلف"}:
+            await set_salf_enabled(str(user_id), False, user_choice=True)
+            await bot_send(chat["id"], capability_page(
+                "وضعیت سلف", "سلف خاموش شد.",
+                [("سلف", "خاموش")],
+                "قابلیت‌های خودکار متوقف شد. برای روشن کردن بنویسید سلف روشن."),
+                await user_manage_markup(user_id))
+            return
+        state = await reconcile_account_activation(str(user_id))
+        row = await db_user(str(user_id))
+        if normalized in {"سلف روشن", "self on", "روشن کردن سلف"}:
+            if not state.get("has_session") or not state.get("connected"):
+                await bot_send(chat["id"], capability_page(
+                    "وضعیت سلف", "حساب تلگرام به فروهر سلف متصل نیست.",
+                    [("حساب تلگرام", "متصل نیست"),
+                     ("سلف", "خاموش"),
+                     ("موجودی", gem_balance_text(row, bool(state.get("unlimited"))))],
+                    "فعال بودن نشست در فهرست دستگاه‌های تلگرام به‌تنهایی کافی نیست. تنظیمات و موجودی شما حفظ شده است. از مدیریت سلف اتصال حساب را بزنید تا سلف خودکار روشن شود."),
+                    {"inline_keyboard": [
+                        [{"text": "› اتصال حساب", "callback_data": "login"},
+                         {"text": "› راهنما", "callback_data": "guide"}],
+                        [{"text": "‹ بازگشت", "callback_data": "home"}],
+                    ]})
+                return
+            if not state.get("eligible"):
+                await bot_send(chat["id"], capability_page(
+                    "وضعیت سلف", "موجودی کافی نیست.",
+                    [("حساب تلگرام", "متصل"), ("سلف", "خاموش"),
+                     ("موجودی", gem_balance_text(row, bool(state.get("unlimited"))))],
+                    "برای روشن شدن سلف حساب را شارژ کنید."),
+                    await user_manage_markup(user_id))
+                return
+            await set_salf_enabled(str(user_id), True, user_choice=True)
+            state = await reconcile_account_activation(str(user_id))
+        await bot_send(chat["id"], capability_page(
+            "وضعیت سلف", "وضعیت حساب و سلف شما اینجاست.",
+            [("حساب تلگرام", "متصل" if state.get("connected") else "متصل نیست"),
+             ("سلف", "روشن" if state.get("enabled") else "خاموش"),
+             ("موجودی", gem_balance_text(row, bool(state.get("unlimited")))),
+             ("زمان باقی‌مانده", "∞" if state.get("unlimited") or has_infinite_gems(row) else trial_remaining_text(row))],
+            "برای تغییر وضعیت بنویسید سلف روشن یا سلف خاموش."),
+            await user_manage_markup(user_id))
+        return
+
     if normalized in {"مدیریت سلف", "مدیریت", "salf", "self"}:
         await bot_send(chat["id"], await mini_manage_text(user_id), await user_manage_markup(user_id))
         return
@@ -15800,12 +15971,8 @@ async def process_bot_message(message: dict, edited: bool = False):
         await bot_send(chat["id"], referral_message, markup)
         return
 
-    if normalized in {"راهنما", "help"}:
-        await bot_send(
-            chat["id"],
-            capability_page("راهنمای سریع", "دستورهای اصلی سلف اینجاست.", [("پنل", "باز کردن پنل"), ("موجودی", "دیدن موجودی"), ("وضعیت سلف", "دیدن وضعیت"), ("لغو", "لغو کار جاری")], "دستور مورد نظر را بنویسید."),
-            main_menu_markup(),
-        )
+    if normalized in {"راهنما", "help"} or is_guide_command_text(text):
+        await bot_send(chat["id"], customer_guide_text())
         return
 
 
@@ -15892,7 +16059,8 @@ async def process_inline_query(inline_query: dict):
             timeout=10,
         )
         return
-    if not is_inline_panel_query(inline_query.get("query")):
+    guide_query = is_inline_guide_query(inline_query.get("query"))
+    if not guide_query and not is_inline_panel_query(inline_query.get("query")):
         await bot_api(
             "answerInlineQuery",
             {"inline_query_id": query_id, "results": [],
@@ -15920,14 +16088,20 @@ async def process_inline_query(inline_query: dict):
             except Exception as exc:
                 print(f"Inline panel ensure deferred: {type(exc).__name__}")
         _spawn_callback_task(_ensure_behind_answer())
-    panel_text = await _instant_inline_panel_text(user_id, from_user)
-    panel_markup = salf_panel_markup()
+    panel_text = (customer_guide_text() if guide_query
+                  else await _instant_inline_panel_text(user_id, from_user))
+    panel_markup = (extract_rich_buttons(panel_text) if guide_query
+                    else salf_panel_markup())
     rich_html = render_custom_emoji(rich_message_html(panel_text))
     result = await bot_api(
         "answerInlineQuery",
         {
             "inline_query_id": query_id,
-            "results": [inline_panel_result(user_id, rich_html, panel_markup)],
+            "results": [inline_panel_result(
+                user_id, rich_html, panel_markup,
+                result_id=f"guide-{user_id}" if guide_query else None,
+                title="راهنمای فروهر سلف" if guide_query else "پنل سلف",
+                description="راهنمای قدم به قدم مشتری" if guide_query else "منوی اصلی سلف")],
             "cache_time": 0,
             "is_personal": True,
         },
@@ -15944,6 +16118,9 @@ async def process_inline_query(inline_query: dict):
             "results": [inline_panel_result(
                 user_id, rich_html, panel_markup,
                 plain_html=plain_panel_html(panel_text),
+                result_id=f"guide-{user_id}" if guide_query else None,
+                title="راهنمای فروهر سلف" if guide_query else "پنل سلف",
+                description="راهنمای قدم به قدم مشتری" if guide_query else "منوی اصلی سلف",
             )],
             "cache_time": 0,
             "is_personal": True,
@@ -16205,7 +16382,7 @@ async def process_callback(callback_query: dict, sequence=None,
     if data == "panel_account":
         await bot_edit(
             chat_id, message_id,
-            await mini_manage_text(user_id), manage_menu_markup(),
+            await mini_manage_text(user_id), await user_manage_markup(user_id),
         )
         return
 
@@ -16219,6 +16396,13 @@ async def process_callback(callback_query: dict, sequence=None,
     if data == "panel":
         await bot_edit(chat_id, message_id, await salf_panel_text(user_id), salf_panel_markup())
         _spawn_callback_task(_prefetch_panel_pages(user_id))
+        return
+
+    if data in GUIDE_CALLBACKS:
+        await bot_edit(
+            chat_id, message_id,
+            customer_guide_text() if data == "guide"
+            else customer_guide_section_text(data))
         return
 
     if data == "panel_self":
@@ -18354,13 +18538,21 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
         return
 
     if data == "enable":
+        state = await reconcile_account_activation(str(user_id))
         result = await account_status(str(user_id), force=False)
-        if not result.get("authorized"):
+        if not state.get("connected") or not result.get("authorized"):
             await bot_edit(
                 chat_id,
                 message_id,
-                "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nاول حساب را متصل کنید.",
-                {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "account_status"}]]},
+                capability_page(
+                    "وضعیت سلف", "حساب تلگرام به فروهر سلف متصل نیست.",
+                    [("حساب تلگرام", "متصل نیست"), ("سلف", "خاموش")],
+                    "تنظیمات و موجودی شما حفظ شده است. اتصال حساب را بزنید تا پس از ورود سلف خودکار روشن شود."),
+                {"inline_keyboard": [
+                    [{"text": "› اتصال حساب", "callback_data": "login"},
+                     {"text": "› راهنما", "callback_data": "guide"}],
+                    [{"text": "‹ بازگشت", "callback_data": "manage"}],
+                ]},
             )
             return
 
@@ -18388,7 +18580,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
             )
             return
 
-        await set_salf_enabled(str(user_id), True)
+        await set_salf_enabled(str(user_id), True, user_choice=True)
         await bot_edit(
             chat_id,
             message_id,
@@ -18402,15 +18594,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
     if data == "disable":
         result = await account_status(str(user_id), force=False)
-        if not result.get("authorized"):
-            await bot_edit(
-                chat_id,
-                message_id,
-                "<b>Sᴀʟғ1 · وضعیت سلف</b>\n\nحساب متصل نیست.",
-                {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "account_status"}]]},
-            )
-            return
-        if result.get("unlimited"):
+        if result.get("unlimited") and result.get("authorized"):
             await bot_edit(
                 chat_id,
                 message_id,
@@ -18418,7 +18602,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 {"inline_keyboard": [[{"text": "‹ بازگشت", "callback_data": "account_salf"}]]},
             )
             return
-        await set_salf_enabled(str(user_id), False)
+        await set_salf_enabled(str(user_id), False, user_choice=True)
         await bot_edit(
             chat_id,
             message_id,
@@ -18609,7 +18793,9 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
 
 _NAVIGATION_CALLBACKS = {
-    "panel", "panel_self", "panel_account", "panel_automation",
+    "panel", "guide", "guide_start", "guide_panel", "guide_commands",
+    "guide_group", "guide_gems", "guide_reconnect",
+    "panel_self", "panel_account", "panel_automation",
     "panel_protection", "panel_tools", "panel_system", "panel_close",
     "self_features", "home", "manage", "status", "referral", "shop",
     "shop_buy", "shop_packages", "shop_balance", "balance_consumption",
@@ -18831,6 +19017,7 @@ async def session_supervisor_loop():
                         continue
                     try:
                         await client.connect()
+                        await reconcile_account_activation(customer_id)
                     except Exception as exc:
                         if definitive_session_failure(exc):
                             await invalidate_customer_session(customer_id, exc)

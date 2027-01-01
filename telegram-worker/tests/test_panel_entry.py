@@ -36,7 +36,7 @@ class PanelEntryTest(unittest.TestCase):
         # Panel sections and main-menu entries on one screen.
         for expected in (
             "panel_self", "panel_account", "manage", "support",
-            "shop", "channel", "panel_close",
+            "shop", "channel", "guide", "panel_close",
         ):
             self.assertIn(expected, callbacks)
         # It is the main menu itself: no back/home loop button.
