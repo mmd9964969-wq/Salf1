@@ -13,6 +13,37 @@ def is_standby_role(role: str | None) -> bool:
     return str(role or "").strip().lower() in STANDBY_ROLES
 
 
+# Railway injects these into every deployment. The live primary runs on
+# Altare; a Railway copy (for example an auto-redeploy after a merge, with
+# its own stale Postgres holding copied session rows) must never connect
+# the same Telegram sessions from a second IP: Telegram answers with
+# AUTH_KEY_DUPLICATED and invalidates the sessions. Per-session advisory
+# locks cannot help there because the two hosts use different databases,
+# so any Railway deployment is forced into standby unless a human
+# explicitly opts in with SALF1_ALLOW_RAILWAY=1 (only after the Altare
+# primary is stopped).
+RAILWAY_MARKER_KEYS = (
+    "RAILWAY_ENVIRONMENT_ID",
+    "RAILWAY_SERVICE_ID",
+    "RAILWAY_PROJECT_ID",
+    "RAILWAY_DEPLOYMENT_ID",
+)
+
+
+def railway_standby_reason(environ) -> str | None:
+    """Return a reason when this process must stay standby on Railway."""
+    environ = environ or {}
+    if str(environ.get("SALF1_ALLOW_RAILWAY") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return None
+    if any(str(environ.get(key) or "").strip() for key in RAILWAY_MARKER_KEYS):
+        return "railway_blocked"
+    return None
+
+
 CLOCK_DESTINATION_KEYS = (
     "destination_name",
     "destination_bio",

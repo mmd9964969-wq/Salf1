@@ -8,6 +8,7 @@ from runtime_guards import (
     apply_clock_font,
     is_message_not_modified,
     is_standby_role,
+    railway_standby_reason,
 )
 
 
@@ -150,6 +151,28 @@ class StandbyRoleTests(unittest.TestCase):
     def test_live_roles_are_not_standby(self):
         for role in ("all", "bot", "billing", "", None, "primary"):
             self.assertFalse(is_standby_role(role), role)
+
+
+class RailwayStandbyTests(unittest.TestCase):
+    def test_railway_deployment_is_forced_standby(self):
+        for key in (
+            "RAILWAY_ENVIRONMENT_ID",
+            "RAILWAY_SERVICE_ID",
+            "RAILWAY_PROJECT_ID",
+            "RAILWAY_DEPLOYMENT_ID",
+        ):
+            self.assertEqual(
+                railway_standby_reason({key: "abc"}), "railway_blocked", key
+            )
+
+    def test_non_railway_host_is_not_blocked(self):
+        self.assertIsNone(railway_standby_reason({}))
+        self.assertIsNone(railway_standby_reason({"RAILWAY_SERVICE_ID": "  "}))
+        self.assertIsNone(railway_standby_reason(None))
+
+    def test_explicit_opt_in_allows_railway_primary(self):
+        env = {"RAILWAY_SERVICE_ID": "abc", "SALF1_ALLOW_RAILWAY": "1"}
+        self.assertIsNone(railway_standby_reason(env))
 
 
 if __name__ == "__main__":

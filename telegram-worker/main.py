@@ -228,6 +228,7 @@ from runtime_guards import (
     apply_clock_font,
     is_message_not_modified,
     is_standby_role,
+    railway_standby_reason,
 )
 from channel_clock import (
     MODE_BESIDE as CHANNEL_CLOCK_BESIDE,
@@ -318,8 +319,12 @@ KEYWORD_ACK_URL = os.getenv("SALF1_KEYWORD_ACK_URL", "").strip()
 ROLE = os.getenv("SALF1_ROLE", "all").strip().lower()
 # Standby/dry-run (SALF1_ROLE=standby): HTTP surface only. Never connect
 # customer Telegram sessions and never call setWebhook, so this instance
-# can run beside the live primary (Railway) for image/host verification.
-STANDBY = is_standby_role(ROLE)
+# can run beside the live primary for image/host verification.
+# A Railway deployment is always forced standby (see runtime_guards):
+# the primary lives on Altare, and a Railway auto-redeploy connecting the
+# same sessions from a second IP invalidates them (AUTH_KEY_DUPLICATED).
+FORCED_STANDBY_REASON = railway_standby_reason(os.environ)
+STANDBY = is_standby_role(ROLE) or FORCED_STANDBY_REASON is not None
 DB_POOL_MIN = max(1, int(os.getenv("SALF1_DB_POOL_MIN", "2")))
 # Respect the configured maximum: small managed Postgres plans can cap
 # total connections below the old Railway-sized pool. Session advisory
@@ -2305,6 +2310,72 @@ async def reward_referral(telegram_user_id: int) -> bool:
     return True
 
 
+# Single-primary guard: exactly one worker per database may run the bot
+# loops and connect Telegram sessions. A second instance sharing the DB
+# (replica, redeploy overlap, stray copy) waits in standby instead of
+# double-connecting sessions. Two-int advisory-lock form with a fixed
+# namespace, so it can never collide with per-customer bigint locks.
+PRIMARY_INSTANCE_LOCK_KEYS = (727001, 1)
+primary_instance_lock_connection = None
+
+
+async def acquire_primary_instance_lock() -> bool:
+    """Try to become the single primary; False means another instance is."""
+    global primary_instance_lock_connection
+    if primary_instance_lock_connection is not None:
+        return True
+    if db_pool is None:
+        # No database means no persisted sessions to protect; keep the
+        # previous behaviour rather than bricking a DB-less boot.
+        return True
+    conn = None
+    try:
+        conn = await asyncpg.connect(
+            DATABASE_DSN, **DATABASE_CONNECT_KWARGS, timeout=10, command_timeout=10)
+        locked = await conn.fetchval(
+            "select pg_try_advisory_lock($1::int, $2::int)",
+            *PRIMARY_INSTANCE_LOCK_KEYS,
+        )
+        if not locked:
+            await conn.close()
+            return False
+        primary_instance_lock_connection = conn
+        print("Primary instance lock acquired: this worker is the single primary.")
+        return True
+    except Exception as exc:
+        if conn is not None:
+            try:
+                await conn.close()
+            except Exception:
+                pass
+        # Fail closed: without proof of exclusivity, do not connect
+        # sessions. The waiter in main() keeps retrying.
+        print(
+            f"Primary instance lock error: {type(exc).__name__}: {exc}"
+        )
+        return False
+
+
+async def release_primary_instance_lock():
+    global primary_instance_lock_connection
+    conn = primary_instance_lock_connection
+    primary_instance_lock_connection = None
+    if conn is None:
+        return
+    try:
+        await conn.fetchval(
+            "select pg_advisory_unlock($1::int, $2::int)",
+            *PRIMARY_INSTANCE_LOCK_KEYS,
+        )
+    except Exception:
+        pass
+    finally:
+        try:
+            await conn.close()
+        except Exception:
+            pass
+
+
 async def acquire_session_runtime_lock(customer_id: str) -> bool:
     """
     Own the Telegram authorization key exclusively across Railway replicas.
@@ -3081,6 +3152,7 @@ async def health(request):
         "service": "salf1-telegram-worker",
         "role": ROLE,
         "standby": STANDBY,
+        "forced_standby_reason": FORCED_STANDBY_REASON,
         "telegram_configured": configured(),
         "mini_bot_configured": bot_configured(),
         "customers_loaded": len(clients),
@@ -18635,7 +18707,7 @@ async def session_supervisor_loop():
 
 
 async def main():
-    global http_session, db_pool, call_presence_controller
+    global http_session, db_pool, call_presence_controller, STANDBY
 
     if DATABASE_URL:
         try:
@@ -18756,6 +18828,12 @@ async def main():
         print("WARNING: SALF1_BOT_TOKEN is not configured; the bot API is disabled.")
 
     print(f"Salf1 worker role: {ROLE}; DB pool={DB_POOL_MIN}-{DB_POOL_MAX}")
+    if FORCED_STANDBY_REASON:
+        print(
+            f"Forced standby ({FORCED_STANDBY_REASON}): this host must never "
+            "connect Telegram sessions beside the live primary.",
+            flush=True,
+        )
 
     http_session = ClientSession(connector=TCPConnector(
         limit=64, limit_per_host=32, ttl_dns_cache=300,
@@ -18778,38 +18856,63 @@ async def main():
                 except Exception:
                     pass
             print("Salf1 sessions and panel caches warm.", flush=True)
+        def _start_primary_tasks():
+            tasks = []
+            if ROLE in {"bot", "all"}:
+                tasks.append(asyncio.create_task(mini_bot_loop()))
+                tasks.append(asyncio.create_task(panel_close_delete_loop()))
+                tasks.append(asyncio.create_task(clock_loop()))
+                tasks.append(asyncio.create_task(presence_loop()))
+                tasks.append(asyncio.create_task(session_supervisor_loop()))
+                tasks.append(asyncio.create_task(profile_posts_startup_loop()))
+                tasks.append(asyncio.create_task(member_automation_outbox_loop()))
+                tasks.append(asyncio.create_task(member_automation_reconcile_loop()))
+                tasks.append(asyncio.create_task(pinned_tag_loop()))
+                tasks.append(asyncio.create_task(timed_media_loop()))
+                tasks.append(asyncio.create_task(copy_loop()))
+                tasks.append(asyncio.create_task(download_loop()))
+                tasks.append(asyncio.create_task(music_loop()))
+                tasks.append(asyncio.create_task(bot_presence_loop()))
+                if call_presence_controller is not None:
+                    tasks.append(asyncio.create_task(call_presence_controller.run_forever()))
+            if ROLE in {"billing", "all"}:
+                tasks.append(asyncio.create_task(billing_loop()))
+            return tasks
+
         if STANDBY:
             print(
                 "Standby role: session warm-up skipped; "
                 "no Telegram session or webhook will be touched.",
                 flush=True,
             )
-        else:
+        elif ROLE not in {"bot", "all"} or await acquire_primary_instance_lock():
             _spawn_callback_task(_warm_sessions_and_panel())
+            _start_primary_tasks()
+        else:
+            # Another instance sharing this database is already primary.
+            # Stay standby (HTTP only) and take over only when it exits,
+            # so sessions are never connected from two instances at once.
+            STANDBY = True
+            print(
+                "Primary instance lock busy: staying standby; "
+                "no Telegram session or webhook will be touched.",
+                flush=True,
+            )
 
-        tasks = []
-        if ROLE in {"bot", "all"}:
-            tasks.append(asyncio.create_task(mini_bot_loop()))
-            tasks.append(asyncio.create_task(panel_close_delete_loop()))
-            tasks.append(asyncio.create_task(clock_loop()))
-            tasks.append(asyncio.create_task(presence_loop()))
-            tasks.append(asyncio.create_task(session_supervisor_loop()))
-            tasks.append(asyncio.create_task(profile_posts_startup_loop()))
-            tasks.append(asyncio.create_task(member_automation_outbox_loop()))
-            tasks.append(asyncio.create_task(member_automation_reconcile_loop()))
-            tasks.append(asyncio.create_task(pinned_tag_loop()))
-            tasks.append(asyncio.create_task(timed_media_loop()))
-            tasks.append(asyncio.create_task(copy_loop()))
-            tasks.append(asyncio.create_task(download_loop()))
-            tasks.append(asyncio.create_task(music_loop()))
-            tasks.append(asyncio.create_task(bot_presence_loop()))
-            if call_presence_controller is not None:
-                tasks.append(asyncio.create_task(call_presence_controller.run_forever()))
-        if ROLE in {"billing", "all"}:
-            tasks.append(asyncio.create_task(billing_loop()))
+            async def _wait_for_primary_lock():
+                global STANDBY
+                while not await acquire_primary_instance_lock():
+                    await asyncio.sleep(15)
+                STANDBY = False
+                print("Primary instance lock acquired after wait; starting.", flush=True)
+                _spawn_callback_task(_warm_sessions_and_panel())
+                _start_primary_tasks()
+
+            asyncio.create_task(_wait_for_primary_lock())
         await asyncio.Event().wait()
     finally:
         await release_all_session_runtime_locks()
+        await release_primary_instance_lock()
         if db_pool is not None:
             await db_pool.close()
         if http_session is not None:
