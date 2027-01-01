@@ -393,3 +393,41 @@ def test_welcome_page_alignment_and_balanced_buttons():
     assert "روی گروه‌های دیگر اثر ندارد" in rich
     for mark in BAD_PUNCT:
         assert mark not in visible(rich)
+
+
+def test_pin_tag_input_confirms_in_main_panel():
+    calls = []
+
+    async def fake_apply(user_id, state, text):
+        calls.append(("apply", text))
+        return "متن منشن ذخیره شد."
+
+    async def fake_view(user_id, chat_id, note=""):
+        return f"view:{note}"
+
+    async def fake_edit_inline(inline_id, owner_id, view):
+        calls.append(("edit_inline", inline_id, view))
+        return {"ok": True}
+
+    async def fake_send(chat_id, text):
+        calls.append(("send", chat_id))
+        return {"ok": True}
+
+    saved = (main.apply_pin_tag_input, main.pinned_tag_view,
+             main.bot_edit_inline, main.bot_send)
+    main.apply_pin_tag_input = fake_apply
+    main.pinned_tag_view = fake_view
+    main.bot_edit_inline = fake_edit_inline
+    main.bot_send = fake_send
+    state = {"state": "member_auto_pin_tag_text", "chat_id": -1001,
+             "panel_inline_message_id": "inline-1"}
+    main.bot_states[7] = state
+    try:
+        ok = asyncio.run(main.handle_pin_tag_input(7, state, "سلام {mention}"))
+    finally:
+        (main.apply_pin_tag_input, main.pinned_tag_view,
+         main.bot_edit_inline, main.bot_send) = saved
+        main.bot_states.pop(7, None)
+    assert ok
+    assert ("edit_inline", "inline-1", "view:متن منشن ذخیره شد.") in calls
+    assert not any(call[0] == "send" for call in calls)

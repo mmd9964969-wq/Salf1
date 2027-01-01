@@ -1264,11 +1264,13 @@ def definitive_session_failure(exc: Exception) -> bool:
     return (
         name in {
             "AUTHKEYUNREGISTEREDERROR",
+            "AUTHKEYDUPLICATEDERROR",
             "SESSIONREVOKEDERROR",
             "USERDEACTIVATEDBANERROR",
             "USERDEACTIVATEDERROR",
         }
         or "AUTH_KEY_UNREGISTERED" in message
+        or "AUTH_KEY_DUPLICATED" in message
         or "SESSION_REVOKED" in message
         or "USER_DEACTIVATED" in message
     )
@@ -2984,6 +2986,15 @@ async def verify_customer_login(customer_id: str, code: str, password: str = "")
         bool(login_trial_active or login_balance > 0 or owner_unlimited(str(me.id), me.username)),
     )
     await check_bot_presence(str(me.id), force=True)
+    # A fresh session must be accepted by the panel immediately: drop
+    # every cached disconnected row/health/panel page for this account.
+    invalidate_panel_cache(str(me.id))
+    _panel_row_cache.pop(str(me.id), None)
+    account_health_cache.pop(str(me.id), None)
+    account_health_cache_at.pop(str(me.id), None)
+    enabled_cache[str(me.id)] = bool(
+        login_trial_active or login_balance > 0
+        or owner_unlimited(str(me.id), me.username))
 
     try:
         await reward_referral(int(customer_id))
@@ -6227,6 +6238,20 @@ async def handle_self_command(event, customer_id: str, text: str,
     if await handle_presence_input_state(user_id, int(chat["id"]), text):
         return True
 
+    pending_state = bot_states.get(user_id)
+    if isinstance(pending_state, dict) and str(
+            pending_state.get("state") or "") in PIN_TAG_INPUT_STATES:
+        # Link / mention text sent from the self account (the chat where
+        # the panel is open, Saved Messages, anywhere) is consumed here
+        # and confirmed by editing the main panel message. The sent
+        # value itself is removed so it does not stay in other chats.
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        await handle_pin_tag_input(user_id, pending_state, text)
+        return True
+
     current_state = bot_states.get(user_id)
     if isinstance(current_state, dict):
         state = str(current_state.get("state") or "")
@@ -9069,7 +9094,11 @@ async def _mini_manage_text_fresh(user_id: int):
     }
     _spawn_callback_task(
         account_health_snapshot(str(user_id), force=False))
-    connected = bool(health.get("account_connected"))
+    live_client = clients.get(str(user_id))
+    connected = bool(
+        health.get("account_connected")
+        or (row and row["account_connected"])
+        or (live_client and live_client.is_connected()))
     enabled = bool(row["salf_enabled"]) if row else False
     unlimited = bool(row and row["unlimited"]) or await is_owner_account(
         str(user_id), health.get("username"))
@@ -9671,7 +9700,7 @@ async def clock_channel_edit(user_id: int, client, entry: dict,
     verdict = channel_clock_due(
         last_title, state.get("at"),
         clock_channel_next.get(key, 0.0), title, time.monotonic(),
-        force=force)
+        force=force, now_epoch=time.time())
     if verdict != "apply":
         return {"ok": True, "changed": False, "reason": verdict}
     external = {}
@@ -9714,13 +9743,17 @@ async def clock_channel_edit(user_id: int, client, entry: dict,
                 print(f"Channel clock rename-message delete failed: "
                       f"{type(exc).__name__}: {exc}", flush=True)
 
+    attempt_started = time.monotonic()
     result = await channel_clock_apply_title(_edit, title)
     now_mono = time.monotonic()
     if external:
         result = {"ok": False, "reason": "external_change",
                   "external_title": external["title"]}
     if result.get("ok"):
-        clock_channel_last[key] = {"title": title, "at": now_mono}
+        # Cadence counts from the request start, not from completion:
+        # entity lookup, the edit itself and rename-message cleanup
+        # otherwise drift the phase later every minute.
+        clock_channel_last[key] = {"title": title, "at": attempt_started}
         clock_channel_next.pop(key, None)
         result["changed"] = True
     elif result.get("reason") == "flood_wait":
@@ -9737,9 +9770,11 @@ async def clock_channel_edit(user_id: int, client, entry: dict,
 
 
 async def clock_channels_apply(user_id: int, force: bool = False,
-                               only_id: int | None = None) -> dict:
+                               only_id: int | None = None,
+                               config: dict | None = None) -> dict:
     """Apply enabled channel clocks + pending restores/deletes."""
-    config = await clock_get_settings(user_id)
+    if config is None:
+        config = await clock_get_settings(user_id)
     section = clock_channel_section(config)
     all_entries = clock_channels(config)
     entries = [e for e in all_entries
@@ -9860,13 +9895,19 @@ async def clock_channels_apply(user_id: int, force: bool = False,
 
 
 async def clock_cycle(user_id: int):
-    """One clock-loop cycle: profile clock and/or channel clock."""
+    """One clock-loop cycle: channel clock first, then profile clock.
+
+    The channel title is minute-granular and must edit inside the
+    first seconds of the minute; a profile-clock request (or a second
+    settings read) ahead of it could push it out of that window and
+    re-anchor it late.  The already-read config is reused.
+    """
     config = await clock_get_settings(user_id)
-    if config.get("enabled"):
-        await clock_apply_now(user_id)
     if any(e.get("enabled") or e.get("pending_restore")
            or e.get("pending_delete") for e in clock_channels(config)):
-        await clock_channels_apply(user_id)
+        await clock_channels_apply(user_id, config=config)
+    if config.get("enabled"):
+        await clock_apply_now(user_id)
 
 
 async def cch_discover_channels(user_id: int, config: dict | None = None,
@@ -13107,6 +13148,110 @@ def _pinned_tag_time_text(value) -> str:
 
 
 
+
+PIN_TAG_INPUT_STATES = {
+    "member_auto_pin_tag_link", "member_auto_pin_tag_text",
+    "member_auto_pin_tag_count", "member_auto_pin_tag_interval",
+}
+
+
+async def apply_pin_tag_input(user_id: int, current_state: dict, text: str) -> str:
+    """Save one pinned-tag setting sent by the owner; return the note.
+
+    Shared by the bot private chat and the self account: the owner may
+    send the link / mention text in the chat where the panel is open,
+    in Saved Messages, or in the bot. Raises ValueError with a Persian
+    message when nothing was saved.
+    """
+    state = str(current_state.get("state") or "")
+    target_group = int(current_state.get("chat_id") or 0)
+    group_title = str(current_state.get("chat_title") or target_group)
+    settings = await get_pinned_tag_settings(db_pool, user_id, target_group)
+    previous_target = int(settings.get("target_message_id") or 0)
+    if state == "member_auto_pin_tag_link":
+        client, entity, group_title = await member_automation_resolve_group(
+            user_id, target_group, require_entity=True)
+        parsed = await pinned_tag_validate_target(
+            client, entity, target_group, text.strip())
+        settings["link"] = parsed["url"]
+        settings["target_message_id"] = int(parsed["message_id"])
+        if previous_target and previous_target != int(parsed["message_id"]):
+            note = ("لینک پیام پین‌شده جدید ذخیره شد. "
+                    "تگ‌های در صف پین قبلی لغو شدند و اعضایی که "
+                    "روی پین قبلی تگ شده‌اند برای این پین جدید "
+                    "دوباره قابل تگ‌اند.")
+        elif previous_target:
+            note = ("لینک همان پیام پین‌شده ذخیره شد؛ روی همین "
+                    "پین کسی دوبار تگ نمی‌شود.")
+        else:
+            note = "لینک پیام پین‌شده ذخیره شد."
+    elif state == "member_auto_pin_tag_text":
+        settings["tag_text"] = validate_tag_text(text)
+        note = "متن منشن ذخیره شد."
+    elif state == "member_auto_pin_tag_count":
+        settings["target_count"] = parse_target_count(text)
+        if int(settings.get("tagged_count") or 0) >= settings["target_count"] and str(settings.get("campaign_status")) in {CAMPAIGN_RUNNING, CAMPAIGN_WAITING_ONLINE}:
+            settings["campaign_status"] = CAMPAIGN_COMPLETED
+        note = "تعداد تگ ذخیره شد."
+    else:
+        settings["interval_seconds"] = parse_interval_seconds(text)
+        note = "فاصله تگ ذخیره شد."
+    await save_pinned_tag_settings(
+        db_pool, user_id, target_group, group_title, settings)
+    invalidate_group_settings_cache(user_id, target_group)
+    _pinned_tag_wakeup.set()
+    return note
+
+
+async def confirm_pin_tag_in_panel(user_id: int, current_state: dict,
+                                   view: str) -> bool:
+    """Edit the main panel message itself with the confirmation view."""
+    inline_id = current_state.get("panel_inline_message_id")
+    if inline_id:
+        result = await bot_edit_inline(str(inline_id), int(user_id), view)
+        if isinstance(result, dict) and result.get("ok"):
+            return True
+    panel_chat = int(current_state.get("panel_chat_id") or 0)
+    panel_message = int(current_state.get("panel_message_id") or 0)
+    if panel_chat and panel_message:
+        result = await bot_edit(panel_chat, panel_message, view,
+                                owner_id=int(user_id))
+        if isinstance(result, dict) and result.get("ok"):
+            return True
+    return False
+
+
+async def handle_pin_tag_input(user_id: int, current_state: dict,
+                               text: str) -> bool:
+    """Consume a pinned-tag input and confirm it in the main panel.
+
+    Returns True when the input was consumed (saved or rejected with a
+    panel confirmation). Falls back to a bot private message only when
+    the panel message itself can no longer be edited.
+    """
+    target_group = int(current_state.get("chat_id") or 0)
+    if normalize_text(text) == normalize_text("لغو"):
+        bot_states.pop(user_id, None)
+        view = await pinned_tag_view(user_id, target_group, "لغو شد.")
+        if not await confirm_pin_tag_in_panel(user_id, current_state, view):
+            await bot_send(user_id, view)
+        return True
+    try:
+        note = await apply_pin_tag_input(user_id, current_state, text)
+    except Exception as exc:
+        # Keep the state so the owner can send a corrected value.
+        view = await pinned_tag_view(
+            user_id, target_group,
+            f"{exc} دوباره ارسال کنید یا بنویسید لغو.")
+        if not await confirm_pin_tag_in_panel(user_id, current_state, view):
+            await bot_send(user_id, view)
+        return True
+    bot_states.pop(user_id, None)
+    view = await pinned_tag_view(user_id, target_group, note)
+    if not await confirm_pin_tag_in_panel(user_id, current_state, view):
+        await bot_send(user_id, view)
+    return True
+
 async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
     try:
         _client, _entity, title = await member_automation_resolve_group(user_id, chat_id)
@@ -15463,65 +15608,8 @@ async def process_bot_message(message: dict, edited: bool = False):
             await bot_send(chat["id"], await member_automation_group_view(user_id, target_group, "متن با موفقیت ذخیره شد."))
             return
 
-        if state in {"member_auto_pin_tag_link", "member_auto_pin_tag_text",
-                     "member_auto_pin_tag_count",
-                     "member_auto_pin_tag_interval"}:
-            target_group = int(current_state.get("chat_id") or 0)
-            group_title = str(current_state.get("chat_title") or target_group)
-            try:
-                settings = await get_pinned_tag_settings(
-                    db_pool, user_id, target_group)
-                previous_target = int(
-                    settings.get("target_message_id") or 0)
-                if state == "member_auto_pin_tag_link":
-                    client, entity, group_title = \
-                        await member_automation_resolve_group(
-                            user_id, target_group, require_entity=True)
-                    parsed = await pinned_tag_validate_target(
-                        client, entity, target_group, text.strip())
-                    settings["link"] = parsed["url"]
-                    settings["target_message_id"] = int(parsed["message_id"])
-                    if previous_target and previous_target != int(
-                            parsed["message_id"]):
-                        note = (
-                            "لینک پیام پین‌شده جدید ذخیره شد. "
-                            "تگ‌های در صف پین قبلی لغو شدند و اعضایی که "
-                            "روی پین قبلی تگ شده‌اند برای این پین جدید "
-                            "دوباره قابل تگ‌اند.")
-                    elif previous_target:
-                        note = (
-                            "لینک همان پیام پین‌شده ذخیره شد؛ روی همین "
-                            "پین کسی دوبار تگ نمی‌شود.")
-                    else:
-                        note = "لینک پیام پین‌شده ذخیره شد."
-                elif state == "member_auto_pin_tag_text":
-                    settings["tag_text"] = validate_tag_text(text)
-                    note = "متن تگ ذخیره شد."
-                elif state == "member_auto_pin_tag_count":
-                    settings["target_count"] = parse_target_count(text)
-                    if int(settings.get("tagged_count") or 0) >= settings["target_count"] and str(settings.get("campaign_status")) in {CAMPAIGN_RUNNING, CAMPAIGN_WAITING_ONLINE}:
-                        settings["campaign_status"] = CAMPAIGN_COMPLETED
-                    note = "تعداد تگ ذخیره شد."
-                else:
-                    settings["interval_seconds"] = parse_interval_seconds(text)
-                    note = "فاصله تگ ذخیره شد."
-                await save_pinned_tag_settings(
-                    db_pool, user_id, target_group, group_title, settings)
-                invalidate_group_settings_cache(user_id, target_group)
-            except Exception as exc:
-                # Keep the state so the owner can send a corrected value
-                # or write «لغو»; nothing was saved.
-                await bot_send(
-                    chat["id"],
-                    "<b>Sᴀʟғ1 · تگ پیام پین‌شده</b>\n\n"
-                    + html.escape(str(exc))
-                    + "\n\nدوباره ارسال کنید یا بنویسید لغو.")
-                return
-            bot_states.pop(user_id, None)
-            _pinned_tag_wakeup.set()
-            await bot_send(
-                chat["id"],
-                await pinned_tag_view(user_id, target_group, note))
+        if state in PIN_TAG_INPUT_STATES:
+            await handle_pin_tag_input(user_id, current_state, text)
             return
 
         if state == "clock_timezone_custom":
@@ -16445,7 +16533,7 @@ async def process_callback(callback_query: dict, sequence=None,
                 "ma_pin_tag_link": (
                     "member_auto_pin_tag_link",
                     "<b>Sᴀʟғ1 · لینک پیام پین‌شده</b>\n\n"
-                    "لینک پیام پین‌شده همین گروه را ارسال کنید.\n\n"
+                    "لینک پیام پین‌شده همین گروه را همین‌جا یا در ربات ارسال کنید. تأیید ذخیره در همین پنل نشان داده می‌شود.\n\n"
                     "نمونه:\n<code>https://t.me/group/123</code>\n\n"
                     "هر تگ ریپلای روی همین پیام ارسال می‌شود.\n"
                     "روی همین پین کسی دوبار تگ نمی‌شود؛ با لینک پین "
@@ -16455,7 +16543,7 @@ async def process_callback(callback_query: dict, sequence=None,
                 "ma_pin_tag_text": (
                     "member_auto_pin_tag_text",
                     "<b>Sᴀʟғ1 · متن تگ پیام پین‌شده</b>\n\n"
-                    "متن دقیق تگ را ارسال کنید. متن پیش‌فرضی وجود ندارد.\n\n"
+                    "متن دقیق منشن را همین‌جا یا در ربات ارسال کنید. تأیید ذخیره در همین پنل نشان داده می‌شود. متن پیش‌فرضی وجود ندارد.\n\n"
                     "تگ عضو خودکار اول پیام می‌آید. اگر جای تگ را خودتان "
                     "می‌خواهید، <code>{mention}</code> را داخل متن بگذارید.\n"
                     "حداکثر 3500 کاراکتر. برای لغو، «لغو» را ارسال کنید."),
@@ -16474,10 +16562,15 @@ async def process_callback(callback_query: dict, sequence=None,
                     "برای لغو، «لغو» را ارسال کنید."),
             }
             state, prompt = prompts[action]
+            inline_context = _inline_panel_context.get()
             bot_states[user_id] = {
                 "state": state,
                 "chat_id": target_group,
                 "chat_title": group_title,
+                "panel_chat_id": chat_id,
+                "panel_message_id": message_id,
+                "panel_inline_message_id": (
+                    str(inline_context[0]) if inline_context else None),
             }
             await bot_edit(
                 chat_id, message_id,
