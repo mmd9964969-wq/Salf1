@@ -50,7 +50,7 @@ from member_automation import (
     MEMBER_RECONCILE_WINDOW_SECONDS,
 )
 from call_presence import CallPresenceController, format_duration
-from customer_guide import GUIDE_CALLBACKS, guide_page, guide_section_page
+from customer_guide import GUIDE_CALLBACKS, customer_guide_section_text as _guide_section, customer_guide_text as _guide_home
 from text_font import (GUIDE as TEXT_FONT_GUIDE, STYLES as TEXT_FONT_STYLES,
     STYLE_NAMES as TEXT_FONT_STYLE_NAMES,
     build_entities as text_font_entities,
@@ -67,7 +67,7 @@ from panel_entry import (
     extract_rich_buttons,
     inline_panel_result,
     is_guide_command_text,
-    is_inline_guide_query,
+    is_inline_guide_query, inline_guide_section,
     is_inline_panel_query,
     is_panel_command_text,
     panel_bot_username,
@@ -429,14 +429,12 @@ def capability_page(title, intro, rows=(), guide="", buttons=(), extra=""):
     return "\n".join(lines).strip()
 
 
-def customer_guide_text():
-    return guide_page(capability_page, rich_button, rich_button_row)
+def customer_guide_text(owner_id: int = 0):
+    return _guide_home(owner_id)
 
 
-def customer_guide_section_text(callback):
-    return guide_section_page(
-        callback, capability_page, rich_button, rich_button_row,
-        support_username=CREATOR_USERNAME)
+def customer_guide_section_text(callback, owner_id: int = 0):
+    return _guide_section(callback, owner_id)
 
 
 def _selection_pairs(items):
@@ -679,7 +677,7 @@ def _rich_message_html_uncached(text: str) -> str:
 
         # Native Telegram Rich Message button rows must not be converted into
         # ordinary paragraphs; preserve their callback/style attributes.
-        if line.startswith("<tg-button-row") or line.startswith("<tg-button "):
+        if line.startswith(("<tg-button-row", "<tg-button ", "<figure>", "<table", "<img ")):
             flush_title()
             flush_table()
             flush_list()
@@ -3682,8 +3680,9 @@ PANEL_POLICY = {
 }
 
 PANEL_CALLBACKS = {
-    "panel", "guide", "guide_start", "guide_panel", "guide_commands",
-    "guide_group", "guide_gems", "guide_reconnect",
+    "panel", "guide", "guide_start", "guide_music", "guide_download",
+    "guide_group", "guide_profile", "guide_text", "guide_games", "guide_gems",
+    "timed_media", "sticker", "call_stats", "text_font",
     "auto_reply", "ar_groups",
     "par_main", "par_toggle", "par_set_text", "par_cooldown",
     "par_exceptions", "par_exception_add", "par_exception_remove",
@@ -4248,8 +4247,8 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
             inline_status = await send_inline_panel(
                 client, entity, bot_username,
                 owner_id=owner_id, context=context,
-                query=INLINE_GUIDE_QUERY if page == "guide" else INLINE_PANEL_QUERY,
-                result_prefix="guide" if page == "guide" else "panel",
+                query=(INLINE_GUIDE_QUERY if page == "guide" else f"guide:{page}" if str(page).startswith("guide_") else INLINE_PANEL_QUERY),
+                result_prefix="guide" if str(page).startswith("guide") else "panel",
             )
         if inline_status == "sent":
             print(f"panel_timing delivery=inline_via_bot ms={int((time.monotonic()-started)*1000)}", flush=True)
@@ -4283,10 +4282,12 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
         # chats are served by the inline route above, with retries.
         if chat_type in {"group", "supergroup", "channel", "bot_private"} \
                 and BOT_TOKEN and http_session is not None:
-            panel_text = (customer_guide_text() if page == "guide"
+            panel_text = (customer_guide_text(owner_id) if page == "guide"
+                          else customer_guide_section_text(page, owner_id)
+                          if str(page).startswith("guide_")
                           else await salf_panel_text(owner_id))
-            panel_markup = (extract_rich_buttons(panel_text)
-                            if page == "guide" else salf_panel_markup())
+            panel_markup = (None if str(page).startswith("guide")
+                            else salf_panel_markup())
             try:
                 direct_result = await bot_send(
                     delivery_chat_id,
@@ -4296,6 +4297,7 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
                     else bind_markup(panel_markup, owner_id),
                     message_thread_id=context.get("message_thread_id"),
                     reply_to_message_id=context.get("discussion_top_id"),
+                    external_buttons=not str(page).startswith("guide"),
                 )
                 if isinstance(direct_result, dict) and direct_result.get("ok"):
                     sent = direct_result.get("result") or {}
@@ -6495,8 +6497,40 @@ async def handle_self_command(event, customer_id: str, text: str,
     if not is_self_author:
         return False
 
-    if normalized == normalize_text("آمار کال"):
+    if normalized in {normalize_text("آمار کال"), normalize_text("آمار تماس")}:
         await call_presence_stats_command(event, user_id)
+        return True
+
+    guide_shortcuts = {
+        "اتصال حساب": "guide_start",
+        "آهنگ": "guide_music",
+        "دانلود رسانه": "guide_download",
+        "رسانه زمان دار": "guide_download",
+        "رسانه زمان‌دار": "guide_download",
+        "خوشامدگویی": "guide_group",
+        "پاسخ گروه": "guide_group",
+        "پاسخ خصوصی": "guide_group",
+        "منشن": "guide_group",
+        "ساعت پروفایل": "guide_profile",
+        "ساعت کانال": "guide_profile",
+        "فونت": "guide_text",
+        "ترجمه": "guide_text",
+        "انیمیشن": "guide_text",
+        "استیکر": "guide_text",
+        "بازی": "guide_games",
+        "بازی ها": "guide_games",
+        "بازی‌ها": "guide_games",
+        "تماس صوتی": "guide_games",
+        "خرید جم": "guide_gems",
+        "دعوت دوستان": "guide_gems",
+        "پشتیبانی": "guide_gems",
+        "کانال فروهر سلف": "guide_gems",
+    }
+    guide_page_name = guide_shortcuts.get(normalized)
+    if guide_page_name:
+        await send_owner_panel(
+            event, customer_id, True, claim_suffix=claim_suffix,
+            page=guide_page_name)
         return True
 
     if normalized in STICKER_COMMAND_ALIASES:
@@ -14668,7 +14702,7 @@ async def _self_features_text_fresh(user_id: int):
 {rich_button_row(rich_button("› منشن اعضا", "tag_members"), rich_button("› دانلود رسانه", "download_media"))}
 {rich_button_row(rich_button("› جستجوی آهنگ", "music_search"), rich_button("› ویدیوی گرد", "video_note"))}
 {rich_button_row(rich_button("› بازی‌های تلگرام", "telegram_games"), rich_button("› حضور در تماس صوتی", "call_presence"))}
-{rich_button_row(rich_button("› فونت متن", "text_font"))}
+{rich_button_row(rich_button("› فونت متن", "text_font"), rich_button("› راهنما", "guide"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel", "primary"))}
 """
 
@@ -16125,7 +16159,7 @@ async def process_bot_message(message: dict, edited: bool = False):
         return
 
     if normalized in {"راهنما", "help"} or is_guide_command_text(text):
-        await bot_send(chat["id"], customer_guide_text())
+        await bot_send(chat["id"], customer_guide_text(user_id), external_buttons=False)
         return
 
 
@@ -16241,10 +16275,11 @@ async def process_inline_query(inline_query: dict):
             except Exception as exc:
                 print(f"Inline panel ensure deferred: {type(exc).__name__}")
         _spawn_callback_task(_ensure_behind_answer())
-    panel_text = (customer_guide_text() if guide_query
+    guide_section = inline_guide_section(inline_query.get("query"))
+    panel_text = (customer_guide_section_text(guide_section, user_id)
+                  if guide_section else customer_guide_text(user_id) if guide_query
                   else await _instant_inline_panel_text(user_id, from_user))
-    panel_markup = (extract_rich_buttons(panel_text) if guide_query
-                    else salf_panel_markup())
+    panel_markup = (None if guide_query else salf_panel_markup())
     rich_html = render_custom_emoji(rich_message_html(panel_text))
     result = await bot_api(
         "answerInlineQuery",
@@ -16421,7 +16456,16 @@ async def process_callback(callback_query: dict, sequence=None,
         return
 
     user_id = int(from_user["id"])
-    bound = parse_bound_callback(data)
+    if data.startswith("gbtn:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3 or not parts[1].isdigit() or int(parts[1]) != user_id:
+            await bot_answer_callback(
+                callback_id, "این راهنما برای صاحب سلف است.", show_alert=True)
+            return
+        data = parts[2]
+        bound = (user_id, data)
+    else:
+        bound = parse_bound_callback(data)
     if bound is not None:
         owner_id, data = bound
         if owner_id != user_id:
@@ -16554,8 +16598,21 @@ async def process_callback(callback_query: dict, sequence=None,
     if data in GUIDE_CALLBACKS:
         await bot_edit(
             chat_id, message_id,
-            customer_guide_text() if data == "guide"
-            else customer_guide_section_text(data))
+            customer_guide_text(user_id) if data == "guide"
+            else customer_guide_section_text(data, user_id),
+            external_buttons=False)
+        return
+
+    if data in {"timed_media", "sticker", "call_stats"}:
+        pages = {
+            "timed_media": ("رسانه زمان‌دار", "عکس و ویدیوی زمان‌دار را در پیام‌های ذخیره‌شده نگه می‌دارد.", [("روشن کردن", "رسانه زمان‌دار روشن"), ("خاموش کردن", "رسانه زمان‌دار خاموش")], "دستور را در پیام‌های ذخیره‌شده بنویسید."),
+            "sticker": ("ساخت استیکر", "از پیام موردنظر استیکر می‌سازد.", [("دستور", "ساخت استیکر")], "روی پیام ریپلای کنید و بنویسید ساخت استیکر."),
+            "call_stats": ("آمار تماس صوتی", "زمان حضور در تماس صوتی را نشان می‌دهد.", [("دستور", "آمار تماس")], "دستور را در گفتگوی مقصد یا پیام خصوصی بنویسید."),
+        }
+        title, intro, rows, note = pages[data]
+        await bot_edit(chat_id, message_id, capability_page(
+            title, intro, rows, note,
+            [rich_button_row(rich_button("‹ بازگشت", "guide", "primary"))]))
         return
 
     if data == "panel_self":
@@ -18967,8 +19024,9 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
 
 _NAVIGATION_CALLBACKS = {
-    "panel", "guide", "guide_start", "guide_panel", "guide_commands",
-    "guide_group", "guide_gems", "guide_reconnect",
+    "panel", "guide", "guide_start", "guide_music", "guide_download",
+    "guide_group", "guide_profile", "guide_text", "guide_games", "guide_gems",
+    "timed_media", "sticker", "call_stats", "text_font",
     "panel_self", "panel_account", "panel_automation",
     "panel_protection", "panel_tools", "panel_system", "panel_close",
     "self_features", "home", "manage", "status", "referral", "shop",
@@ -19019,6 +19077,9 @@ def _callback_is_navigation(data: str) -> bool:
     overwriting it. This is the fix for buttons looking disabled
     for half a minute after one slow group page.
     """
+    if data.startswith("gbtn:"):
+        parts = data.split(":", 2)
+        data = parts[2] if len(parts) == 3 else data
     return data in _NAVIGATION_CALLBACKS or data.startswith(
         _NAVIGATION_PREFIXES)
 

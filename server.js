@@ -8,6 +8,7 @@ import { Pool } from "pg";
 import { generateRegistrationOptions, verifyRegistrationResponse, generateAuthenticationOptions, verifyAuthenticationResponse } from "@simplewebauthn/server";
 import { validateTelegramMiniAppInitData } from "./lib/telegram-miniapp-auth.js";
 import { databasePoolConfig } from "./lib/database-ssl.js";
+import guidePosters from "./guide-posters.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "dist");
 const scrypt = promisify(scryptCallback);
@@ -1417,6 +1418,24 @@ const safePath = (urlPath) => {
 const server = createServer(async (req,res) => {
   try {
     const url = new URL(req.url || "/", `http://localhost:${port}`);
+
+    const posterMatch = url.pathname.match(/^\/guide-posters\/([a-z]+)\.jpg$/);
+    if (posterMatch && (req.method === "GET" || req.method === "HEAD")) {
+      const encoded = guidePosters[posterMatch[1]];
+      if (!encoded) {
+        res.writeHead(404, {"content-type":"text/plain; charset=utf-8"});
+        res.end("not found");
+        return;
+      }
+      const body = Buffer.from(encoded, "base64");
+      res.writeHead(200, {
+        "content-type":"image/jpeg",
+        "content-length":body.length,
+        "cache-control":"public, max-age=31536000, immutable"
+      });
+      res.end(req.method === "HEAD" ? undefined : body);
+      return;
+    }
 
     if (
       (url.pathname === "/bot/webhook" && req.method === "POST") ||

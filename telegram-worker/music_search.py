@@ -28,7 +28,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-SEARCH_COMMANDS = ("سرچ آهنگ", "جستجوی آهنگ", "سرچ موزیک", "جستجوی موزیک")
+SEARCH_COMMANDS = ("سرچ آهنگ", "جستجوی آهنگ", "سرچ موزیک", "جستجوی موزیک", "آهنگ")
 LYRICS_COMMANDS = ("متن آهنگ", "متن ترانه", "متن موزیک")
 FULL_SONG_COMMANDS = {
     "ادامه آهنگ", "نسخه کامل آهنگ", "ادامه موزیک", "نسخه کامل موزیک",

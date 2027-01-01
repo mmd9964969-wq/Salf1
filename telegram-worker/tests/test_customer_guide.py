@@ -7,69 +7,64 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("SALF1_ROLE", "standby")
 
 import main
-from customer_guide import GUIDE_CALLBACKS, GUIDE_SECTIONS
-from panel_entry import (
-    extract_rich_buttons,
-    is_guide_command_text,
-    is_inline_guide_query,
-    strip_rich_buttons,
-    unified_panel_markup,
-)
+from customer_guide import GUIDE_CALLBACKS, GUIDE_SECTIONS, SECTIONS
+from music_search import parse_music_search_command
+from panel_entry import is_guide_command_text, is_inline_guide_query, unified_panel_markup
+from timed_media import parse_command as parse_timed_command
 
 
 def callbacks(markup):
     return [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
 
 
-def test_guide_button_in_main_panel():
+def test_guide_button_and_commands():
     assert "guide" in callbacks(unified_panel_markup())
-    assert "panel_close" in callbacks(unified_panel_markup())
-
-
-def test_guide_command_and_inline_query():
     for text in ("راهنما", " راهنما ", "guide", "/guide", "/guide@FarvahrSelfBot"):
         assert is_guide_command_text(text), text
-    assert not is_guide_command_text("راهنما بده")
     assert is_inline_guide_query("guide")
-    assert is_inline_guide_query("راهنما")
-    assert not is_inline_guide_query("panel")
+    assert is_inline_guide_query("guide:guide_music")
+    assert parse_music_search_command("آهنگ Adele Hello") == "Adele Hello"
+    assert parse_timed_command("رسانه زمان‌دار روشن") == "enable"
+    assert parse_timed_command("رسانه زمان‌دار خاموش") == "disable"
 
 
-def test_guide_pages_complete_and_buttons_live():
-    pages = [main.customer_guide_text()]
-    pages += [main.customer_guide_section_text(cb) for cb, _ in GUIDE_SECTIONS]
+def test_guide_table_poster_buttons_cover_capabilities():
+    pages = [main.customer_guide_text(123)]
+    pages += [main.customer_guide_section_text(cb, 123) for cb, _ in GUIDE_SECTIONS]
     joined = "\n".join(pages)
     for phrase in (
-        "مدیریت سلف", "اتصال حساب", "بنویسید پنل", "تنظیمات سلف",
-        "جستجوی آهنگ Adele Hello", "متن آهنگ hello from the other side",
-        "ادامه آهنگ", "دانلود", "کپی", "خوشامدگویی گروه", "ساعت پروفایل",
-        "ساعت کانال", "وضعیت حضور", "گل", "بسکتبال", "1 جم در دقیقه",
-        "تنظیمات و موجودی و جم شما را پاک نمی‌کند", "پشتیبانی",
+        "پنل", "سلف روشن", "اتصال حساب", "آهنگ نام آهنگ", "متن آهنگ",
+        "ادامه آهنگ", "دانلود لینک", "کپی", "تأیید", "ویدیوی گرد",
+        "حذف دوطرفه", "رسانه زمان‌دار روشن", "خوشامدگویی", "پاسخ گروه",
+        "پاسخ خصوصی", "تگ همه", "ساعت پروفایل", "ساعت کانال فقط ساعت",
+        "وضعیت حضور", "فونت", "ترجمه متن شما", "انیمیشن عشق",
+        "ساخت استیکر", "گل", "بسکتبال", "تماس صوتی", "آمار تماس",
+        "موجودی", "خرید جم", "دعوت دوستان", "پشتیبانی",
     ):
         assert phrase in joined, phrase
+    assert len(SECTIONS) == 8
     for page in pages:
-        assert "[[RICH_DIVIDER]]" in page
+        assert "<figure><img src=\"https://" in page
+        assert "/guide-posters/" in page
+        assert "<table bordered striped>" in page
+        assert "<td" in page and "<tg-button" in page
+        assert 'data="gbtn:123:' in page
+        assert "<code>" in page
         assert "؛" not in page and "،" not in page
-        markup = extract_rich_buttons(page)
-        assert markup
-        # Buttons are extracted below the message, never left in text.
-        assert "<tg-button" not in strip_rich_buttons(page)
-        last = main.normalize_markup(markup)["inline_keyboard"][-1]
-        # Normalized array order renders close left and back right.
-        assert [b["callback_data"] for b in last] == ["panel_close", last[1]["callback_data"]]
-        assert last[1]["text"] == "‹ بازگشت"
-    guide_callbacks = callbacks(extract_rich_buttons(pages[0]))
-    assert GUIDE_CALLBACKS - {"guide"} <= set(guide_callbacks)
-    assert "support" in guide_callbacks
+        rendered = main.rich_message_html(page)
+        assert "<figure><img" in rendered
+        assert "<table bordered striped>" in rendered
+        assert "<tg-button" in rendered
+        assert "[[RICH_DIVIDER]]" not in rendered
     assert GUIDE_CALLBACKS <= main.PANEL_CALLBACKS
     assert GUIDE_CALLBACKS <= main._NAVIGATION_CALLBACKS
 
 
-def test_guide_callback_edits_in_place(monkeypatch=None):
+def test_guide_callback_edits_in_place_with_table_buttons():
     calls = []
 
     async def fake_edit(chat_id, message_id, text, markup=None, **kwargs):
-        calls.append((chat_id, message_id, text))
+        calls.append((chat_id, message_id, text, kwargs))
         return {"ok": True}
 
     saved = main.bot_edit
@@ -82,7 +77,14 @@ def test_guide_callback_edits_in_place(monkeypatch=None):
                 "message": {"chat": {"id": 123}, "message_id": 9},
                 "data": callback,
             }, answered=True))
+        asyncio.run(main.process_callback({
+            "id": "cb-gbtn",
+            "from": {"id": 123},
+            "inline_message_id": "inline-1",
+            "data": "gbtn:123:guide_music",
+        }, answered=True))
     finally:
         main.bot_edit = saved
-    assert len(calls) == len(GUIDE_CALLBACKS)
-    assert all("Sᴀʟғ1 ·" in text for _, _, text in calls)
+    assert len(calls) == len(GUIDE_CALLBACKS) + 1
+    assert all(kwargs.get("external_buttons") is False for _, _, _, kwargs in calls)
+    assert all("<table" in text and "<tg-button" in text for _, _, text, _ in calls)

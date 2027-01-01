@@ -206,7 +206,15 @@ def is_inline_panel_query(query: str | None) -> bool:
 
 def is_inline_guide_query(query: str | None) -> bool:
     normalized = str(query or "").strip().lstrip("/").casefold()
-    return normalized in {"guide", "راهنما"}
+    return normalized in {"guide", "راهنما"} or normalized.startswith("guide:")
+
+
+def inline_guide_section(query: str | None) -> str:
+    normalized = str(query or "").strip().lstrip("/").casefold()
+    if normalized.startswith("guide:"):
+        section = normalized.split(":", 1)[1].strip()
+        return section if section.startswith("guide_") else ""
+    return ""
 
 
 def is_guide_command_text(text: str | None) -> bool:
@@ -305,6 +313,8 @@ def plain_html_text(source: str) -> str:
     text = text.replace("[[RICH_DIVIDER]]", "\n")
     text = _RICH_BUTTON_ROW_RE.sub("", text)
     text = _RICH_BUTTON_RE.sub("", text)
+    text = re.sub(r"<figure>.*?</figure>", "", text, flags=re.S)
+    text = re.sub(r"<img\b[^>]*>", "", text)
     text = re.sub(r"</?(?:p|h[1-6]|li|tr|ul|ol|table|thead|tbody)[^>]*>", "\n", text)
     text = re.sub(r"</?(?:td|th)[^>]*>", " | ", text)
     text = re.sub(r"<hr\s*/?>", "\n", text)
@@ -339,7 +349,7 @@ def inline_panel_result(owner_id: int, rich_html: str, markup: dict,
         "title": title,
         "description": description,
         "input_message_content": content,
-        "reply_markup": bind_markup(markup, owner_id),
+        **({"reply_markup": bind_markup(markup, owner_id)} if markup else {}),
     }
 
 
