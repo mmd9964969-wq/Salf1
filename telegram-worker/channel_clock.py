@@ -663,7 +663,14 @@ def due(last_title, last_at, next_allowed, title, now_mono, force=False,
     if now_mono < float(next_allowed or 0):
         return "flood"
     if not force and last_at is not None:
-        if now_mono - float(last_at) < MIN_INTERVAL_SECONDS:
+        # Inside the boundary window a slightly shorter gap is allowed
+        # once, so an edit that landed late in the window (or the first
+        # edit after a FloodWait) re-anchors to :00 instead of staying
+        # several seconds late every following minute.
+        in_window = (now_epoch is not None
+                     and boundary_wait_seconds(now_epoch) == 0)
+        minimum = 50 if in_window else MIN_INTERVAL_SECONDS
+        if now_mono - float(last_at) < minimum:
             return "cadence"
     if not force and now_epoch is not None:
         if boundary_wait_seconds(now_epoch) > 0:

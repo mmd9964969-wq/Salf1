@@ -138,6 +138,17 @@ class CadenceTests(unittest.TestCase):
             due("A | 16:22", 0, 0, "A | 16:23", 3600,
                 now_epoch=60.5), "apply")
 
+    def test_boundary_edit_reanchors_after_late_window_edit(self):
+        # Previous edit landed at :08 (window end); the next minute
+        # boundary is only 52s later and must still edit on time.
+        self.assertEqual(
+            due("A | 16:22", 1148, 0, "A | 16:23", 1200,
+                now_epoch=1200.0), "apply")
+        # But a much shorter gap inside the window stays blocked.
+        self.assertEqual(
+            due("A | 16:22", 1170, 0, "A | 16:23", 1200,
+                now_epoch=1200.0), "cadence")
+
     def test_force_bypasses_boundary_window(self):
         self.assertEqual(
             due("A | 16:22", 0, 0, "A | 16:23", 3600,

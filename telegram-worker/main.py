@@ -9866,14 +9866,11 @@ async def clock_channel_edit(user_id: int, client, entry: dict,
         # every clock edit; delete it so the channel stays clean.
         # Only the rename we just made (matching title) is removed,
         # and a delete failure never breaks the clock itself.
+        # Only the rename message carried by the edit result is
+        # deleted. A get_messages fallback after every minute edit
+        # adds a Telegram request per channel per minute and feeds
+        # the very FloodWait that makes the clock fall behind.
         service_ids = channel_clock_rename_service_ids(updates, new_title)
-        if not service_ids:
-            try:
-                recent = await client.get_messages(entity, limit=3)
-                service_ids = channel_clock_rename_service_ids(
-                    list(recent or []), new_title)
-            except Exception:
-                service_ids = []
         if service_ids:
             try:
                 await client.delete_messages(entity, service_ids)
@@ -9895,7 +9892,7 @@ async def clock_channel_edit(user_id: int, client, entry: dict,
         clock_channel_next.pop(key, None)
         result["changed"] = True
     elif result.get("reason") == "flood_wait":
-        clock_channel_next[key] = now_mono + int(result.get("seconds") or 60)
+        clock_channel_next[key] = now_mono + int(result.get("seconds") or 60) + 2
         print(f"Channel clock FloodWait for {customer_key(str(user_id))}: "
               f"{int(result.get('seconds') or 0)}s", flush=True)
     elif result.get("reason") == "external_change":
