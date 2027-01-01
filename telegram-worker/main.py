@@ -51,7 +51,14 @@ from member_automation import (
 )
 from call_presence import CallPresenceController, format_duration
 from customer_guide import GUIDE_CALLBACKS, guide_page, guide_section_page
-from text_font import GUIDE as TEXT_FONT_GUIDE, build_entities as text_font_entities, parse_command as parse_text_font_command, showcase_entities as text_font_showcase
+from text_font import (GUIDE as TEXT_FONT_GUIDE, STYLES as TEXT_FONT_STYLES,
+    STYLE_NAMES as TEXT_FONT_STYLE_NAMES,
+    build_entities as text_font_entities,
+    get_auto_style as text_font_get_auto_style,
+    init_text_font_tables,
+    parse_command as parse_text_font_command,
+    save_auto_style as text_font_save_auto_style,
+    showcase_entities as text_font_showcase)
 from panel_entry import (
     INLINE_GUIDE_QUERY,
     INLINE_PANEL_QUERY,
@@ -5713,58 +5720,52 @@ _TEXT_FONT_ENTITY_TYPES = {
 }
 
 
-def text_font_view() -> str:
-    return capability_page(
-        "فونت متن", "متن شما فوری با سبک تلگرام ویرایش می‌شود.",
-        [("دستور", "نام سبک و متن"), ("ریپلای", "فقط نام سبک")],
-        TEXT_FONT_GUIDE,
-        [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))])
+_text_font_auto_cache = {}
 
 
-async def handle_text_font_command(event, customer_id: str, text: str) -> bool:
-    """Owner writes «بولد متن»; the same message edits instantly."""
-    if not getattr(event, "out", False):
-        return False
-    parsed = parse_text_font_command(text)
-    if parsed is None:
-        return False
-    kind, body = parsed
-    message = getattr(event, "message", None)
-    if message is None:
-        return True
-    if not body:
-        # Reply form: format the replied message text in place here.
+async def text_font_auto_style(customer_id):
+    key = str(customer_id)
+    if key not in _text_font_auto_cache:
         try:
-            replied = await message.get_reply_message()
+            _text_font_auto_cache[key] = await text_font_get_auto_style(
+                db_pool, int(customer_id))
         except Exception:
-            replied = None
-        body = str(getattr(replied, "raw_text", "") or "").strip()
-        if not body:
-            await message.edit(TEXT_FONT_GUIDE)
-            return True
-    if kind == "showcase":
-        output, specs = text_font_showcase(body)
-    else:
-        output, specs = body, text_font_entities(kind, body)
-    entities = []
-    for name, offset, length in specs:
-        cls = getattr(tl_types, _TEXT_FONT_ENTITY_TYPES[name], None)
-        if cls is None:
-            continue
-        if name == "pre":
-            entities.append(cls(offset=offset, length=length, language=""))
-        elif name == "quote_expandable":
-            entities.append(cls(offset=offset, length=length, collapsed=True))
-        else:
-            entities.append(cls(offset=offset, length=length))
-    client = clients.get(str(customer_id))
+            _text_font_auto_cache[key] = None
+    return _text_font_auto_cache[key]
+
+
+async def text_font_view(user_id=None, note="") -> str:
+    active = await text_font_auto_style(user_id) if user_id else None
+    rows = [("وضعیت", "فعال" if active else "خاموش"),
+            ("سبک فعال", TEXT_FONT_STYLE_NAMES.get(active, "ندارد")),
+            ("دستور دستی", "نام سبک و متن")]
+    buttons = []
+    for i in range(0, len(TEXT_FONT_STYLES), 2):
+        pair = TEXT_FONT_STYLES[i:i + 2]
+        buttons.append(rich_button_row(*[
+            rich_button(f"› {label}", f"text_font:{kind}",
+                        "success" if kind == active else None)
+            for kind, label in pair]))
+    buttons.append(rich_button_row(
+        rich_button("› خاموش", "text_font:off",
+                    "danger" if active else None)))
+    buttons.append(rich_button_row(
+        rich_button("‹ بازگشت", "self_features", "primary")))
+    guide = TEXT_FONT_GUIDE
+    if note:
+        guide = note + "\n" + guide
+    return capability_page(
+        "فونت متن",
+        "سبک را فعال کنید تا هر متن شما همان ثانیه خودکار ویرایش شود.",
+        rows, guide, buttons)
+
+
+async def _edit_text_font(event, customer_id, kind, body):
+    message = getattr(event, "message", None)
+    if message is None or not body:
+        return False
     try:
-        if client is not None:
-            await client.edit_message(
-                getattr(event, "chat", None) or int(event.chat_id),
-                int(message.id), output, formatting_entities=entities)
-        else:
-            await message.edit(output, formatting_entities=entities)
+        await _edit_text_font(event, customer_id, kind, body)
     except Exception as exc:
         print(f"Text font edit failed: {type(exc).__name__}: {exc}", flush=True)
     return True
@@ -8478,6 +8479,9 @@ async def message_event(event, customer_id: str):
         return
 
     if await handle_self_command(event, customer_id, text):
+        return
+
+    if await handle_text_font_auto(event, customer_id, text):
         return
 
     if event.out:
@@ -17118,7 +17122,24 @@ async def process_callback(callback_query: dict, sequence=None,
         return
 
     if data == "text_font":
-        await bot_edit(chat_id, message_id, text_font_view())
+        await bot_edit(chat_id, message_id, await text_font_view(user_id))
+        return
+
+    if data.startswith("text_font:"):
+        style = data.split(":", 1)[1]
+        if style == "off":
+            await text_font_save_auto_style(db_pool, user_id, None)
+            _text_font_auto_cache[str(user_id)] = None
+            note = "فونت خودکار خاموش شد."
+        elif style in TEXT_FONT_STYLE_NAMES:
+            await text_font_save_auto_style(db_pool, user_id, style)
+            _text_font_auto_cache[str(user_id)] = style
+            note = ("سبک " + TEXT_FONT_STYLE_NAMES[style] +
+                    " فعال شد. هر متن شما همان ثانیه با همین سبک ویرایش می‌شود.")
+        else:
+            note = "سبک انتخاب‌شده معتبر نیست."
+        await bot_edit(chat_id, message_id,
+                       await text_font_view(user_id, note))
         return
 
     if data == "anim" or data.startswith("anim_"):
@@ -19209,6 +19230,7 @@ async def main():
                 )
             try:
                 await init_translation_tables(db_pool)
+                await init_text_font_tables(db_pool)
                 print("Salf1 translation schema ready.")
             except Exception as exc:
                 print(

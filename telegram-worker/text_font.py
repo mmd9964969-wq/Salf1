@@ -25,8 +25,19 @@ COMMANDS = {
     "فونت": "showcase",
 }
 
+STYLES = [
+    ("bold", "بولد"), ("italic", "ایتالیک"),
+    ("underline", "زیرخط"), ("strike", "خط خورده"),
+    ("spoiler", "اسپویلر"), ("code", "مونو"),
+    ("quote", "نقل قول"), ("quote_expandable", "نقل قول تاشو"),
+    ("gradient", "تدریجی"), ("all", "همه سبک"),
+]
+STYLE_NAMES = dict(STYLES)
+
 GUIDE = (
-    "متن را با نام سبک بفرستید تا همان پیام فوری ویرایش شود.\n"
+    "سبک را از همین پنل فعال کنید تا هر متن شما همان ثانیه خودکار با همان سبک ویرایش شود.\n"
+    "برای خاموش کردن دکمه خاموش را بزنید.\n"
+    "دستور دستی هم هست. متن را با نام سبک بفرستید تا همان پیام فوری ویرایش شود.\n"
     "بولد متن\n"
     "ایتالیک متن\n"
     "زیرخط متن\n"
@@ -110,3 +121,37 @@ def showcase_entities(text: str):
         lines.append(line)
         offset += _utf16_len(line) + 1
     return "\n".join(lines), entities
+
+
+async def init_text_font_tables(pool):
+    if pool is None:
+        return
+    await pool.execute(
+        "create table if not exists salf1_text_font_settings("
+        "customer_id bigint primary key, style text not null, "
+        "updated_at timestamptz not null default now())")
+
+
+async def get_auto_style(pool, customer_id):
+    if pool is None:
+        return None
+    row = await pool.fetchrow(
+        "select style from salf1_text_font_settings where customer_id=$1",
+        int(customer_id))
+    style = str(row["style"]) if row else ""
+    return style if style in STYLE_NAMES else None
+
+
+async def save_auto_style(pool, customer_id, style):
+    if pool is None:
+        return
+    if style not in STYLE_NAMES:
+        await pool.execute(
+            "delete from salf1_text_font_settings where customer_id=$1",
+            int(customer_id))
+        return
+    await pool.execute(
+        "insert into salf1_text_font_settings(customer_id,style) "
+        "values($1,$2) on conflict(customer_id) do update "
+        "set style=excluded.style, updated_at=now()",
+        int(customer_id), style)
