@@ -5737,8 +5737,7 @@ async def text_font_auto_style(customer_id):
 async def text_font_view(user_id=None, note="") -> str:
     active = await text_font_auto_style(user_id) if user_id else None
     rows = [("وضعیت", "فعال" if active else "خاموش"),
-            ("سبک فعال", TEXT_FONT_STYLE_NAMES.get(active, "ندارد")),
-            ("دستور دستی", "نام سبک و متن")]
+            ("سبک فعال", TEXT_FONT_STYLE_NAMES.get(active, "ندارد"))]
     buttons = []
     for i in range(0, len(TEXT_FONT_STYLES), 2):
         pair = TEXT_FONT_STYLES[i:i + 2]
@@ -5748,16 +5747,37 @@ async def text_font_view(user_id=None, note="") -> str:
             for kind, label in pair]))
     buttons.append(rich_button_row(
         rich_button("› خاموش", "text_font:off",
-                    "danger" if active else None)))
-    buttons.append(rich_button_row(
+                    "danger" if active else None),
         rich_button("‹ بازگشت", "self_features", "primary")))
-    guide = TEXT_FONT_GUIDE
+    guide = ("سبک را بزنید. هر متن همان ثانیه ویرایش می‌شود.\n"
+             "دستور دستی. روی دستور بزنید تا کپی شود.\n"
+             "<code>بولد سلام</code>\n"
+             "<code>فونت سلام</code>")
     if note:
-        guide = note + "\n" + guide
+        guide = html.escape(note) + "\n" + guide
     return capability_page(
         "فونت متن",
-        "سبک را فعال کنید تا هر متن شما همان ثانیه خودکار ویرایش شود.",
+        "یک سبک فعال کنید تا متن‌های شما خودکار و فوری ویرایش شوند.",
         rows, guide, buttons)
+
+
+def _text_font_entities(kind, body):
+    if kind == "showcase":
+        message, pairs = text_font_showcase(body)
+    else:
+        message, pairs = body, text_font_entities(kind, body)
+    entities = []
+    for entity_kind, offset, length in pairs:
+        cls = getattr(tl_types, _TEXT_FONT_ENTITY_TYPES.get(entity_kind, ""), None)
+        if cls is None:
+            continue
+        if entity_kind == "pre":
+            entities.append(cls(offset, length, ""))
+        elif entity_kind == "quote_expandable":
+            entities.append(cls(offset, length, True))
+        else:
+            entities.append(cls(offset, length))
+    return message, entities
 
 
 async def _edit_text_font(event, customer_id, kind, body):
@@ -5765,10 +5785,52 @@ async def _edit_text_font(event, customer_id, kind, body):
     if message is None or not body:
         return False
     try:
-        await _edit_text_font(event, customer_id, kind, body)
+        text, entities = _text_font_entities(kind, body)
+        await message.edit(text, formatting_entities=entities)
     except Exception as exc:
         print(f"Text font edit failed: {type(exc).__name__}: {exc}", flush=True)
+        return False
     return True
+
+
+def _text_font_own(event, customer_id):
+    return bool(getattr(event, "out", False)) and own_command_sender_ok(
+        getattr(event, "sender_id", None), getattr(event, "chat_id", None),
+        customer_id)
+
+
+async def handle_text_font_command(event, customer_id, text):
+    if not _text_font_own(event, customer_id):
+        return False
+    parsed = parse_text_font_command(text)
+    if parsed is None:
+        return False
+    kind, body = parsed
+    if not body:
+        try:
+            reply = await event.get_reply_message()
+        except Exception:
+            reply = None
+        body = str(getattr(reply, "raw_text", None) or "").strip()
+    if not body:
+        return False
+    return await _edit_text_font(event, customer_id, kind, body)
+
+
+async def handle_text_font_auto(event, customer_id, text):
+    if not _text_font_own(event, customer_id) or not text:
+        return False
+    message = getattr(event, "message", None)
+    if message is None or getattr(message, "media", None):
+        return False
+    if getattr(message, "entities", None):
+        return False
+    if bot_user_id and int(getattr(event, "chat_id", 0) or 0) == int(bot_user_id):
+        return False
+    style = await text_font_auto_style(customer_id)
+    if not style:
+        return False
+    return await _edit_text_font(event, customer_id, style, text)
 
 
 async def handle_animation_command(event, customer_id: str, text: str) -> bool:
