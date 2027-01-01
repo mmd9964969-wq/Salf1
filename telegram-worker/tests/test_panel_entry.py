@@ -36,11 +36,12 @@ class PanelEntryTest(unittest.TestCase):
         # Panel sections and main-menu entries on one screen.
         for expected in (
             "panel_self", "panel_account", "manage", "support",
-            "shop", "channel", "guide", "panel_close",
+            "shop", "channel", "panel_close",
         ):
             self.assertIn(expected, callbacks)
         # It is the main menu itself: no back/home loop button.
         self.assertNotIn("home", callbacks)
+        self.assertNotIn("guide", callbacks)
 
     def test_unified_markup_uses_button_factory(self):
         def factory(text, callback_data, emoji_key=None):

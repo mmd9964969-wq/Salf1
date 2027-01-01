@@ -121,7 +121,7 @@ SECTIONS = [
 ]
 
 SECTION_BY_CALLBACK = {section[0]: section for section in SECTIONS}
-GUIDE_CALLBACKS = {"guide", *SECTION_BY_CALLBACK}
+GUIDE_CALLBACKS = {"guide", "guide_close", *SECTION_BY_CALLBACK}
 GUIDE_SECTIONS = [(section[0], section[1]) for section in SECTIONS]
 
 
@@ -141,7 +141,7 @@ def _button(label: str, callback: str, owner_id: int, style: str = "primary") ->
     # not in reply_markup where the panel binder normally adds it.
     data = f"gbtn:{int(owner_id)}:{callback}"
     return (
-        f'<tg-button type="callback" data="{html.escape(data, quote=True)}" '
+        f'<tg-button type="callback_data" data="{html.escape(data, quote=True)}" '
         f'style="{style}">{html.escape(label)}</tg-button>'
     )
 
@@ -173,13 +173,15 @@ def _table(rows: list[tuple[str, str, str]]) -> str:
     )
 
 
-def _nav(owner_id: int, back_callback: str = "panel") -> str:
-    return (
-        '<table bordered><tr>'
-        f'<td align="center" valign="middle">{_button("› بستن پنل", "panel_close", owner_id)}</td>'
-        f'<td align="center" valign="middle">{_button("‹ بازگشت", back_callback, owner_id)}</td>'
-        "</tr></table>"
-    )
+def _nav(owner_id: int, back_callback: str = "") -> str:
+    cells = [
+        f'<td align="center" valign="middle">{_button("› بستن راهنما", "guide_close", owner_id)}</td>'
+    ]
+    if back_callback:
+        cells.append(
+            f'<td align="center" valign="middle">{_button("‹ بازگشت", back_callback, owner_id)}</td>'
+        )
+    return '<table bordered><tr>' + "".join(cells) + "</tr></table>"
 
 
 def customer_guide_text(owner_id: int = 0) -> str:
@@ -194,7 +196,7 @@ def customer_guide_text(owner_id: int = 0) -> str:
         _table(rows),
         "[[RICH_DIVIDER]]",
         "<blockquote>دستورها را می‌توانید با لمس کردن کپی کنید. برای شروع بنویسید پنل و برای اتصال حساب وارد مدیریت سلف شوید.</blockquote>",
-        _nav(owner_id, "panel"),
+        _nav(owner_id),
     ])
 
 

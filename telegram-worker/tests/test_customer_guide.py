@@ -18,7 +18,7 @@ def callbacks(markup):
 
 
 def test_guide_button_and_commands():
-    assert "guide" in callbacks(unified_panel_markup())
+    assert "guide" not in callbacks(unified_panel_markup())
     for text in ("راهنما", " راهنما ", "guide", "/guide", "/guide@FarvahrSelfBot"):
         assert is_guide_command_text(text), text
     assert is_inline_guide_query("guide")
@@ -87,4 +87,4 @@ def test_guide_callback_edits_in_place_with_table_buttons():
         main.bot_edit = saved
     assert len(calls) == len(GUIDE_CALLBACKS) + 1
     assert all(kwargs.get("external_buttons") is False for _, _, _, kwargs in calls)
-    assert all("<table" in text and "<tg-button" in text for _, _, text, _ in calls)
+    assert all("<table" in text and "<tg-button" in text for _, _, text, _ in calls if "بسته شد" not in text)

@@ -49,8 +49,7 @@ def unified_panel_markup(button_factory=None) -> dict:
              btn("› مدیریت سلف", "manage")],
             [btn("› خرید جم", "shop"),
              btn("› کانال فروهر سلف", "channel")],
-            [btn("› راهنما", "guide"),
-             btn("› بستن پنل", "panel_close")],
+            [btn("› بستن پنل", "panel_close")],
         ]
     }
 

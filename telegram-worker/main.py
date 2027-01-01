@@ -3680,7 +3680,7 @@ PANEL_POLICY = {
 }
 
 PANEL_CALLBACKS = {
-    "panel", "guide", "guide_start", "guide_music", "guide_download",
+    "panel", "guide", "guide_close", "guide_start", "guide_music", "guide_download",
     "guide_group", "guide_profile", "guide_text", "guide_games", "guide_gems",
     "timed_media", "sticker", "call_stats", "text_font",
     "auto_reply", "ar_groups",
@@ -4238,6 +4238,32 @@ async def send_owner_panel(event, customer_id: str, is_owner: bool,
     async with lock:
         started = time.monotonic()
         entity = getattr(event, "chat", None) or destination_id
+
+        # The guide is standalone, never part of the panel. Telegram
+        # rejects external poster media in inline rich results
+        # (EXTERNAL_MEDIA_NOT_SUPPORTED), so «راهنما» is delivered as
+        # its own rich message in the @FarvahrSelfBot private chat,
+        # with the horizontal poster and table buttons intact.
+        if str(page).startswith("guide"):
+            guide_text = (customer_guide_text(owner_id) if page == "guide"
+                          else customer_guide_section_text(page, owner_id))
+            result = await bot_send(owner_id, guide_text, external_buttons=False)
+            if isinstance(result, dict) and result.get("ok"):
+                print(f"guide_timing delivery=standalone_bot ms={int((time.monotonic()-started)*1000)}", flush=True)
+                _spawn_callback_task(_delete_panel_command(
+                    client, entity, message_id, customer_id))
+                _spawn_callback_task(command_audit(
+                    customer_id, command_name, "executed", source="self",
+                    scope="ANYWHERE", chat_id=destination_id, chat_type=chat_type,
+                    message_id=message_id, delivery="standalone_bot"))
+                return True
+            print(f"Guide standalone delivery rejected: {result}", flush=True)
+            await command_audit(
+                customer_id, command_name, "error",
+                reason="guide_not_delivered", source="self", scope="ANYWHERE",
+                chat_id=destination_id, chat_type=chat_type,
+                message_id=message_id, delivery="not_delivered")
+            return False
 
         # The menu itself, right here, through @FarvahrSelfBot. The
         # owner's own «پنل» message is removed once the panel lands so
@@ -14702,7 +14728,7 @@ async def _self_features_text_fresh(user_id: int):
 {rich_button_row(rich_button("› منشن اعضا", "tag_members"), rich_button("› دانلود رسانه", "download_media"))}
 {rich_button_row(rich_button("› جستجوی آهنگ", "music_search"), rich_button("› ویدیوی گرد", "video_note"))}
 {rich_button_row(rich_button("› بازی‌های تلگرام", "telegram_games"), rich_button("› حضور در تماس صوتی", "call_presence"))}
-{rich_button_row(rich_button("› فونت متن", "text_font"), rich_button("› راهنما", "guide"))}
+{rich_button_row(rich_button("› فونت متن", "text_font"), rich_button("› ساعت کانال", "clock_channel"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel", "primary"))}
 """
 
@@ -16124,8 +16150,7 @@ async def process_bot_message(message: dict, edited: bool = False):
                      ("موجودی", gem_balance_text(row, bool(state.get("unlimited"))))],
                     "فعال بودن نشست در فهرست دستگاه‌های تلگرام به‌تنهایی کافی نیست. تنظیمات و موجودی شما حفظ شده است. از مدیریت سلف اتصال حساب را بزنید تا سلف خودکار روشن شود."),
                     {"inline_keyboard": [
-                        [{"text": "› اتصال حساب", "callback_data": "login"},
-                         {"text": "› راهنما", "callback_data": "guide"}],
+                        [{"text": "› اتصال حساب", "callback_data": "login"}],
                         [{"text": "‹ بازگشت", "callback_data": "home"}],
                     ]})
                 return
@@ -16596,6 +16621,13 @@ async def process_callback(callback_query: dict, sequence=None,
         return
 
     if data in GUIDE_CALLBACKS:
+        if data == "guide_close":
+            await bot_edit(
+                chat_id, message_id,
+                "<b>Sᴀʟғ1 · راهنمای فروهر سلف</b>\n\nراهنما بسته شد. "
+                "برای باز کردن دوباره بنویسید راهنما.",
+                external_buttons=False)
+            return
         await bot_edit(
             chat_id, message_id,
             customer_guide_text(user_id) if data == "guide"
@@ -18780,8 +18812,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                     [("حساب تلگرام", "متصل نیست"), ("سلف", "خاموش")],
                     "تنظیمات و موجودی شما حفظ شده است. اتصال حساب را بزنید تا پس از ورود سلف خودکار روشن شود."),
                 {"inline_keyboard": [
-                    [{"text": "› اتصال حساب", "callback_data": "login"},
-                     {"text": "› راهنما", "callback_data": "guide"}],
+                    [{"text": "› اتصال حساب", "callback_data": "login"}],
                     [{"text": "‹ بازگشت", "callback_data": "manage"}],
                 ]},
             )
@@ -19024,7 +19055,7 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
 
 
 _NAVIGATION_CALLBACKS = {
-    "panel", "guide", "guide_start", "guide_music", "guide_download",
+    "panel", "guide", "guide_close", "guide_start", "guide_music", "guide_download",
     "guide_group", "guide_profile", "guide_text", "guide_games", "guide_gems",
     "timed_media", "sticker", "call_stats", "text_font",
     "panel_self", "panel_account", "panel_automation",
@@ -19151,6 +19182,38 @@ async def _run_callback_serialized(callback_query: dict, sequence):
             )
 
 
+async def _guide_standalone_proof_once():
+    """Deliver the standalone guide to the owner once for this version.
+
+    The previous guide never landed (inline external media rejected);
+    this proves the fixed rich delivery with poster and table buttons
+    in the bot private chat and leaves the owner the guide itself.
+    """
+    try:
+        if db_pool is None:
+            return
+        await db_pool.execute(
+            "create table if not exists salf1_guide_delivery_proof "
+            "(version text primary key, delivered_at timestamptz not null default now())")
+        claimed = await db_pool.fetchval(
+            "insert into salf1_guide_delivery_proof(version) values($1) "
+            "on conflict do nothing returning version",
+            "guide-standalone-v1")
+        if not claimed:
+            return
+        for owner_id in sorted(BUILTIN_OWNER_USER_IDS):
+            result = await bot_send(
+                int(owner_id), customer_guide_text(int(owner_id)),
+                external_buttons=False)
+            print(
+                f"guide_proof owner={owner_id} ok="
+                f"{bool(isinstance(result, dict) and result.get('ok'))} "
+                f"result={result if not (isinstance(result, dict) and result.get('ok')) else 'delivered'}",
+                flush=True)
+    except Exception as exc:
+        print(f"Guide proof delivery failed: {type(exc).__name__}: {exc}", flush=True)
+
+
 async def mini_bot_loop():
     global bot_username, bot_user_id, bot_supports_inline
     if STANDBY:
@@ -19204,6 +19267,7 @@ async def mini_bot_loop():
         print(f"Mini bot failed to configure webhook: {webhook_result}")
         return
 
+    _spawn_callback_task(_guide_standalone_proof_once())
     print(f"SALF1 mini bot started as @{bot_username} via webhook")
     print(f"Telegram webhook configured: {webhook_url}")
 
