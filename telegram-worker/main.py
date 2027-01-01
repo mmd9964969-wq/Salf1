@@ -7353,7 +7353,7 @@ async def music_search_page(user_id: int):
         "جستجوی آهنگ",
         "آهنگ را با نام خواننده یا بخشی از متن آن پیدا کنید و فایل کامل را بگیرید.",
         [("وضعیت", "آماده"),
-         ("منبع جستجو", "یوتیوب و ساندکلاود"),
+         ("منبع جستجو", "یوتیوب و ساندکلاود و آدیوس"),
          ("شناسایی متن آهنگ", "فعال"),
          ("کیفیت ارسال", "MP3 با بالاترین کیفیت موجود"),
          ("آهنگ ارسال‌شده", stats["sent"]),
@@ -7805,7 +7805,8 @@ async def _music_process_job(job):
                 caption_lines.append(
                     f"مدت | {music_format_duration(audio.get('duration'))}")
                 source_name = {"youtube": "یوتیوب",
-                               "soundcloud": "ساندکلاود"}.get(
+                               "soundcloud": "ساندکلاود",
+                               "audius": "آدیوس"}.get(
                                    str(audio.get("source") or ""), "منبع آهنگ")
                 caption_lines.append(
                     f"منبع | {html.escape(source_name)}")
@@ -7869,20 +7870,23 @@ async def _music_process_job(job):
                 str(job["session_token"]),
                 "ارسال آهنگ انجام نشد. گزینه دیگری را انتخاب کنید یا "
                 "دوباره جستجو کنید.")
-            if client is not None and client.is_connected():
-                try:
-                    await client.send_message(
-                        "me",
-                        "<b>Sᴀʟғ1 · جستجوی آهنگ</b>\n\n"
-                        "ارسال آهنگ انجام نشد.\n\n"
-                        + RICH_DIVIDER + "\n\n"
-                        "وضعیت : ناموفق\n"
-                        "منبع : یوتیوب و ساندکلاود بررسی شدند\n\n"
-                        + RICH_DIVIDER + "\n\n"
-                        "گزینه دیگری را از پلی‌لیست انتخاب کنید یا دوباره جستجو کنید.",
-                        parse_mode="html", link_preview=False)
-                except Exception:
-                    pass
+            error_text = capability_page(
+                "جستجوی آهنگ",
+                "ارسال آهنگ انجام نشد.",
+                [("وضعیت", "ناموفق"),
+                 ("منبع", "یوتیوب و ساندکلاود و آدیوس بررسی شدند")],
+                "گزینه دیگری را از پلی‌لیست انتخاب کنید یا دوباره جستجو کنید.")
+            sent_error = await bot_send(
+                int(customer_id), error_text,
+                owner_id=int(customer_id), external_buttons=False)
+            if not (isinstance(sent_error, dict) and sent_error.get("ok")):
+                if client is not None and client.is_connected():
+                    try:
+                        await client.send_message(
+                            "me", plain_panel_html(error_text),
+                            parse_mode="html", link_preview=False)
+                    except Exception:
+                        pass
         else:
             _music_wakeup.set()
 
@@ -14892,7 +14896,7 @@ async def salf_panel_text(user_id: int):
     balance_text = gem_balance_text(row, unlimited)
     name = row["first_name"] if row else health.get("username") or "کاربر"
     if not connected:
-        guide = "حساب تلگرام شما هنوز متصل نیست. برای شروع وارد مدیریت سلف شوید و حساب خود را متصل کنید."
+        guide = "حساب تلگرام شما متصل نیست. تنظیمات و موجودی شما حفظ شده است. برای اتصال دوباره وارد مدیریت سلف شوید."
     elif not enabled:
         guide = "حساب شما متصل است. سلف خاموش است. برای روشن کردن سلف وارد مدیریت سلف شوید."
     else:
@@ -14903,7 +14907,7 @@ async def salf_panel_text(user_id: int):
          ("حساب تلگرام", "متصل" if connected else "متصل نیست"),
          ("سلف", "روشن" if enabled else "خاموش"),
          ("طرح", "نامحدود" if unlimited else "رایگان"),
-         ("زمان باقی‌مانده", "∞" if unlimited else trial_remaining_text(row)),
+         ("زمان باقی‌مانده", "∞" if unlimited or has_infinite_gems(row) else trial_remaining_text(row)),
          ("موجودی", balance_text)], guide)
     _panel_text_cache[int(user_id)] = (time.monotonic(), page)
     return page
@@ -18194,6 +18198,11 @@ Telegram نام و Bio را با فونت فایل‌محور نمایش نمی�
                 balance_text = "∞"
                 run_text = "در حال اجرا" if enabled else "متوقف"
                 reason_text = "مالک نامحدود" if enabled else "خاموش‌شده"
+            elif has_infinite_gems(row):
+                test_text = "جم نامحدود"
+                balance_text = gem_balance_text(row)
+                run_text = "در حال اجرا" if enabled else "متوقف"
+                reason_text = "فعال" if enabled else "حساب متصل نیست" if not connected else "توسط کاربر خاموش شده"
             elif not connected:
                 test_text = "قابل بررسی نیست"
                 balance_text = gem_balance_text(row)

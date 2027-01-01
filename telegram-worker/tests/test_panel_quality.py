@@ -431,3 +431,34 @@ def test_pin_tag_input_confirms_in_main_panel():
     assert ok
     assert ("edit_inline", "inline-1", "view:متن منشن ذخیره شد.") in calls
     assert not any(call[0] == "send" for call in calls)
+
+
+def test_infinite_gems_non_owner_panel_remaining_unlimited():
+    class Row(dict):
+        def __getitem__(self, key):
+            return self.get(key)
+    from datetime import datetime, timedelta, timezone
+    row = Row(first_name="hesam", salf_enabled=False, unlimited=False,
+              tron_balance=9223372036854775807, account_connected=False,
+              trial_expires_at=datetime.now(timezone.utc) + timedelta(minutes=18))
+    async def fake_row(cid):
+        return row
+    async def fake_health(cid, force=False):
+        return {"account_connected": False, "bot_presence": "absent",
+                "state": "disconnected", "username": "Isohesam"}
+    async def fake_owner(cid, username=None):
+        return False
+    saved = (main.db_user_cached, main.account_health_snapshot, main.is_owner_account)
+    main.db_user_cached = fake_row
+    main.account_health_snapshot = fake_health
+    main.is_owner_account = fake_owner
+    main._panel_text_cache.pop(7828188684, None)
+    main.account_health_cache.pop("7828188684", None)
+    try:
+        page = asyncio.run(main.salf_panel_text(7828188684))
+    finally:
+        (main.db_user_cached, main.account_health_snapshot, main.is_owner_account) = saved
+    assert "رایگان" in page
+    assert "18 دقیقه" not in page
+    assert page.count("∞") >= 2
+    assert "تنظیمات و موجودی شما حفظ شده است" in page

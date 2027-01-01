@@ -178,7 +178,7 @@ def test_download_falls_back_to_alternative_source(monkeypatch, tmp_path):
     monkeypatch.setattr(music_search, "_download_one_sync", fake_download)
     monkeypatch.setattr(
         music_search, "search_sources_sync",
-        lambda query, limit=10: [{
+        lambda query, **kw: [{
             "url": "https://soundcloud.com/example/hello",
             "title": "Hello", "artist": "Adele", "duration": 295,
             "source": "soundcloud"}])
@@ -197,6 +197,43 @@ def test_music_panel_lyrics_guide_and_button_sides():
     page = source[source.index("async def music_search_page"):
                   source.index("def _music_playlist_text")]
     assert "متن آهنگ hello from the other side" in page
-    assert "یوتیوب و ساندکلاود" in page
+    assert "یوتیوب و ساندکلاود و آدیوس" in page
     assert page.index("‹ بازگشت") < page.index("› بستن پنل")
     assert "؛" not in page and "،" not in page
+
+
+def test_download_skips_youtube_after_bot_check_and_rejects_wrong_song(monkeypatch, tmp_path):
+    import music_search
+    calls = []
+    def fake_download(result, workdir):
+        calls.append(result["url"])
+        if result.get("source") == "youtube":
+            raise RuntimeError("Sign in to confirm you’re not a bot")
+        return {"path": str(tmp_path / "song.mp3"), "title": "Hello",
+                "artist": "Adele", "duration": 295,
+                "url": result["url"], "source": result["source"]}
+    monkeypatch.setattr(music_search, "_download_one_sync", fake_download)
+    monkeypatch.setattr(music_search, "search_sources_sync", lambda query, **kw: [
+        {"url": "https://youtube.com/watch?v=other", "title": "Hello",
+         "artist": "Adele", "duration": 295, "source": "youtube", "score": 99},
+        {"url": "https://soundcloud.com/x/sledgehammer", "title": "Sledgehammer",
+         "artist": "Fifth Harmony", "duration": 200, "source": "soundcloud", "score": 98},
+        {"url": "https://audius.co/x/adele-hello", "title": "Adele Hello",
+         "artist": "Uploader", "duration": 296, "source": "audius", "score": 90},
+    ])
+    audio = music_search.download_audio_sync(
+        {"url": "https://youtube.com/watch?v=x", "title": "Adele Hello {32Bit 192Khz Wav} Hires Audio",
+         "artist": "Guillermo Uploader", "duration": 298, "source": "youtube",
+         "canonical_artist": "Adele", "canonical_title": "Hello",
+         "canonical_duration": 295}, str(tmp_path))
+    assert audio["source"] == "audius"
+    assert calls == ["https://youtube.com/watch?v=x", "https://audius.co/x/adele-hello"]
+
+
+def test_music_error_uses_rich_bot_send_not_raw_divider():
+    main_path = os.path.join(os.path.dirname(__file__), "..", "main.py")
+    source = open(main_path, encoding="utf-8").read()
+    block = source[source.index("error_text = capability_page("):source.index("async def music_loop")]
+    assert "await bot_send(" in block
+    assert "plain_panel_html(error_text)" in block
+    assert "RICH_DIVIDER" not in block

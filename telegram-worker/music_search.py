@@ -141,12 +141,18 @@ def format_duration(seconds: Any) -> str:
 
 
 def clean_title(title: str) -> str:
-    value = " ".join(str(title or "").split())
+    value = " ".join(str(title or "").replace("_", " ").split())
+    value = re.sub(r"[🎵🎶♪♫]", " ", value)
     value = re.sub(
-        r"\s*[\[(](official\s*(music\s*)?(video|audio)|lyrics?|audio|"
-        r"video|hd|4k|mp3)[\])]\s*",
+        r"\s*[\[({](official\s*(music\s*)?(video|audio)|lyrics?|audio|"
+        r"video|hd|4k|mp3|[^\])}]{0,40}(?:bit|khz|flac|wav|hires|hi-res)"
+        r"[^\])}]{0,40})[\])}]\s*",
         " ", value, flags=re.I)
-    return " ".join(value.split()).strip(" -|")[:180]
+    value = re.sub(
+        r"\b(?:32\s*bit|24\s*bit|16\s*bit|192\s*khz|96\s*khz|"
+        r"48\s*khz|44\.1\s*khz|hires|hi-res|flac|wav)\b",
+        " ", value, flags=re.I)
+    return " ".join(value.split()).strip(" -|_")[:180]
 
 
 def split_artist_title(title: str, channel: str = "") -> tuple[str, str]:
@@ -214,12 +220,16 @@ def score_result(query: str, entry: dict, *, source_duration: int = 0,
             score += 8
         if abs(duration - source_duration) <= 20:
             score += 6
+    if any(marker in haystack for marker in (
+            "32bit", "32 bit", "192khz", "192 khz", "hires", "hi res",
+            "flac", "wav", "studio quality")):
+        score -= 28
     wanted = _wanted_versions(query)
     for name, markers in _VERSION_MARKERS.items():
         if name in wanted:
             continue
         if any(normalize_text(marker) in haystack for marker in markers):
-            score -= 16 if name != "lyrics_video" else 4
+            score -= 16 if name != "lyrics_video" else 24
     views = entry.get("view_count") or 0
     try:
         views = int(views)
@@ -264,6 +274,11 @@ def rank_results(query: str, entries: list[dict], *,
                        f"https://www.youtube.com/watch?v={video_id}"),
             "thumbnail": str(entry.get("thumbnail") or ""),
             "source": str(entry.get("source") or "youtube"),
+            "canonical_artist": str(entry.get("canonical_artist") or ""),
+            "canonical_title": str(entry.get("canonical_title") or ""),
+            "canonical_duration": int(float(
+                entry.get("canonical_duration") or 0)),
+            "stream_url": str(entry.get("stream_url") or ""),
             "view_count": int(entry.get("view_count") or 0)
             if str(entry.get("view_count") or "").isdigit() else 0,
         }
@@ -313,6 +328,40 @@ def _search_entries(search: str, source: str, limit: int) -> list[dict]:
     return entries
 
 
+def _search_audius_sync(query: str, limit: int = 20) -> list[dict]:
+    """Audius public search. Its stream endpoint is a third source
+    when YouTube bot-checks the server IP and SoundCloud only has a
+    preview. No account or key is used."""
+    url = "https://discoveryprovider.audius.co/v1/tracks/search?" + \
+        urllib.parse.urlencode({"query": query, "app_name": "FarvahrSelf"})
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "FarvahrSelf/1.0 music search"})
+    with urllib.request.urlopen(request, timeout=25) as response:
+        payload = json.loads(response.read().decode("utf-8", "replace"))
+    entries = []
+    for item in (payload.get("data") or [])[:limit]:
+        track_id = str(item.get("id") or "")
+        title = clean_title(str(item.get("title") or ""))
+        user = item.get("user") or {}
+        handle = str(user.get("handle") or "")
+        slug = str(item.get("slug") or "")
+        if not track_id or not title:
+            continue
+        entries.append({
+            "id": track_id, "title": title,
+            "channel": str(user.get("name") or handle),
+            "uploader": handle,
+            "duration": int(float(item.get("duration") or 0)),
+            "url": f"https://audius.co/{handle}/{slug}" if handle and slug else "",
+            "stream_url": (
+                "https://discoveryprovider.audius.co/v1/tracks/"
+                f"{urllib.parse.quote(track_id)}/stream?app_name=FarvahrSelf"),
+            "thumbnail": "", "source": "audius",
+            "view_count": int(item.get("play_count") or 0),
+        })
+    return entries
+
+
 def search_sources_sync(query: str, *, source_duration: int = 0,
                         preferences: dict[str, float] | None = None,
                         limit: int = MAX_RESULTS) -> list[dict]:
@@ -346,6 +395,10 @@ def search_sources_sync(query: str, *, source_duration: int = 0,
             if key[1] and key not in seen:
                 seen.add(key)
                 entries.append(entry)
+    try:
+        entries.extend(_search_audius_sync(clean_query, max(limit, 20)))
+    except Exception as exc:
+        errors.append(exc)
     if not entries and errors:
         raise errors[-1]
     return rank_results(
@@ -376,6 +429,34 @@ def _lyrics_overlap(query: str, lyrics: str) -> float:
             if " ".join(words[index:index + size]) in lyrics_norm:
                 return score + 30
     return score
+
+
+def _alternative_matches(wanted: dict, item: dict) -> bool:
+    """Same recording check for fallback downloads.
+
+    Prevents a same-channel upload of a different song becoming the
+    fallback merely because the selected upload title was messy.
+    """
+    artist = str(wanted.get("canonical_artist") or wanted.get("artist") or "")
+    title = str(wanted.get("canonical_title") or wanted.get("title") or "")
+    wanted_tokens = set(tokens(f"{artist} {title}"))
+    if not wanted_tokens:
+        return False
+    haystack = normalize_text(
+        f"{item.get('artist') or ''} {item.get('title') or ''} "
+        f"{item.get('channel') or ''}")
+    haystack_latin = transliterate(haystack)
+    matched = sum(1 for token in wanted_tokens
+                  if token in haystack or token in haystack_latin)
+    if matched / len(wanted_tokens) < 0.6:
+        return False
+    wanted_duration = int(float(
+        wanted.get("canonical_duration") or wanted.get("duration") or 0))
+    duration = int(float(item.get("duration") or 0))
+    if wanted_duration >= 90 and duration:
+        if abs(duration - wanted_duration) > max(60, wanted_duration * 0.3):
+            return False
+    return True
 
 
 def lyrics_candidates_sync(lyrics: str) -> list[dict]:
@@ -427,7 +508,7 @@ def lyrics_candidates_sync(lyrics: str) -> list[dict]:
             if title_tokens and not any(
                     token in lyric_norm for token in title_tokens):
                 continue
-            score = 92 - rank * 6
+            score = 108 - rank * 8
             key = (normalize_text(artist), normalize_text(title))
             existing = next((c for c in candidates
                              if (normalize_text(c["artist"]),
@@ -469,10 +550,21 @@ def search_lyrics_sync(lyrics: str, *,
 
     for index, candidate in enumerate(candidates[:3]):
         try:
-            add(search_sources_sync(
+            found = search_sources_sync(
                 f"{candidate['artist']} {candidate['title']}",
-                preferences=preferences, limit=limit),
-                boost=max(0.0, candidate["score"] - index * 12))
+                source_duration=int(candidate.get("duration") or 0),
+                preferences=preferences, limit=limit)
+            for item in found:
+                item["canonical_artist"] = candidate["artist"]
+                item["canonical_title"] = candidate["title"]
+                item["canonical_duration"] = int(
+                    candidate.get("duration") or 0)
+                # Display the identified recording, not an uploader
+                # channel or a quality-junk upload title.
+                if _alternative_matches(candidate, item):
+                    item["artist"] = candidate["artist"]
+                    item["title"] = candidate["title"]
+            add(found, boost=max(0.0, candidate["score"] - index * 12))
         except Exception:
             continue
     if not candidates:
@@ -559,12 +651,49 @@ def extract_audio_tags_sync(path: str) -> dict:
     }
 
 
+def _download_audius_sync(result: dict, workdir: str) -> dict:
+    os.makedirs(workdir, exist_ok=True)
+    raw = Path(workdir) / "audius-source.mp3"
+    request = urllib.request.Request(
+        str(result["stream_url"]),
+        headers={"User-Agent": "FarvahrSelf/1.0 music search"})
+    total = 0
+    with urllib.request.urlopen(request, timeout=120) as response, \
+            raw.open("wb") as handle:
+        while True:
+            chunk = response.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_AUDIO_BYTES:
+                raise LookupError("music_audio_too_large")
+            handle.write(chunk)
+    if total <= 0:
+        raise LookupError("music_audio_unavailable")
+    tags = extract_audio_tags_sync(str(raw))
+    actual_duration = int(tags.get("duration") or 0)
+    expected = int(float(result.get("canonical_duration") or
+                         result.get("duration") or 0))
+    if expected >= 90 and actual_duration and actual_duration < expected * 0.6:
+        raise LookupError("music_preview_only")
+    return {
+        "path": str(raw), "bytes": total, "thumb": "",
+        "title": str(result.get("canonical_title") or result.get("title") or ""),
+        "artist": str(result.get("canonical_artist") or result.get("artist") or ""),
+        "duration": actual_duration or expected,
+        "url": str(result.get("url") or ""),
+        "channel": str(result.get("channel") or ""), "source": "audius",
+    }
+
+
 def _download_one_sync(result: dict, workdir: str) -> dict:
     from yt_dlp import YoutubeDL
 
     url = str(result.get("url") or "")
-    if not url:
+    if not url and not result.get("stream_url"):
         raise LookupError("music_url_missing")
+    if result.get("source") == "audius" and result.get("stream_url"):
+        return _download_audius_sync(result, workdir)
     options = _ydl_options(
         format="bestaudio[filesize<1900M]/bestaudio/best",
         outtmpl=os.path.join(workdir, "%(id)s.%(ext)s"),
@@ -610,10 +739,12 @@ def _download_one_sync(result: dict, workdir: str) -> dict:
                 capture_output=True, timeout=120)
             if done.returncode == 0 and converted.is_file():
                 thumb = converted
-    title = clean_title(str(info.get("track") or result.get("title") or
+    title = clean_title(str(result.get("canonical_title") or
+                            info.get("track") or result.get("title") or
                             info.get("title") or ""))
-    artist = str(info.get("artist") or result.get("artist") or
-                 info.get("channel") or info.get("uploader") or "")
+    artist = str(result.get("canonical_artist") or info.get("artist") or
+                 result.get("artist") or result.get("channel") or
+                 info.get("uploader") or "")
     artist, title = split_artist_title(title, artist) \
         if not result.get("artist") else (artist, title)
     duration = actual_duration or int(float(
@@ -631,40 +762,78 @@ def _download_one_sync(result: dict, workdir: str) -> dict:
 def download_audio_sync(result: dict, workdir: str) -> dict:
     """Selected song, then the same recording from another source.
 
-    A single blocked source (YouTube bot-check on the server IP, a
-    SoundCloud preview, a removed upload) no longer fails the job:
-    the exact artist and title are searched again and up to four
-    full-length alternatives are tried before giving up.
+    YouTube bot-checks datacenter IPs. Once that happens every other
+    YouTube upload will fail the same way, so fallback goes straight
+    to SoundCloud and Audius and only exact artist/title/duration
+    matches are tried. A same-channel different song is rejected.
     """
     attempts = [result]
     seen_urls = {str(result.get("url") or "")}
     last_error: Exception | None = None
-    for index, candidate in enumerate(attempts):
+    youtube_blocked = False
+    alternatives_loaded = False
+    index = 0
+    while index < len(attempts):
+        candidate = attempts[index]
+        if youtube_blocked and candidate.get("source") == "youtube":
+            index += 1
+            continue
         attempt_dir = os.path.join(workdir, f"attempt-{index}")
         os.makedirs(attempt_dir, exist_ok=True)
         try:
             return _download_one_sync(candidate, attempt_dir)
         except Exception as exc:
             last_error = exc
-        if index == 0:
-            query = " ".join(part for part in (
-                str(result.get("artist") or ""),
-                str(result.get("title") or "")) if part).strip()
+            detail = str(exc).casefold()
+            if candidate.get("source") == "youtube" and any(marker in detail for marker in (
+                    "sign in to confirm", "not a bot", "bot-check",
+                    "confirm you’re not a bot", "confirm you're not a bot")):
+                youtube_blocked = True
+        if not alternatives_loaded:
+            alternatives_loaded = True
+            artist = str(result.get("canonical_artist") or
+                         result.get("artist") or "")
+            title = clean_title(str(result.get("canonical_title") or
+                                    result.get("title") or ""))
+            # If artist is really an uploader channel and the title
+            # already carries artist + song, search the clean title.
+            query = title if normalize_text(artist) in normalize_text(title) \
+                else " ".join(part for part in (artist, title) if part).strip()
             if query:
                 try:
-                    for alternative in search_sources_sync(query, limit=10):
-                        url = str(alternative.get("url") or "")
-                        if url and url not in seen_urls:
-                            seen_urls.add(url)
-                            attempts.append(alternative)
-                        if len(attempts) >= 5:
-                            break
+                    found = search_sources_sync(
+                        query,
+                        source_duration=int(float(
+                            result.get("canonical_duration") or
+                            result.get("duration") or 0)),
+                        limit=20)
                 except Exception as exc:
                     last_error = exc
+                    found = []
+                exact = [item for item in found
+                         if _alternative_matches(result, item)]
+                # Non-YouTube first: it is the useful fallback when
+                # the selected source is blocked or preview-only.
+                exact.sort(key=lambda item: (
+                    0 if item.get("source") == "soundcloud" else
+                    1 if item.get("source") == "audius" else 2,
+                    -float(item.get("score") or 0)))
+                for alternative in exact:
+                    url = str(alternative.get("url") or "")
+                    if url and url not in seen_urls:
+                        seen_urls.add(url)
+                        alternative = dict(alternative)
+                        for key in ("canonical_artist", "canonical_title",
+                                    "canonical_duration"):
+                            if result.get(key):
+                                alternative[key] = result[key]
+                        attempts.append(alternative)
+                    if len(attempts) >= 10:
+                        break
+        index += 1
     raise LookupError(
         f"music_download_failed:{type(last_error).__name__}:"
         f"{str(last_error)[:300]}") from last_error
-
 
 def result_label(index: int, item: dict) -> str:
     artist = str(item.get("artist") or "").strip()
@@ -688,7 +857,7 @@ def playlist_lines(session: dict, page: int) -> list[str]:
         artist = str(item.get("artist") or "خواننده نامشخص").strip()
         title = str(item.get("title") or "بدون عنوان").strip()
         channel = str(item.get("channel") or "").strip()
-        source = {"youtube": "یوتیوب", "soundcloud": "ساندکلاود"}.get(
+        source = {"youtube": "یوتیوب", "soundcloud": "ساندکلاود", "audius": "آدیوس"}.get(
             str(item.get("source") or "youtube"), "")
         details = [artist, format_duration(item.get("duration"))]
         # Source only when it adds information beyond the artist name.
