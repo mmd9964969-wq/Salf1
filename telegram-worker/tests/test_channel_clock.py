@@ -3,7 +3,9 @@ import unittest
 from types import SimpleNamespace
 
 from channel_clock import (
+    BOUNDARY_WINDOW_SECONDS,
     MIN_INTERVAL_SECONDS,
+    boundary_wait_seconds,
     apply_title,
     can_edit_channel,
     due,
@@ -121,6 +123,25 @@ class CadenceTests(unittest.TestCase):
 
     def test_flood_wait_blocks_even_forced(self):
         self.assertEqual(due("A", 0, 500, "B", 100, force=True), "flood")
+
+    def test_late_phase_reanchors_to_minute_boundary(self):
+        # An edit at :47 must not repeat at :47 every minute (title a
+        # minute behind most of the time); it waits for :00.
+        self.assertEqual(boundary_wait_seconds(47.0), 13.0)
+        self.assertEqual(boundary_wait_seconds(0.5), 0.0)
+        self.assertEqual(
+            boundary_wait_seconds(float(BOUNDARY_WINDOW_SECONDS)), 0.0)
+        self.assertEqual(
+            due("A | 16:22", 0, 0, "A | 16:23", 3600,
+                now_epoch=47.0), "boundary")
+        self.assertEqual(
+            due("A | 16:22", 0, 0, "A | 16:23", 3600,
+                now_epoch=60.5), "apply")
+
+    def test_force_bypasses_boundary_window(self):
+        self.assertEqual(
+            due("A | 16:22", 0, 0, "A | 16:23", 3600,
+                force=True, now_epoch=47.0), "apply")
 
     def test_force_bypasses_cadence_for_user_action(self):
         self.assertEqual(due("A | 16:22", 100, 0, "16:22", 101, force=True),

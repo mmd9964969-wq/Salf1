@@ -32,6 +32,13 @@ NAME_SEPARATORS = ("|", "-", "·", "—", " ")
 # Telegram rate-limits channel title edits hard: never edit a title
 # more often than this, and only when the rendered minute changed.
 MIN_INTERVAL_SECONDS = 60
+# A minute clock must be anchored to the start of the minute.  If an
+# edit is allowed late in a minute (for example at :47), the 60-second
+# cadence then keeps every later edit at :47, so the title shows the
+# previous minute for most of each minute and looks 1-2 minutes late.
+# Automatic edits therefore run only in this short boundary window;
+# a late/flood-delayed edit waits for the next boundary and re-anchors.
+BOUNDARY_WINDOW_SECONDS = 8
 TITLE_LIMIT = 255
 PAGE_SIZE = 10
 
@@ -625,8 +632,32 @@ def upsert_channel(channels: list[dict], entry: dict) -> list[dict]:
     return result
 
 
-def due(last_title, last_at, next_allowed, title, now_mono, force=False) -> str:
-    """'apply', 'unchanged', 'cadence' or 'flood' for a title edit."""
+def boundary_wait_seconds(now_epoch: float) -> float:
+    """Seconds until an automatic minute-title edit may run.
+
+    Zero inside the first BOUNDARY_WINDOW_SECONDS of a minute;
+    otherwise the delay to the next minute boundary.  Minute
+    boundaries are the same epoch instants for every current UTC
+    offset (including Tehran's +03:30), so no timezone math is needed.
+    """
+    second = float(now_epoch) % 60.0
+    if second <= BOUNDARY_WINDOW_SECONDS:
+        return 0.0
+    return 60.0 - second
+
+
+def due(last_title, last_at, next_allowed, title, now_mono, force=False,
+        now_epoch=None) -> str:
+    """'apply', 'unchanged', 'cadence', 'flood' or 'boundary'.
+
+    ``last_at`` is the monotonic start time of the previous edit
+    request, not its completion time: counting from completion
+    (entity lookup + edit + rename-message cleanup) pushed the phase
+    later every minute.  Automatic edits outside the boundary window
+    return 'boundary' so the phase re-anchors to :00 instead of
+    staying late forever; a user's forced apply bypasses the window
+    but never a FloodWait horizon.
+    """
     if last_title == title:
         return "unchanged"
     if now_mono < float(next_allowed or 0):
@@ -634,6 +665,9 @@ def due(last_title, last_at, next_allowed, title, now_mono, force=False) -> str:
     if not force and last_at is not None:
         if now_mono - float(last_at) < MIN_INTERVAL_SECONDS:
             return "cadence"
+    if not force and now_epoch is not None:
+        if boundary_wait_seconds(now_epoch) > 0:
+            return "boundary"
     return "apply"
 
 
