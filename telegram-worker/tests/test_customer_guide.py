@@ -45,7 +45,7 @@ def test_guide_table_poster_buttons_cover_capabilities():
     assert len(SECTIONS) == 8
     for page in pages:
         assert "<figure><img src=\"https://" in page
-        assert "/guide-posters/" in page
+        assert "/guide-posters/" in page and ".jpg?v=horizontal1" in page
         assert "<table bordered striped>" in page
         assert "<td" in page and "<tg-button" in page
         assert 'data="gbtn:123:' in page

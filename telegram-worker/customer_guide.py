@@ -1,7 +1,7 @@
 """Customer guide for FarvahrSelf.
 
-The guide follows the rich-message sample chosen by the owner: a narrow
-vertical poster inside the text, short explanation, then a table whose
+The guide follows the rich-message sample chosen by the owner: a wide
+short horizontal banner inside the text, short explanation, then a table whose
 cells contain the actual glass buttons.  It covers the customer-facing
 capabilities only.  Owner-only features are intentionally absent.
 """
@@ -147,7 +147,7 @@ def _button(label: str, callback: str, owner_id: int, style: str = "primary") ->
 
 
 def _poster(name: str, title: str) -> str:
-    src = f"{_poster_base()}/{name}.jpg"
+    src = f"{_poster_base()}/{name}.jpg?v=horizontal1"
     return (
         f'<figure><img src="{html.escape(src, quote=True)}"/>'
         f"<figcaption>{html.escape(title)}</figcaption></figure>"
