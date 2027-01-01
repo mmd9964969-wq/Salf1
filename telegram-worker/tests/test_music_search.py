@@ -114,7 +114,7 @@ def test_playlist_text_is_readable_without_crowded_labels():
          "duration": 295},
     ]}
     lines = playlist_lines(session, 0)
-    assert lines == ["1. <b>Hello</b>\nAdele . 4:55"]
+    assert lines == ["1. <b>Hello</b>\nAdele . 4:55 . یوتیوب"]
     assert "خواننده :" not in lines[0]
     assert "مدت :" not in lines[0]
     assert "منبع :" not in lines[0]
@@ -134,3 +134,69 @@ def test_music_buttons_live_inside_text_not_external_keyboard():
     assert "extract_rich_buttons" not in playlist
     # Every music edit path disables the external inline keyboard.
     assert source.count("external_buttons=False") >= 5
+
+
+def test_parse_lyrics_command_persian_english():
+    from music_search import parse_lyrics_command
+    assert parse_lyrics_command(
+        "متن آهنگ hello from the other side") == "hello from the other side"
+    assert parse_lyrics_command("متن ترانه دلم گرفته") == "دلم گرفته"
+    assert parse_lyrics_command("متن آهنگ") == ""
+    assert parse_lyrics_command("سلام متن آهنگ") is None
+
+
+def test_lyrics_overlap_exact_phrase_beats_partial():
+    from music_search import _lyrics_overlap
+    exact = _lyrics_overlap(
+        "hello from the other side",
+        "Hello from the other side I must have called")
+    partial = _lyrics_overlap(
+        "hello from the other side", "hello darkness my old friend")
+    assert exact == 100
+    assert exact > partial
+
+
+def test_ydl_options_enable_node_runtime():
+    import music_search
+    options = music_search._ydl_options()
+    if music_search.shutil.which("node"):
+        assert options["js_runtimes"]["node"]["path"].endswith("node")
+
+
+def test_download_falls_back_to_alternative_source(monkeypatch, tmp_path):
+    import music_search
+    calls = []
+
+    def fake_download(result, workdir):
+        calls.append(result["url"])
+        if "youtube" in result["url"]:
+            raise RuntimeError("Sign in to confirm you are not a bot")
+        return {"path": str(tmp_path / "song.mp3"), "title": "Hello",
+                "artist": "Adele", "duration": 295,
+                "url": result["url"], "source": "soundcloud"}
+
+    monkeypatch.setattr(music_search, "_download_one_sync", fake_download)
+    monkeypatch.setattr(
+        music_search, "search_sources_sync",
+        lambda query, limit=10: [{
+            "url": "https://soundcloud.com/example/hello",
+            "title": "Hello", "artist": "Adele", "duration": 295,
+            "source": "soundcloud"}])
+    audio = music_search.download_audio_sync(
+        {"url": "https://www.youtube.com/watch?v=x", "title": "Hello",
+         "artist": "Adele", "duration": 295, "source": "youtube"},
+        str(tmp_path))
+    assert audio["source"] == "soundcloud"
+    assert len(calls) == 2
+
+
+def test_music_panel_lyrics_guide_and_button_sides():
+    main_path = os.path.join(os.path.dirname(__file__), "..", "main.py")
+    with open(main_path, encoding="utf-8") as handle:
+        source = handle.read()
+    page = source[source.index("async def music_search_page"):
+                  source.index("def _music_playlist_text")]
+    assert "متن آهنگ hello from the other side" in page
+    assert "یوتیوب و ساندکلاود" in page
+    assert page.index("‹ بازگشت") < page.index("› بستن پنل")
+    assert "؛" not in page and "،" not in page

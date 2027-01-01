@@ -23,10 +23,13 @@ import secrets
 import shutil
 import subprocess
 import unicodedata
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 SEARCH_COMMANDS = ("سرچ آهنگ", "جستجوی آهنگ", "سرچ موزیک", "جستجوی موزیک")
+LYRICS_COMMANDS = ("متن آهنگ", "متن ترانه", "متن موزیک")
 FULL_SONG_COMMANDS = {
     "ادامه آهنگ", "نسخه کامل آهنگ", "ادامه موزیک", "نسخه کامل موزیک",
     "کامل آهنگ", "آهنگ کامل",
@@ -101,6 +104,19 @@ def parse_music_search_command(text: str) -> str | None:
             # Query is the owner's exact words after the command.
             words = raw.split()
             return " ".join(words[len(command.split()):]).strip()[:200]
+    return None
+
+
+def parse_lyrics_command(text: str) -> str | None:
+    raw = " ".join(str(text or "").strip().split())
+    normalized = normalize_text(raw)
+    for command in LYRICS_COMMANDS:
+        prefix = normalize_text(command)
+        if normalized == prefix:
+            return ""
+        if normalized.startswith(prefix + " "):
+            words = raw.split()
+            return " ".join(words[len(command.split()):]).strip()[:500]
     return None
 
 
@@ -247,10 +263,11 @@ def rank_results(query: str, entries: list[dict], *,
             "url": str(entry.get("url") or
                        f"https://www.youtube.com/watch?v={video_id}"),
             "thumbnail": str(entry.get("thumbnail") or ""),
+            "source": str(entry.get("source") or "youtube"),
             "view_count": int(entry.get("view_count") or 0)
             if str(entry.get("view_count") or "").isdigit() else 0,
         }
-        item["score"] = round(score_result(
+        item["score"] = round((8 if item["source"] == "youtube" else 0) + score_result(
             query, entry, source_duration=source_duration,
             preference=preferences.get(normalize_text(channel), 0.0)), 2)
         ranked.append(item)
@@ -258,40 +275,227 @@ def rank_results(query: str, entries: list[dict], *,
     return ranked[:limit]
 
 
-def search_youtube_sync(query: str, *, source_duration: int = 0,
+def _ydl_options(**extra) -> dict:
+    """yt-dlp options with the Node runtime already in the image.
+
+    Plain ``pip install yt-dlp`` omits yt-dlp-ejs and yt-dlp enables
+    only Deno by default. The image has Node 22 but no Deno, so
+    YouTube JS challenges were unsolved and formats could vanish on
+    the server even though flat search still returned a playlist.
+    """
+    options = {
+        "quiet": True, "no_warnings": True, "noprogress": True,
+        "socket_timeout": 30, "retries": 3,
+    }
+    node = shutil.which("node")
+    if node:
+        options["js_runtimes"] = {"node": {"path": node}}
+    options.update(extra)
+    return options
+
+
+def _search_entries(search: str, source: str, limit: int) -> list[dict]:
+    from yt_dlp import YoutubeDL
+    options = _ydl_options(
+        extract_flat="in_playlist", skip_download=True, ignoreerrors=True)
+    entries = []
+    with YoutubeDL(options) as ydl:
+        info = ydl.extract_info(search, download=False)
+    for entry in (info or {}).get("entries") or []:
+        if not entry:
+            continue
+        item = dict(entry)
+        item["source"] = source
+        if source == "soundcloud":
+            item["url"] = str(item.get("url") or item.get("webpage_url") or "")
+            item["channel"] = str(item.get("uploader") or item.get("channel") or "")
+        entries.append(item)
+    return entries
+
+
+def search_sources_sync(query: str, *, source_duration: int = 0,
                         preferences: dict[str, float] | None = None,
                         limit: int = MAX_RESULTS) -> list[dict]:
-    """Public YouTube search through yt-dlp; no account or cookies."""
-    from yt_dlp import YoutubeDL
+    """YouTube first, SoundCloud as a real second source.
 
+    One source failing (for example YouTube rejecting the datacenter
+    IP) must not empty the playlist or make every download fail.
+    """
     clean_query = " ".join(str(query or "").split())[:200]
     if not clean_query:
         return []
     wanted = _wanted_versions(clean_query)
-    searches = [clean_query]
+    searches = [(f"ytsearch{max(limit, 20)}:{clean_query}", "youtube")]
     if not wanted:
-        searches.append(f"{clean_query} official audio")
+        searches.append(
+            (f"ytsearch{max(limit, 20)}:{clean_query} official audio",
+             "youtube"))
+    searches.append((f"scsearch{max(limit, 20)}:{clean_query}",
+                     "soundcloud"))
     entries: list[dict] = []
-    seen_ids: set[str] = set()
-    options = {
-        "quiet": True, "no_warnings": True, "noprogress": True,
-        "extract_flat": "in_playlist", "skip_download": True,
-        "socket_timeout": 30, "retries": 3,
-    }
-    with YoutubeDL(options) as ydl:
-        for search in searches:
-            info = ydl.extract_info(
-                f"ytsearch{max(limit, 20)}:{search}", download=False)
-            for entry in (info or {}).get("entries") or []:
-                if not entry:
-                    continue
-                video_id = str(entry.get("id") or "")
-                if video_id and video_id not in seen_ids:
-                    seen_ids.add(video_id)
-                    entries.append(dict(entry))
+    seen: set[tuple[str, str]] = set()
+    errors = []
+    for search, source in searches:
+        try:
+            found = _search_entries(search, source, limit)
+        except Exception as exc:  # keep the other source alive
+            errors.append(exc)
+            continue
+        for entry in found:
+            key = (source, str(entry.get("id") or entry.get("url") or ""))
+            if key[1] and key not in seen:
+                seen.add(key)
+                entries.append(entry)
+    if not entries and errors:
+        raise errors[-1]
     return rank_results(
         clean_query, entries, source_duration=source_duration,
         preferences=preferences, limit=limit)
+
+
+def search_youtube_sync(query: str, **kwargs) -> list[dict]:
+    """Backward-compatible name; now searches every music source."""
+    return search_sources_sync(query, **kwargs)
+
+
+def _lyrics_overlap(query: str, lyrics: str) -> float:
+    query_norm = normalize_text(query)
+    lyrics_norm = normalize_text(lyrics)
+    if not query_norm or not lyrics_norm:
+        return 0.0
+    if query_norm in lyrics_norm:
+        return 100.0
+    query_tokens = tokens(query)
+    if not query_tokens:
+        return 0.0
+    matched = sum(1 for token in query_tokens if token in lyrics_norm)
+    score = 70 * matched / len(query_tokens)
+    words = query_norm.split()
+    for size in (6, 5, 4, 3):
+        for index in range(max(0, len(words) - size + 1)):
+            if " ".join(words[index:index + size]) in lyrics_norm:
+                return score + 30
+    return score
+
+
+def lyrics_candidates_sync(lyrics: str) -> list[dict]:
+    """Exact lyric matches from LRCLIB, best first, never guessed."""
+    clean = " ".join(str(lyrics or "").split())[:500]
+    if len(tokens(clean)) < 3:
+        return []
+    url = "https://lrclib.net/api/search?" + urllib.parse.urlencode(
+        {"q": clean})
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "FarvahrSelf/1.0 music search"})
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:
+        payload = []
+    candidates = []
+    seen = set()
+    for item in payload if isinstance(payload, list) else []:
+        artist = str(item.get("artistName") or "").strip()
+        title = str(item.get("trackName") or item.get("name") or "").strip()
+        plain = str(item.get("plainLyrics") or "")
+        if not artist or not title or not plain:
+            continue
+        score = _lyrics_overlap(clean, plain)
+        key = (normalize_text(artist), normalize_text(title))
+        if score < 45 or key in seen:
+            continue
+        seen.add(key)
+        candidates.append({
+            "artist": artist, "title": title, "score": round(score, 2),
+            "duration": int(float(item.get("duration") or 0)),
+        })
+    # Deezer suggest (through lyrics.ovh) knows the famous recording
+    # behind a lyric fragment even when LRCLIB only has a cover.
+    try:
+        suggest_url = "https://api.lyrics.ovh/suggest/" + urllib.parse.quote(clean)
+        suggest_request = urllib.request.Request(
+            suggest_url, headers={"User-Agent": "FarvahrSelf/1.0 music search"})
+        with urllib.request.urlopen(suggest_request, timeout=25) as response:
+            suggest = json.loads(response.read().decode("utf-8", "replace"))
+        for rank, item in enumerate((suggest.get("data") or [])[:5]):
+            artist = str((item.get("artist") or {}).get("name") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if not artist or not title:
+                continue
+            title_tokens = tokens(title)
+            lyric_norm = normalize_text(clean)
+            if title_tokens and not any(
+                    token in lyric_norm for token in title_tokens):
+                continue
+            score = 92 - rank * 6
+            key = (normalize_text(artist), normalize_text(title))
+            existing = next((c for c in candidates
+                             if (normalize_text(c["artist"]),
+                                 normalize_text(c["title"])) == key), None)
+            if existing:
+                existing["score"] = max(existing["score"], score)
+            else:
+                candidates.append({
+                    "artist": artist, "title": title, "score": score,
+                    "duration": int(float(item.get("duration") or 0))})
+    except Exception:
+        pass
+    candidates.sort(key=lambda item: item["score"], reverse=True)
+    return candidates[:5]
+
+
+def search_lyrics_sync(lyrics: str, *,
+                       preferences: dict[str, float] | None = None,
+                       limit: int = MAX_RESULTS) -> tuple[list[dict], str, str]:
+    """Playlist for a lyric fragment with an honest confidence label."""
+    clean = " ".join(str(lyrics or "").split())[:500]
+    candidates = []
+    try:
+        candidates = lyrics_candidates_sync(clean)
+    except Exception:
+        candidates = []
+    results: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(found, boost=0.0):
+        for item in found:
+            key = (str(item.get("source") or ""), str(item.get("id") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            item = dict(item)
+            item["score"] = round(float(item.get("score") or 0) + boost, 2)
+            results.append(item)
+
+    for index, candidate in enumerate(candidates[:3]):
+        try:
+            add(search_sources_sync(
+                f"{candidate['artist']} {candidate['title']}",
+                preferences=preferences, limit=limit),
+                boost=max(0.0, candidate["score"] - index * 12))
+        except Exception:
+            continue
+    if not candidates:
+        # Quoted lyric search on the audio sources themselves.
+        try:
+            add(search_sources_sync(
+                f'"{clean}" lyrics', preferences=preferences, limit=limit))
+        except Exception:
+            pass
+    results.sort(key=lambda item: float(item.get("score") or 0), reverse=True)
+    results = results[:limit]
+    if candidates and candidates[0]["score"] >= 85 and (
+            len(candidates) == 1
+            or candidates[0]["score"] - candidates[1]["score"] >= 15):
+        confidence = "high"
+    elif candidates:
+        confidence = "medium"
+    else:
+        confidence = "low"
+    label = ""
+    if candidates:
+        label = f"{candidates[0]['artist']} . {candidates[0]['title']}"
+    return results, confidence, label
 
 
 def identification_queries(hints: dict) -> list[str]:
@@ -355,29 +559,29 @@ def extract_audio_tags_sync(path: str) -> dict:
     }
 
 
-def download_audio_sync(result: dict, workdir: str) -> dict:
-    """Highest reasonable audio as MP3 with cover when available."""
+def _download_one_sync(result: dict, workdir: str) -> dict:
     from yt_dlp import YoutubeDL
 
     url = str(result.get("url") or "")
     if not url:
         raise LookupError("music_url_missing")
-    options = {
-        "format": "bestaudio[filesize<1900M]/bestaudio/best",
-        "outtmpl": os.path.join(workdir, "%(id)s.%(ext)s"),
-        "noplaylist": True, "quiet": True, "no_warnings": True,
-        "noprogress": True, "restrictfilenames": True,
-        "retries": 5, "fragment_retries": 5, "socket_timeout": 30,
-        "max_filesize": MAX_AUDIO_BYTES,
-        "writethumbnail": True,
-        "postprocessors": [
+    options = _ydl_options(
+        format="bestaudio[filesize<1900M]/bestaudio/best",
+        outtmpl=os.path.join(workdir, "%(id)s.%(ext)s"),
+        noplaylist=True, restrictfilenames=True,
+        retries=5, fragment_retries=5,
+        max_filesize=MAX_AUDIO_BYTES,
+        writethumbnail=True,
+        postprocessors=[
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
              "preferredquality": "320"},
             {"key": "FFmpegMetadata"},
         ],
-    }
+    )
     with YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=True) or {}
+    if "preview" in str(info.get("format_id") or "").casefold():
+        raise LookupError("music_preview_only")
     mp3s = sorted(
         (p for p in Path(workdir).rglob("*.mp3")
          if p.is_file() and p.stat().st_size > 0),
@@ -385,6 +589,11 @@ def download_audio_sync(result: dict, workdir: str) -> dict:
     if not mp3s:
         raise LookupError("music_audio_unavailable")
     audio = mp3s[0]
+    tags = extract_audio_tags_sync(str(audio))
+    actual_duration = int(tags.get("duration") or 0)
+    expected = int(float(result.get("duration") or 0))
+    if expected >= 90 and actual_duration and actual_duration < expected * 0.6:
+        raise LookupError("music_preview_only")
     thumb = None
     for candidate in sorted(Path(workdir).rglob("*")):
         if candidate.is_file() and candidate.suffix.lower() in {
@@ -407,18 +616,54 @@ def download_audio_sync(result: dict, workdir: str) -> dict:
                  info.get("channel") or info.get("uploader") or "")
     artist, title = split_artist_title(title, artist) \
         if not result.get("artist") else (artist, title)
-    try:
-        duration = int(float(info.get("duration") or
-                             result.get("duration") or 0))
-    except (TypeError, ValueError):
-        duration = 0
+    duration = actual_duration or int(float(
+        info.get("duration") or result.get("duration") or 0))
     return {
         "path": str(audio), "bytes": audio.stat().st_size,
         "thumb": str(thumb) if thumb else "",
         "title": title, "artist": artist, "duration": duration,
         "url": url, "channel": str(info.get("channel") or
                                    result.get("channel") or ""),
+        "source": str(result.get("source") or "youtube"),
     }
+
+
+def download_audio_sync(result: dict, workdir: str) -> dict:
+    """Selected song, then the same recording from another source.
+
+    A single blocked source (YouTube bot-check on the server IP, a
+    SoundCloud preview, a removed upload) no longer fails the job:
+    the exact artist and title are searched again and up to four
+    full-length alternatives are tried before giving up.
+    """
+    attempts = [result]
+    seen_urls = {str(result.get("url") or "")}
+    last_error: Exception | None = None
+    for index, candidate in enumerate(attempts):
+        attempt_dir = os.path.join(workdir, f"attempt-{index}")
+        os.makedirs(attempt_dir, exist_ok=True)
+        try:
+            return _download_one_sync(candidate, attempt_dir)
+        except Exception as exc:
+            last_error = exc
+        if index == 0:
+            query = " ".join(part for part in (
+                str(result.get("artist") or ""),
+                str(result.get("title") or "")) if part).strip()
+            if query:
+                try:
+                    for alternative in search_sources_sync(query, limit=10):
+                        url = str(alternative.get("url") or "")
+                        if url and url not in seen_urls:
+                            seen_urls.add(url)
+                            attempts.append(alternative)
+                        if len(attempts) >= 5:
+                            break
+                except Exception as exc:
+                    last_error = exc
+    raise LookupError(
+        f"music_download_failed:{type(last_error).__name__}:"
+        f"{str(last_error)[:300]}") from last_error
 
 
 def result_label(index: int, item: dict) -> str:
@@ -442,7 +687,9 @@ def playlist_lines(session: dict, page: int) -> list[str]:
         index = start + offset
         artist = str(item.get("artist") or "خواننده نامشخص").strip()
         title = str(item.get("title") or "بدون عنوان").strip()
-        channel = str(item.get("channel") or "یوتیوب").strip()
+        channel = str(item.get("channel") or "").strip()
+        source = {"youtube": "یوتیوب", "soundcloud": "ساندکلاود"}.get(
+            str(item.get("source") or "youtube"), "")
         details = [artist, format_duration(item.get("duration"))]
         # Source only when it adds information beyond the artist name.
         channel_key = normalize_text(channel).replace("-", " ")
@@ -451,6 +698,8 @@ def playlist_lines(session: dict, page: int) -> list[str]:
         artist_key = " ".join(artist_key.split())
         if channel and channel_key not in {artist_key, artist_key + " topic"}:
             details.append(channel)
+        if source:
+            details.append(source)
         lines.append(
             f"{index + 1}. <b>{html.escape(title)}</b>\n"
             + " . ".join(html.escape(part) for part in details if part))

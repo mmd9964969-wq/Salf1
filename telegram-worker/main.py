@@ -185,9 +185,10 @@ from music_search import (
     format_duration as music_format_duration, get_music_session,
     identification_confidence, identification_queries, init_music_tables,
     is_full_song_command, mark_music_job_retry, mark_music_job_sent,
-    music_preferences, music_stats, parse_music_search_command,
-    playlist_lines, rank_results as music_rank_results,
-    record_music_pick, result_label as music_result_label,
+    music_preferences, music_stats, parse_lyrics_command,
+    parse_music_search_command, playlist_lines,
+    rank_results as music_rank_results, record_music_pick,
+    result_label as music_result_label, search_lyrics_sync,
     search_youtube_sync, update_music_session,
 )
 from confirm_command import is_confirm_command
@@ -7320,19 +7321,23 @@ async def music_search_page(user_id: int):
     extra = "\n".join([
         "<code>جستجوی آهنگ جواد عباسی</code>",
         "<code>جستجوی آهنگ Adele Hello</code>",
+        "<code>متن آهنگ hello from the other side</code>",
         "<code>ادامه آهنگ</code>",
     ])
     return capability_page(
         "جستجوی آهنگ",
-        "آهنگ را پیدا کنید و فایل کامل آن را بگیرید.",
+        "آهنگ را با نام خواننده یا بخشی از متن آن پیدا کنید و فایل کامل را بگیرید.",
         [("وضعیت", "آماده"),
-         ("منبع جستجو", "یوتیوب"),
+         ("منبع جستجو", "یوتیوب و ساندکلاود"),
+         ("شناسایی متن آهنگ", "فعال"),
          ("کیفیت ارسال", "MP3 با بالاترین کیفیت موجود"),
          ("آهنگ ارسال‌شده", stats["sent"]),
          ("ناموفق", stats["failed"]),
          ("در صف", stats["pending"])],
-        "بنویسید جستجوی آهنگ و نام خواننده یا آهنگ را بیاورید. پلی‌لیست همان‌جا باز می‌شود. برای نسخه کامل روی ویس یا فایل صوتی ریپلای کنید و بنویسید ادامه آهنگ. دکمه‌ها فقط برای صاحب سلف کار می‌کنند.",
-        [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))],
+        "بنویسید جستجوی آهنگ و نام خواننده یا آهنگ را بیاورید. اگر فقط بخشی از متن آهنگ را می‌دانید بنویسید متن آهنگ و همان بخش را بیاورید. پلی‌لیست همان‌جا باز می‌شود و نزدیک‌ترین گزینه‌ها را نشان می‌دهد. برای نسخه کامل روی ویس یا فایل صوتی ریپلای کنید و بنویسید ادامه آهنگ. دکمه‌ها فقط برای صاحب سلف کار می‌کنند.",
+        [rich_button_row(
+            rich_button("‹ بازگشت", "self_features", "primary"),
+            rich_button("› بستن پنل", "panel_close", "primary"))],
         extra=extra)
 
 def _music_playlist_text(session: dict, page: int | None = None,
@@ -7349,8 +7354,9 @@ def _music_playlist_text(session: dict, page: int | None = None,
     page = int(session.get("page") or 0) if page is None else int(page)
     page = max(0, min(page, total_pages - 1))
     token = str(session.get("token") or "")
-    title = ("نسخه کامل آهنگ" if session.get("kind") == "full_song"
-             else "جستجوی آهنگ")
+    title = {"full_song": "نسخه کامل آهنگ",
+             "lyrics": "شناسایی آهنگ از متن"}.get(
+                 str(session.get("kind") or ""), "جستجوی آهنگ")
     query = html.escape(str(session.get("query") or "").strip())
     status_note = note or str(session.get("note") or "")
     closed = str(session.get("status") or "") == "closed"
@@ -7370,8 +7376,9 @@ def _music_playlist_text(session: dict, page: int | None = None,
     if results and not closed:
         start = page * MUSIC_PAGE_SIZE + 1
         end = min(len(results), start + MUSIC_PAGE_SIZE - 1)
-        lines.append(f"صفحه {page + 1} از {total_pages} · "
-                     f"{len(results)} نتیجه · نمایش {start} تا {end}")
+        lines.append(f"مشخصات : صفحه {page + 1} از {total_pages}")
+        lines.append(f"نتیجه‌ها : {len(results)} آهنگ")
+        lines.append(f"نمایش : {start} تا {end}")
         lines.append("آهنگ مورد نظر را از دکمه زیر همان نتیجه انتخاب کنید.")
     lines.extend(["", RICH_DIVIDER, ""])
 
@@ -7482,19 +7489,30 @@ async def _music_run_search(*, customer_id: str, query: str, entity,
                             auto_pick: bool = False):
     try:
         preferences = await music_preferences(db_pool, int(customer_id))
-        results = await asyncio.wait_for(
-            asyncio.to_thread(
-                search_youtube_sync, query,
-                source_duration=source_duration,
-                preferences=preferences),
-            timeout=120)
+        if kind == "lyrics":
+            results, found_confidence, label = await asyncio.wait_for(
+                asyncio.to_thread(
+                    search_lyrics_sync, query, preferences=preferences),
+                timeout=180)
+            confidence = confidence or found_confidence
+            if label and not note:
+                note = ("نزدیک‌ترین آهنگ شناسایی‌شده " + label + " است."
+                        if confidence == "high" else
+                        "گزینه‌های نزدیک به این متن در پلی‌لیست آمده‌اند.")
+        else:
+            results = await asyncio.wait_for(
+                asyncio.to_thread(
+                    search_youtube_sync, query,
+                    source_duration=source_duration,
+                    preferences=preferences),
+                timeout=120)
     except Exception as exc:
         print({"type": "music.search_failed",
                "customer": customer_key(customer_id),
                "error": type(exc).__name__}, flush=True)
         results = []
-        note = ("جستجو انجام نشد. منبع در دسترس نیست یا نتیجه‌ای "
-                "برای این نام پیدا نشد.")
+        note = ("جستجو انجام نشد. منبع‌ها در دسترس نیستند یا نتیجه‌ای "
+                "برای این متن پیدا نشد. بخش دیگری از متن آهنگ را بنویسید.")
     session = await create_music_session(
         db_pool, customer_id=int(customer_id), kind=kind, query=query,
         results=results, destination_chat_id=destination_chat_id,
@@ -7664,8 +7682,9 @@ async def handle_music_command(event, customer_id: str, text: str) -> bool:
             int(customer_id), chat_id_sender}:
         return False
     query = parse_music_search_command(text)
+    lyrics_query = parse_lyrics_command(text)
     full_song = is_full_song_command(text)
-    if query is None and not full_song:
+    if query is None and lyrics_query is None and not full_song:
         return False
     message = getattr(event, "message", None)
     reply_to = getattr(message, "reply_to", None)
@@ -7702,6 +7721,11 @@ async def handle_music_command(event, customer_id: str, text: str) -> bool:
             event=event, customer_id=customer_id, entity=entity,
             destination_chat_id=destination_chat_id,
             destination_type=destination_type))
+    elif lyrics_query:
+        _spawn_callback_task(_music_run_search(
+            customer_id=customer_id, query=lyrics_query, entity=entity,
+            destination_chat_id=destination_chat_id,
+            destination_type=destination_type, kind="lyrics"))
     elif query:
         _spawn_callback_task(_music_run_search(
             customer_id=customer_id, query=query, entity=entity,
@@ -7712,8 +7736,8 @@ async def handle_music_command(event, customer_id: str, text: str) -> bool:
             customer_id=customer_id, query="", entity=entity,
             destination_chat_id=destination_chat_id,
             destination_type=destination_type,
-            note="نام خواننده یا آهنگ را بعد از «سرچ آهنگ» بنویسید. "
-                 "نمونه : جستجوی آهنگ جواد عباسی"))
+            note="نام خواننده یا آهنگ را بعد از جستجوی آهنگ بنویسید. "
+                 "برای جستجو با متن آهنگ بنویسید متن آهنگ و بخشی از متن را بیاورید."))
     return True
 
 
@@ -7755,8 +7779,11 @@ async def _music_process_job(job):
                         f"عنوان | {html.escape(str(audio['title']))}")
                 caption_lines.append(
                     f"مدت | {music_format_duration(audio.get('duration'))}")
+                source_name = {"youtube": "یوتیوب",
+                               "soundcloud": "ساندکلاود"}.get(
+                                   str(audio.get("source") or ""), "منبع آهنگ")
                 caption_lines.append(
-                    f"منبع | {html.escape(str(audio.get('channel') or 'یوتیوب'))}")
+                    f"منبع | {html.escape(source_name)}")
                 caption_lines.append(f"لینک | {html.escape(str(audio['url']))}")
                 caption = "\n".join(caption_lines)
                 attributes = [tl_types.DocumentAttributeAudio(
@@ -7810,7 +7837,8 @@ async def _music_process_job(job):
             max_attempts=1 if permanent else 3)
         print({"type": "music.failed",
                "customer": customer_key(customer_id),
-               "error": type(exc).__name__, "status": status}, flush=True)
+               "error": type(exc).__name__,
+               "detail": str(exc)[:300], "status": status}, flush=True)
         if status == "failed":
             await _music_update_status(
                 str(job["session_token"]),
@@ -7820,9 +7848,13 @@ async def _music_process_job(job):
                 try:
                     await client.send_message(
                         "me",
-                        "<b>ارسال آهنگ انجام نشد.</b>\n\n"
-                        "منبع در دسترس نیست یا دانلود آن ممکن نشد. "
-                        "نسخه‌ای ساخته نشد.",
+                        "<b>Sᴀʟғ1 · جستجوی آهنگ</b>\n\n"
+                        "ارسال آهنگ انجام نشد.\n\n"
+                        + RICH_DIVIDER + "\n\n"
+                        "وضعیت : ناموفق\n"
+                        "منبع : یوتیوب و ساندکلاود بررسی شدند\n\n"
+                        + RICH_DIVIDER + "\n\n"
+                        "گزینه دیگری را از پلی‌لیست انتخاب کنید یا دوباره جستجو کنید.",
                         parse_mode="html", link_preview=False)
                 except Exception:
                     pass
@@ -16188,8 +16220,12 @@ async def process_callback(callback_query: dict, sequence=None,
         if not session or int(session["customer_id"]) != user_id:
             await bot_edit(
                 chat_id, message_id,
-                "<b>Sᴀʟғ1 · جستجوی آهنگ</b>\n\nاین پلی‌لیست منقضی شده است. "
-                "دوباره بنویسید جستجوی آهنگ و نام خواننده یا آهنگ را بیاورید.")
+                "<b>Sᴀʟғ1 · جستجوی آهنگ</b>\n\n"
+                "این پلی‌لیست منقضی شده است.\n\n"
+                + RICH_DIVIDER + "\n\n"
+                "وضعیت : منقضی\n\n" + RICH_DIVIDER + "\n\n"
+                "دوباره بنویسید جستجوی آهنگ و نام خواننده یا آهنگ را بیاورید. "
+                "برای جستجو با متن بنویسید متن آهنگ و بخشی از متن را بیاورید.")
             return
         if inline_message_id:
             await update_music_session(

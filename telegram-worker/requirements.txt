@@ -4,4 +4,4 @@ asyncpg==0.30.0
 cryptography>=42,<47
 Pillow>=11.3,<13
 py-tgcalls[telethon]==3.0.1
-yt-dlp>=2025.9.26
+yt-dlp[default]>=2025.11.12
