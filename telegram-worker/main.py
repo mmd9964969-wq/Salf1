@@ -51,6 +51,7 @@ from member_automation import (
 )
 from call_presence import CallPresenceController, format_duration
 from customer_guide import GUIDE_CALLBACKS, guide_page, guide_section_page
+from text_font import GUIDE as TEXT_FONT_GUIDE, build_entities as text_font_entities, parse_command as parse_text_font_command, showcase_entities as text_font_showcase
 from panel_entry import (
     INLINE_GUIDE_QUERY,
     INLINE_PANEL_QUERY,
@@ -5701,6 +5702,74 @@ async def _anim_state_input(user_id: int, text: str):
     return None, None
 
 
+
+_TEXT_FONT_ENTITY_TYPES = {
+    "bold": "MessageEntityBold", "italic": "MessageEntityItalic",
+    "underline": "MessageEntityUnderline",
+    "strike": "MessageEntityStrike", "spoiler": "MessageEntitySpoiler",
+    "code": "MessageEntityCode", "pre": "MessageEntityPre",
+    "quote": "MessageEntityBlockquote",
+    "quote_expandable": "MessageEntityBlockquote",
+}
+
+
+def text_font_view() -> str:
+    return capability_page(
+        "فونت متن", "متن شما فوری با سبک تلگرام ویرایش می‌شود.",
+        [("دستور", "نام سبک و متن"), ("ریپلای", "فقط نام سبک")],
+        TEXT_FONT_GUIDE,
+        [rich_button_row(rich_button("‹ بازگشت", "self_features", "primary"))])
+
+
+async def handle_text_font_command(event, customer_id: str, text: str) -> bool:
+    """Owner writes «بولد متن»; the same message edits instantly."""
+    if not getattr(event, "out", False):
+        return False
+    parsed = parse_text_font_command(text)
+    if parsed is None:
+        return False
+    kind, body = parsed
+    message = getattr(event, "message", None)
+    if message is None:
+        return True
+    if not body:
+        # Reply form: format the replied message text in place here.
+        try:
+            replied = await message.get_reply_message()
+        except Exception:
+            replied = None
+        body = str(getattr(replied, "raw_text", "") or "").strip()
+        if not body:
+            await message.edit(TEXT_FONT_GUIDE)
+            return True
+    if kind == "showcase":
+        output, specs = text_font_showcase(body)
+    else:
+        output, specs = body, text_font_entities(kind, body)
+    entities = []
+    for name, offset, length in specs:
+        cls = getattr(tl_types, _TEXT_FONT_ENTITY_TYPES[name], None)
+        if cls is None:
+            continue
+        if name == "pre":
+            entities.append(cls(offset=offset, length=length, language=""))
+        elif name == "quote_expandable":
+            entities.append(cls(offset=offset, length=length, collapsed=True))
+        else:
+            entities.append(cls(offset=offset, length=length))
+    client = clients.get(str(customer_id))
+    try:
+        if client is not None:
+            await client.edit_message(
+                getattr(event, "chat", None) or int(event.chat_id),
+                int(message.id), output, formatting_entities=entities)
+        else:
+            await message.edit(output, formatting_entities=entities)
+    except Exception as exc:
+        print(f"Text font edit failed: {type(exc).__name__}: {exc}", flush=True)
+    return True
+
+
 async def handle_animation_command(event, customer_id: str, text: str) -> bool:
     """Owner-only animation commands on the owner's own message."""
     if not getattr(event, "out", False):
@@ -8397,6 +8466,9 @@ async def message_event(event, customer_id: str):
         return
 
     if await handle_private_auto_reply_command(event, customer_id, text):
+        return
+
+    if await handle_text_font_command(event, customer_id, text):
         return
 
     if await handle_animation_command(event, customer_id, text):
@@ -14530,6 +14602,7 @@ async def _self_features_text_fresh(user_id: int):
 {rich_button_row(rich_button("› منشن اعضا", "tag_members"), rich_button("› دانلود رسانه", "download_media"))}
 {rich_button_row(rich_button("› جستجوی آهنگ", "music_search"), rich_button("› ویدیوی گرد", "video_note"))}
 {rich_button_row(rich_button("› بازی‌های تلگرام", "telegram_games"), rich_button("› حضور در تماس صوتی", "call_presence"))}
+{rich_button_row(rich_button("› فونت متن", "text_font"))}
 {rich_button_row(rich_button("‹ بازگشت", "panel", "primary"))}
 """
 
@@ -17042,6 +17115,10 @@ async def process_callback(callback_query: dict, sequence=None,
                 user_id,
                 "نام کاربری یا شناسه عددی شخص را بفرستید. "
                 "برای لغو بنویسید لغو."))
+        return
+
+    if data == "text_font":
+        await bot_edit(chat_id, message_id, text_font_view())
         return
 
     if data == "anim" or data.startswith("anim_"):
