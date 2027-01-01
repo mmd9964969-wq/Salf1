@@ -50,6 +50,25 @@ from member_automation import (
     MEMBER_RECONCILE_WINDOW_SECONDS,
 )
 from call_presence import CallPresenceController, format_duration
+from smart_group import (
+    ALLOWED_OWNER_ID as SMART_GROUP_OWNER_ID, FEATURE_NAME as SMART_GROUP_NAME,
+    GOALS as SMART_GROUP_GOALS, INBOX_LABELS as SMART_INBOX_LABELS,
+    MODE_LABELS as SMART_MODE_LABELS, MODES as SMART_GROUP_MODES,
+    TONES as SMART_GROUP_TONES, allowed as smart_group_allowed,
+    close_inbox as smart_close_inbox, create_suggestion as smart_create_suggestion,
+    decide_suggestion as smart_decide_suggestion,
+    delete_group_memory as smart_delete_group_memory,
+    delete_member_memory as smart_delete_member_memory,
+    get_inbox as smart_get_inbox, get_settings as smart_get_settings,
+    get_suggestion as smart_get_suggestion,
+    group_topics as smart_group_topics, inbox_reply_text as smart_inbox_reply_text,
+    init_smart_group_tables, list_inbox as smart_list_inbox,
+    list_suggestions as smart_list_suggestions,
+    maybe_create_conversation as smart_maybe_create_conversation,
+    parse_command as parse_smart_group_command,
+    record_join as smart_record_join, record_message as smart_record_message,
+    report as smart_group_report, save_settings as smart_save_settings,
+)
 from panel_entry import (
     INLINE_PANEL_QUERY,
     bind_markup,
@@ -220,12 +239,14 @@ from profile_posts import (
     parse_command as parse_profile_posts_command,
     reorder_profile_posts,
 )
+from database_ssl import database_connect_kwargs
 from runtime_guards import (
     classify_chat_type,
     clock_destination_keys,
     clock_runtime_blocker,
     apply_clock_font,
     is_message_not_modified,
+    is_standby_role,
 )
 from channel_clock import (
     MODE_BESIDE as CHANNEL_CLOCK_BESIDE,
@@ -243,6 +264,7 @@ from channel_clock import (
     import_settings as channel_clock_import,
     discovered_channel_entry,
     is_broadcast_channel,
+    is_own_clock_title as channel_clock_is_own_title,
     merge_discovered_channels,
     own_command_sender_ok,
     minute_config as channel_clock_minute_config,
@@ -279,6 +301,8 @@ API_ID_RAW = os.getenv("TELEGRAM_API_ID", "")
 API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 WORKER_API_TOKEN = os.getenv("WORKER_API_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DATABASE_CONNECT_KWARGS = database_connect_kwargs(DATABASE_URL)
+DATABASE_DSN = DATABASE_CONNECT_KWARGS.pop("dsn", DATABASE_URL)
 BOT_TOKEN = os.getenv("SALF1_BOT_TOKEN", "").strip()
 CREATOR_USERNAME = os.getenv("SALF1_CREATOR_USERNAME", "Jowati").strip().lstrip("@")
 PERMANENT_UNLIMITED_USERNAMES = {"owneralcohol"}
@@ -311,7 +335,14 @@ CHANNEL_USERNAME = os.getenv("SALF1_CHANNEL_USERNAME", "Pers3anSelf").strip().ls
 EVENT_BRIDGE_URL = os.getenv("SALF1_EVENT_BRIDGE_URL", "").strip()
 KEYWORD_ACK_URL = os.getenv("SALF1_KEYWORD_ACK_URL", "").strip()
 ROLE = os.getenv("SALF1_ROLE", "all").strip().lower()
-DB_POOL_MIN = max(2, int(os.getenv("SALF1_DB_POOL_MIN", "2")))
+# Standby/dry-run (SALF1_ROLE=standby): HTTP surface only. Never connect
+# customer Telegram sessions and never call setWebhook, so this instance
+# can run beside the live primary (Railway) for image/host verification.
+STANDBY = is_standby_role(ROLE)
+DB_POOL_MIN = max(1, int(os.getenv("SALF1_DB_POOL_MIN", "2")))
+# Respect the configured maximum: small managed Postgres plans can cap
+# total connections below the old Railway-sized pool. Session advisory
+# locks use dedicated connections outside this pool.
 DB_POOL_MAX = max(DB_POOL_MIN, int(os.getenv("SALF1_DB_POOL_MAX", "12")))
 
 # Central Custom Emoji System.
@@ -2312,13 +2343,18 @@ async def acquire_session_runtime_lock(customer_id: str) -> bool:
 
     conn = None
     try:
-        conn = await db_pool.acquire()
+        # Dedicated connection, never a pooled one: the advisory lock
+        # is held for the whole session lifetime, so taking it from
+        # the pool permanently removes one connection per customer
+        # from every panel render and background loop.
+        conn = await asyncpg.connect(
+            DATABASE_DSN, **DATABASE_CONNECT_KWARGS, timeout=10, command_timeout=10)
         locked = await conn.fetchval(
             "select pg_try_advisory_lock($1::bigint)",
             lock_key,
         )
         if not locked:
-            await db_pool.release(conn)
+            await conn.close()
             return False
 
         session_runtime_lock_connections[customer_id] = conn
@@ -2330,7 +2366,7 @@ async def acquire_session_runtime_lock(customer_id: str) -> bool:
     except Exception as exc:
         if conn is not None:
             try:
-                await db_pool.release(conn)
+                await conn.close()
             except Exception:
                 pass
         print(
@@ -2363,7 +2399,7 @@ async def release_session_runtime_lock(customer_id: str):
         )
     finally:
         try:
-            await db_pool.release(conn)
+            await conn.close()
         except Exception:
             pass
     print(
@@ -3063,6 +3099,7 @@ async def health(request):
         "ok": True,
         "service": "salf1-telegram-worker",
         "role": ROLE,
+        "standby": STANDBY,
         "telegram_configured": configured(),
         "mini_bot_configured": bot_configured(),
         "customers_loaded": len(clients),
@@ -8075,8 +8112,13 @@ async def message_event(event, customer_id: str):
                   f"{type(exc).__name__}: {exc}", flush=True)
         if timed_handled:
             return
+        if text:
+            _spawn_callback_task(handle_smart_group_message(event, customer_id))
         if not text:
             return
+
+    if await handle_smart_group_command(event, customer_id, text):
+        return
 
     if await handle_profile_posts_command(event, customer_id, text):
         return
@@ -8262,6 +8304,12 @@ def attach_events(client: TelegramClient, customer_id: str):
         events.ChatAction,
     )
     client.add_event_handler(
+        lambda event: _spawn_callback_task(
+            handle_smart_group_join(event, customer_id)
+        ),
+        events.ChatAction,
+    )
+    client.add_event_handler(
         lambda update: _spawn_callback_task(
             handle_member_automation_raw_update_safe(update, customer_id)
         ),
@@ -8276,6 +8324,9 @@ def attach_events(client: TelegramClient, customer_id: str):
 
 
 async def init_loaded_sessions():
+    if STANDBY:
+        print("Standby role: customer Telegram sessions are not connected.")
+        return
     if not configured() or db_pool is None:
         return
     rows=await db_pool.fetch(
@@ -8810,6 +8861,21 @@ async def bot_edit(chat_id: int, message_id: int, text: str,
                    reply_markup: dict | None = None,
                    owner_id: int | None = None,
                    external_buttons: bool = True):
+    _edit_started = time.monotonic()
+    try:
+        return await _bot_edit_timed(
+            chat_id, message_id, text, reply_markup,
+            owner_id=owner_id, external_buttons=external_buttons)
+    finally:
+        _edit_ms = int((time.monotonic() - _edit_started) * 1000)
+        if _edit_ms > 1500:
+            print(f"panel_edit_slow ms={_edit_ms}", flush=True)
+
+
+async def _bot_edit_timed(chat_id: int, message_id: int, text: str,
+                          reply_markup: dict | None = None,
+                          owner_id: int | None = None,
+                          external_buttons: bool = True):
     if _callback_is_stale():
         return {"ok": True, "stale": True}
     inline_context = _inline_panel_context.get()
@@ -9522,7 +9588,8 @@ def cch_render(config: dict, entry: dict, now_utc=None,
 
 async def clock_channel_edit(user_id: int, client, entry: dict,
                              title: str, force: bool = False,
-                             check_external: bool = True) -> dict:
+                             check_external: bool = True,
+                             effective: dict | None = None) -> dict:
     """One cadence/FloodWait-guarded channel title edit."""
     key = f"{int(user_id)}:{int(entry['id'])}"
     state = clock_channel_last.get(key) or {}
@@ -9543,10 +9610,13 @@ async def clock_channel_edit(user_id: int, client, entry: dict,
         if not can_edit_channel(entity):
             raise PermissionError("channel_admin_required")
         base = str(entry.get("base_title") or "")
+        eff = effective or {}
         if (check_external and entry.get("enabled")
                 and entry.get("last_title")
-                and current not in (entry["last_title"], new_title, base)
-                and strip_clock_suffix(current) != base):
+                and not channel_clock_is_own_title(
+                    current, entry["last_title"], new_title, base,
+                    mode=eff.get("mode") or entry.get("mode"),
+                    template_only=eff.get("template_only"))):
             external["title"] = current
             raise RuntimeError("external_title_change")
         updates = await client(functions.channels.EditTitleRequest(
@@ -9632,7 +9702,8 @@ async def clock_channels_apply(user_id: int, force: bool = False,
                 return
         result = await clock_channel_edit(
             user_id, client, entry, title, force=force,
-            check_external=not restoring)
+            check_external=not restoring,
+            effective=None if restoring else _eff)
         stamp = local.strftime("%Y-%m-%d %H:%M")
         stats = channel_clock_normalize_stats(entry.get("stats"))
         section_stats = channel_clock_normalize_stats(section.get("stats"))
@@ -12962,6 +13033,553 @@ def _pinned_tag_time_text(value) -> str:
 
 
 
+# ---------------------------------------------------------------------------
+# مدیریت هوشمند گروه: private MVP for Telegram ID 9286109307 only.
+# ---------------------------------------------------------------------------
+_smart_pending_group: dict[int, int] = {}
+_smart_pending_action: dict[int, str] = {}
+
+
+def _smart_back(chat_id=None):
+    if chat_id:
+        return rich_button_row(
+            rich_button("‹ بازگشت", f"smart_group:{int(chat_id)}", "primary"),
+            rich_button("› بستن پنل", "panel_close", "primary"))
+    return rich_button_row(
+        rich_button("‹ بازگشت", "self_features", "primary"),
+        rich_button("› بستن پنل", "panel_close", "primary"))
+
+
+async def smart_groups_view(user_id: int, page: int = 0, note: str = ""):
+    if not smart_group_allowed(user_id):
+        return capability_page("قابلیت‌های سلف", "هر قابلیت را از همین‌جا تنظیم کنید.",
+            [], "قابلیت موردنظر را انتخاب کنید.", [_smart_back()])
+    pending = _smart_pending_group.pop(int(user_id), None)
+    if pending:
+        action = _smart_pending_action.pop(int(user_id), "open")
+        if action == "report":
+            return await smart_report_view(user_id, pending, 7)
+        if action == "inbox":
+            return await smart_inbox_view(user_id, pending)
+        return await smart_group_view(user_id, pending, note)
+    client = clients.get(str(user_id))
+    if client is None or not client.is_connected():
+        return capability_page(SMART_GROUP_NAME,
+            "رشد و نگهداشت گروه با حافظه و پیشنهاد هوشمند انجام می‌شود.",
+            [("حساب تلگرام", "متصل نیست"), ("دسترسی", "فقط حساب مجاز")],
+            "برای انتخاب گروه اول حساب تلگرام را متصل کنید.", [_smart_back()])
+    groups = []
+    try:
+        for dialog in await cached_dialogs(user_id, client, 300):
+            entity = getattr(dialog, "entity", None)
+            if not (getattr(dialog, "is_group", False)
+                    or getattr(entity, "megagroup", False)
+                    or getattr(entity, "gigagroup", False)):
+                continue
+            if not member_automation_is_group(entity):
+                continue
+            groups.append((int(dialog.id),
+                           str(getattr(dialog, "name", "") or dialog.id).strip()[:52]))
+    except Exception as exc:
+        print(f"Smart group listing failed: {type(exc).__name__}")
+        return capability_page("انتخاب گروه",
+            "گروه مدیریت هوشمند را از فهرست گروه‌های حساب انتخاب کنید.",
+            [("فهرست گروه‌ها", "در دسترس نیست")],
+            "اتصال حساب را بررسی کنید و دوباره تلاش کنید.",
+            [rich_button_row(rich_button("› تلاش دوباره", "smart_groups:0", "success")),
+             _smart_back()])
+    if not groups:
+        return capability_page("انتخاب گروه",
+            "گروه مدیریت هوشمند را از فهرست گروه‌های حساب انتخاب کنید.",
+            [("تعداد گروه", 0)], "گروهی در گفتگوهای حساب پیدا نشد.",
+            [rich_button_row(rich_button("› تازه‌سازی", "smart_groups:0", "success")),
+             _smart_back()])
+    shown, start, pages, page = selection_page_slice(
+        [("› " + title, f"smart_group:{group_id}") for group_id, title in groups], page)
+    rows = selection_button_rows(shown)
+    navigation = []
+    if page > 0:
+        navigation.append(rich_button("‹ صفحه قبل", f"smart_groups:{page - 1}", "primary"))
+    if page < pages - 1:
+        navigation.append(rich_button("› صفحه بعد", f"smart_groups:{page + 1}", "primary"))
+    if navigation:
+        rows.append(rich_button_row(*navigation))
+    rows.append(_smart_back())
+    guide = "گروه مورد نظر را انتخاب کنید. تنظیم هر گروه جدا ذخیره می‌شود."
+    if note:
+        guide += " " + html.escape(note)
+    return selection_page("انتخاب گروه",
+        "مدیریت هوشمند هر گروه جدا تنظیم می‌شود و روی گروه‌های دیگر اثر ندارد.",
+        page, pages, len(groups), len(shown), "تعداد گروه", guide, rows,
+        start_index=start)
+
+
+async def smart_group_view(user_id: int, chat_id: int, note: str = ""):
+    if not smart_group_allowed(user_id):
+        return await smart_groups_view(user_id)
+    try:
+        _client, _entity, title = await member_automation_resolve_group(user_id, chat_id)
+    except Exception:
+        title = cached_group_title(user_id, chat_id) or str(chat_id)
+    settings = await smart_get_settings(db_pool, user_id, chat_id, title)
+    if title and settings.get("chat_title") != title:
+        settings["chat_title"] = title
+    data = await smart_group_report(db_pool, user_id, chat_id, 1)
+    learning = settings.get("learning_until")
+    learning_text = "پایان یافته است"
+    if learning and learning > datetime.now(timezone.utc):
+        learning_text = learning.astimezone(ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
+    rows = [
+        ("گروه", html.escape(title)), ("وضعیت", "روشن" if settings["enabled"] else "خاموش"),
+        ("شیوه اجرا", SMART_MODE_LABELS[settings["mode"]]),
+        ("هدف گروه", html.escape(settings["goal"])),
+        ("دوره شناخت", learning_text),
+        ("پیشنهاد تازه", data["suggestions_pending"]),
+        ("صندوق باز", data["open_inbox"]),
+        ("مشارکت امروز", f"{data['messages']} پیام از {data['participants']} عضو"),
+    ]
+    buttons = []
+    if settings["enabled"]:
+        buttons.append(rich_button_row(
+            rich_button("› صندوق مدیر", f"smart_inbox:{int(chat_id)}"),
+            rich_button("› گزارش گروه", f"smart_report:{int(chat_id)}:7")))
+        buttons.append(rich_button_row(
+            rich_button("› پیشنهادهای گفت‌وگو", f"smart_suggestions:{int(chat_id)}"),
+            rich_button("› ساخت پیشنهاد گفت‌وگو", f"smart_conversation:{int(chat_id)}", "success")))
+        buttons.append(rich_button_row(
+            rich_button("› تنظیمات مدیریت هوشمند گروه", f"smart_settings:{int(chat_id)}")))
+        buttons.append(rich_button_row(
+            rich_button("› توقف فوری", f"smart_stop:{int(chat_id)}", "danger")))
+    else:
+        buttons.append(rich_button_row(rich_button(
+            "› روشن کردن مدیریت هوشمند گروه", f"smart_enable:{int(chat_id)}", "success")))
+        buttons.append(rich_button_row(rich_button(
+            "› تنظیمات مدیریت هوشمند گروه", f"smart_settings:{int(chat_id)}")))
+    buttons.append(rich_button_row(
+        rich_button("‹ بازگشت به گروه‌ها", "smart_groups:0", "primary"),
+        rich_button("› بستن پنل", "panel_close", "primary")))
+    guide = "هیچ پیام یا اقدامی در گروه بدون تأیید شما انجام نمی‌شود."
+    if note:
+        guide += " " + html.escape(note)
+    return capability_page(SMART_GROUP_NAME,
+        "وضعیت رشد و نگهداشت گروه در این صفحه دیده می‌شود.",
+        rows, guide, buttons)
+
+
+async def smart_settings_view(user_id: int, chat_id: int, note: str = ""):
+    settings = await smart_get_settings(db_pool, user_id, chat_id)
+    rows = [
+        ("گروه", html.escape(settings.get("chat_title") or str(chat_id))),
+        ("وضعیت", "روشن" if settings["enabled"] else "خاموش"),
+        ("شیوه اجرا", SMART_MODE_LABELS[settings["mode"]]),
+        ("هدف گروه", html.escape(settings["goal"])),
+        ("لحن", html.escape(settings["tone"])),
+        ("اطلاع‌رسانی گروه", "تأیید شده است" if settings["notice_confirmed"] else "تأیید نشده است"),
+        ("ساعت سکوت", f"{settings['quiet_start']} تا {settings['quiet_end']}"),
+        ("سقف شروع گفت‌وگو", f"{settings['daily_limit']} در روز"),
+        ("نگهداری خلاصه", "90 روز"),
+    ]
+    buttons = [
+        rich_button_row(rich_button("› تغییر شیوه اجرا", f"smart_mode:{int(chat_id)}"),
+                        rich_button("› تغییر هدف گروه", f"smart_goal:{int(chat_id)}")),
+        rich_button_row(rich_button("› تغییر لحن", f"smart_tone:{int(chat_id)}"),
+                        rich_button("› تغییر سقف روزانه", f"smart_limit:{int(chat_id)}")),
+        rich_button_row(rich_button(
+            "› لغو تأیید اطلاع‌رسانی" if settings["notice_confirmed"] else "› تأیید اطلاع‌رسانی گروه",
+            f"smart_notice:{int(chat_id)}",
+            "danger" if settings["notice_confirmed"] else "success")),
+        rich_button_row(rich_button("› حذف حافظه گروه", f"smart_delete_memory:{int(chat_id)}", "danger")),
+        _smart_back(chat_id),
+    ]
+    guide = "اجرای خودکار محدود هم هیچ پیامی را بدون تأیید شما در گروه نمی‌فرستد."
+    if note:
+        guide += " " + html.escape(note)
+    return capability_page("تنظیمات مدیریت هوشمند گروه",
+        "مرز اقدام و حافظه گروه در این صفحه تنظیم می‌شود.",
+        rows, guide, buttons)
+
+
+async def smart_inbox_view(user_id: int, chat_id: int, note: str = ""):
+    items = await smart_list_inbox(db_pool, user_id, chat_id)
+    buttons = []
+    extra = []
+    if not items:
+        extra.append("صندوق مدیر خالی است.")
+    for item in items:
+        label = SMART_INBOX_LABELS.get(item["kind"], item["kind"])
+        extra.extend([f"{label} از {html.escape(item['sender_name'] or 'عضو گروه')}",
+                      html.escape(str(item["excerpt"])[:220]), ""])
+        buttons.append(rich_button_row(rich_button(
+            f"› بررسی {label}", f"smart_inbox_item:{int(item['id'])}")))
+    buttons.append(_smart_back(chat_id))
+    guide = "هر مورد را بررسی کنید. پاسخ فقط با تأیید شما ارسال می‌شود."
+    if note:
+        guide += " " + html.escape(note)
+    return capability_page("صندوق مدیر",
+        "سؤال و شکایت و فرصت فروش و هشدار تنش در این صفحه دیده می‌شود.",
+        [("مورد باز", len(items))], guide, buttons,
+        extra=chr(10).join(extra).strip())
+
+
+async def smart_inbox_item_view(user_id: int, inbox_id: int, note: str = ""):
+    item = await smart_get_inbox(db_pool, user_id, inbox_id)
+    if not item:
+        return capability_page("صندوق مدیر", "این مورد پیدا نشد.", [],
+            "به صندوق مدیر برگردید.", [_smart_back()])
+    label = SMART_INBOX_LABELS.get(item["kind"], item["kind"])
+    reply = smart_inbox_reply_text(item["kind"])
+    buttons = [
+        rich_button_row(rich_button("› تأیید و ارسال پاسخ", f"smart_inbox_send:{int(inbox_id)}", "success")),
+        rich_button_row(rich_button("› بستن مورد", f"smart_inbox_close:{int(inbox_id)}"),
+                        rich_button("› حذف حافظه عضو", f"smart_member_delete:{int(inbox_id)}", "danger")),
+        _smart_back(item["chat_id"]),
+    ]
+    guide = "قیمت و موجودی و شرط فروش در پاسخ حدس زده نمی‌شود."
+    if note:
+        guide += " " + html.escape(note)
+    return capability_page(label, "این مورد از پیام‌های گروه تشخیص داده شده است.",
+        [("فرستنده", html.escape(item["sender_name"] or "عضو گروه")),
+         ("وضعیت", "باز" if item["status"] == "open" else "بسته")],
+        guide, buttons,
+        extra=(html.escape(str(item["excerpt"])[:500]) + "\n\nپاسخ آماده\n"
+               + html.escape(reply)))
+
+
+async def smart_suggestions_view(user_id: int, chat_id: int, note: str = ""):
+    items = await smart_list_suggestions(db_pool, user_id, chat_id)
+    buttons = []
+    extra = []
+    if not items:
+        extra.append("پیشنهاد تازه‌ای وجود ندارد.")
+    names = {"conversation": "پیشنهاد شروع گفت‌وگو", "newcomer": "پیشنهاد عضو تازه"}
+    for item in items:
+        extra.extend([names.get(item["kind"], item["kind"]),
+                      html.escape(str(item["reason"])[:220]),
+                      html.escape(str(item["body"])[:300]), ""])
+        buttons.append(rich_button_row(
+            rich_button("› تأیید و ارسال", f"smart_suggestion_send:{int(item['id'])}", "success"),
+            rich_button("› رد پیشنهاد", f"smart_suggestion_reject:{int(item['id'])}", "danger")))
+    buttons.append(_smart_back(chat_id))
+    guide = "متن پیشنهاد فقط با تأیید شما در گروه ارسال می‌شود."
+    if note:
+        guide += " " + html.escape(note)
+    return capability_page("پیشنهادهای گفت‌وگو",
+        "پیشنهادهای آماده برای بررسی مدیر در این صفحه دیده می‌شود.",
+        [("پیشنهاد تازه", len(items))], guide, buttons,
+        extra=chr(10).join(extra).strip())
+
+
+async def smart_report_view(user_id: int, chat_id: int, days: int = 7):
+    data = await smart_group_report(db_pool, user_id, chat_id, days)
+    topics = " و ".join(html.escape(item) for item in data["topics"]) or "داده کافی وجود ندارد"
+    members = " و ".join(
+        html.escape(str(item.get("display_name") or item.get("username") or "عضو"))
+        + f" {int(item.get('message_count') or 0)}"
+        for item in data["top_members"]) or "داده کافی وجود ندارد"
+    buttons = [
+        rich_button_row(rich_button("› گزارش امروز", f"smart_report:{int(chat_id)}:1"),
+                        rich_button("› گزارش 7 روز", f"smart_report:{int(chat_id)}:7")),
+        rich_button_row(rich_button("› گزارش 30 روز", f"smart_report:{int(chat_id)}:30")),
+        _smart_back(chat_id),
+    ]
+    return capability_page("گزارش گروه",
+        "نتیجه فعالیت و نگهداشت گروه در بازه انتخاب‌شده دیده می‌شود.",
+        [("بازه", f"{days} روز گذشته"), ("پیام‌ها", data["messages"]),
+         ("اعضای مشارکت‌کننده", data["participants"]),
+         ("عضو تازه", data["new_members"]),
+         ("سؤال باز", data["questions_open"]),
+         ("شکایت باز", data["complaints_open"]),
+         ("فرصت فروش باز", data["sales_open"]),
+         ("پیشنهاد ارسال‌شده", data["suggestions_sent"]),
+         ("موضوع‌های مهم", topics), ("اعضای فعال", members)],
+        "گزارش برای تصمیم مدیر است و در گروه منتشر نمی‌شود.", buttons)
+
+
+async def smart_send_approved(user_id: int, chat_id: int, text: str,
+                              reply_to: int | None = None):
+    if not smart_group_allowed(user_id):
+        raise PermissionError("smart_group_not_allowed")
+    settings = await smart_get_settings(db_pool, user_id, chat_id)
+    if not settings["enabled"]:
+        raise RuntimeError("مدیریت هوشمند گروه خاموش است.")
+    if not settings["notice_confirmed"]:
+        raise RuntimeError("نخست اطلاع‌رسانی گروه را در تنظیمات تأیید کنید.")
+    client = clients.get(str(user_id))
+    if client is None or not client.is_connected():
+        raise RuntimeError("حساب تلگرام متصل نیست.")
+    entity = await asyncio.wait_for(client.get_entity(int(chat_id)), timeout=8)
+    sent = await client.send_message(entity, text, reply_to=reply_to,
+                                     link_preview=False, parse_mode=None)
+    mark_automation_message(user_id, chat_id, getattr(sent, "id", None))
+    settings["last_action_at"] = datetime.now(timezone.utc)
+    await smart_save_settings(db_pool, user_id, settings)
+    return int(getattr(sent, "id", 0) or 0)
+
+
+async def handle_smart_group_callback(data, user_id, chat_id, message_id):
+    if not (data == "smart_group" or data.startswith("smart_")):
+        return False
+    if not smart_group_allowed(user_id):
+        await bot_edit(chat_id, message_id, await self_features_text(user_id))
+        return True
+    try:
+        if data in {"smart_group", "smart_groups"}:
+            await bot_edit(chat_id, message_id, await smart_groups_view(user_id, 0))
+        elif data.startswith("smart_groups:"):
+            await bot_edit(chat_id, message_id,
+                           await smart_groups_view(user_id, int(data.split(":")[1])))
+        elif data.startswith("smart_group:"):
+            await bot_edit(chat_id, message_id,
+                           await smart_group_view(user_id, int(data.split(":")[1])))
+        elif data.startswith("smart_settings:"):
+            await bot_edit(chat_id, message_id,
+                           await smart_settings_view(user_id, int(data.split(":")[1])))
+        elif data.startswith("smart_inbox_item:"):
+            await bot_edit(chat_id, message_id,
+                           await smart_inbox_item_view(user_id, int(data.split(":")[1])))
+        elif data.startswith("smart_inbox:"):
+            await bot_edit(chat_id, message_id,
+                           await smart_inbox_view(user_id, int(data.split(":")[1])))
+        elif data.startswith("smart_suggestions:"):
+            await bot_edit(chat_id, message_id,
+                           await smart_suggestions_view(user_id, int(data.split(":")[1])))
+        elif data.startswith("smart_report:"):
+            _name, group_id, days = data.split(":")
+            await bot_edit(chat_id, message_id,
+                           await smart_report_view(user_id, int(group_id), int(days)))
+        elif data.startswith(("smart_enable:", "smart_stop:", "smart_mode:",
+                              "smart_goal:", "smart_tone:", "smart_limit:",
+                              "smart_notice:", "smart_conversation:",
+                              "smart_delete_memory:", "smart_delete_confirm:")):
+            action, raw_group = data.split(":", 1)
+            group_id = int(raw_group)
+            settings = await smart_get_settings(db_pool, user_id, group_id)
+            note = ""
+            if action == "smart_enable":
+                if not settings["notice_confirmed"]:
+                    await bot_edit(chat_id, message_id, await smart_settings_view(
+                        user_id, group_id,
+                        "نخست اطلاع‌رسانی گروه را تأیید کنید. متن اطلاع‌رسانی را در گروه یا قوانین قرار دهید."))
+                    return True
+                settings["enabled"] = True
+                if not settings.get("learning_until"):
+                    settings["learning_until"] = datetime.now(timezone.utc) + timedelta(days=7)
+                note = "مدیریت هوشمند گروه روشن شد. دوره شناخت 7 روزه آغاز شده است."
+            elif action == "smart_stop":
+                settings["enabled"] = False
+                note = "اقدام‌های خودکار این گروه متوقف شد."
+            elif action == "smart_mode":
+                index = SMART_GROUP_MODES.index(settings["mode"])
+                settings["mode"] = SMART_GROUP_MODES[(index + 1) % len(SMART_GROUP_MODES)]
+                note = "شیوه اجرا تغییر کرد."
+            elif action == "smart_goal":
+                index = SMART_GROUP_GOALS.index(settings["goal"])
+                settings["goal"] = SMART_GROUP_GOALS[(index + 1) % len(SMART_GROUP_GOALS)]
+                note = "هدف گروه تغییر کرد."
+            elif action == "smart_tone":
+                index = SMART_GROUP_TONES.index(settings["tone"])
+                settings["tone"] = SMART_GROUP_TONES[(index + 1) % len(SMART_GROUP_TONES)]
+                note = "لحن گروه تغییر کرد."
+            elif action == "smart_limit":
+                settings["daily_limit"] = 1 + (int(settings["daily_limit"]) % 5)
+                note = "سقف روزانه تغییر کرد."
+            elif action == "smart_notice":
+                settings["notice_confirmed"] = not settings["notice_confirmed"]
+                if not settings["notice_confirmed"]:
+                    settings["enabled"] = False
+                note = ("اطلاع‌رسانی گروه تأیید شد." if settings["notice_confirmed"]
+                        else "تأیید اطلاع‌رسانی لغو و قابلیت خاموش شد.")
+            elif action == "smart_conversation":
+                _suggestion, note = await smart_maybe_create_conversation(
+                    db_pool, user_id, group_id, force=True)
+                await bot_edit(chat_id, message_id,
+                               await smart_suggestions_view(user_id, group_id, note))
+                return True
+            elif action == "smart_delete_memory":
+                await bot_edit(chat_id, message_id, capability_page(
+                    "حذف حافظه گروه", "حافظه و صندوق و پیشنهادهای این گروه پاک می‌شود.",
+                    [("گروه", html.escape(settings.get("chat_title") or str(group_id)))],
+                    "این کار برگشت‌پذیر نیست و قابلیت خاموش می‌شود.",
+                    [rich_button_row(rich_button(
+                        "› تأیید حذف حافظه گروه", f"smart_delete_confirm:{group_id}", "danger")),
+                     _smart_back(group_id)]))
+                return True
+            elif action == "smart_delete_confirm":
+                await smart_delete_group_memory(db_pool, user_id, group_id)
+                await bot_edit(chat_id, message_id, await smart_group_view(
+                    user_id, group_id, "حافظه گروه حذف و قابلیت خاموش شد."))
+                return True
+            await smart_save_settings(db_pool, user_id, settings)
+            view = (await smart_group_view(user_id, group_id, note)
+                    if action in {"smart_enable", "smart_stop"}
+                    else await smart_settings_view(user_id, group_id, note))
+            await bot_edit(chat_id, message_id, view)
+        elif data.startswith("smart_suggestion_send:"):
+            suggestion_id = int(data.split(":")[1])
+            item = await smart_get_suggestion(db_pool, user_id, suggestion_id)
+            if not item or item["status"] != "pending":
+                raise RuntimeError("این پیشنهاد دیگر در انتظار بررسی نیست.")
+            sent_id = await smart_send_approved(
+                user_id, item["chat_id"], item["body"])
+            await smart_decide_suggestion(
+                db_pool, user_id, suggestion_id, "sent", sent_id)
+            await bot_edit(chat_id, message_id, await smart_suggestions_view(
+                user_id, item["chat_id"], "پیشنهاد در گروه ارسال شد."))
+        elif data.startswith("smart_suggestion_reject:"):
+            suggestion_id = int(data.split(":")[1])
+            item = await smart_get_suggestion(db_pool, user_id, suggestion_id)
+            if item:
+                await smart_decide_suggestion(db_pool, user_id, suggestion_id, "rejected")
+            await bot_edit(chat_id, message_id, await smart_suggestions_view(
+                user_id, item["chat_id"] if item else chat_id, "پیشنهاد رد شد."))
+        elif data.startswith("smart_inbox_send:"):
+            inbox_id = int(data.split(":")[1])
+            item = await smart_get_inbox(db_pool, user_id, inbox_id)
+            if not item or item["status"] != "open":
+                raise RuntimeError("این مورد دیگر باز نیست.")
+            await smart_send_approved(
+                user_id, item["chat_id"], smart_inbox_reply_text(item["kind"]),
+                reply_to=int(item["message_id"]))
+            await smart_close_inbox(db_pool, user_id, inbox_id, "answered")
+            await bot_edit(chat_id, message_id, await smart_inbox_view(
+                user_id, item["chat_id"], "پاسخ ارسال و مورد بسته شد."))
+        elif data.startswith("smart_inbox_close:"):
+            inbox_id = int(data.split(":")[1])
+            item = await smart_get_inbox(db_pool, user_id, inbox_id)
+            if item:
+                await smart_close_inbox(db_pool, user_id, inbox_id)
+            await bot_edit(chat_id, message_id, await smart_inbox_view(
+                user_id, item["chat_id"] if item else chat_id, "مورد بسته شد."))
+        elif data.startswith("smart_member_delete:"):
+            inbox_id = int(data.split(":")[1])
+            item = await smart_get_inbox(db_pool, user_id, inbox_id)
+            if item and item.get("sender_id"):
+                await smart_delete_member_memory(
+                    db_pool, user_id, item["chat_id"], item["sender_id"])
+            await bot_edit(chat_id, message_id, await smart_inbox_view(
+                user_id, item["chat_id"] if item else chat_id,
+                "حافظه عضو حذف شد و دیگر جمع‌آوری نمی‌شود."))
+        else:
+            await bot_edit(chat_id, message_id, await smart_groups_view(user_id, 0))
+    except Exception as exc:
+        print({"type": "smart_group.callback_error", "error": type(exc).__name__},
+              flush=True)
+        await bot_edit(chat_id, message_id, capability_page(
+            SMART_GROUP_NAME, "انجام کار ممکن نشد.",
+            [("نتیجه", "هیچ اقدامی در گروه انجام نشده است")],
+            html.escape(str(exc)[:300]),
+            [rich_button_row(rich_button("› تلاش دوباره", "smart_group", "success")),
+             _smart_back()]))
+    return True
+
+
+async def handle_smart_group_command(event, customer_id: str, text: str) -> bool:
+    action = parse_smart_group_command(text)
+    if action is None:
+        return False
+    if not smart_group_allowed(customer_id):
+        return False
+    if not getattr(event, "out", False):
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    if sender_id is not None and int(sender_id) != SMART_GROUP_OWNER_ID:
+        return False
+    chat_id = int(getattr(event, "chat_id", 0) or 0)
+    if chat_id and chat_id != SMART_GROUP_OWNER_ID:
+        _smart_pending_group[SMART_GROUP_OWNER_ID] = chat_id
+        _smart_pending_action[SMART_GROUP_OWNER_ID] = action
+    if action == "stop" and chat_id:
+        settings = await smart_get_settings(db_pool, customer_id, chat_id)
+        settings["enabled"] = False
+        await smart_save_settings(db_pool, customer_id, settings)
+    await send_owner_panel(event, customer_id, True)
+    return True
+
+
+async def handle_smart_group_message(event, customer_id: str):
+    if not smart_group_allowed(customer_id) or getattr(event, "out", False):
+        return
+    if not enabled_cache.get(customer_id, False):
+        return
+    chat_type = classify_chat_type(event)
+    if chat_type != "group":
+        return
+    sender = getattr(event, "sender", None)
+    if sender is None:
+        try:
+            sender = await asyncio.wait_for(event.get_sender(), timeout=2)
+        except Exception:
+            sender = None
+    if sender is not None and bool(getattr(sender, "bot", False)):
+        return
+    sender_id = int(getattr(event, "sender_id", 0) or 0)
+    if not sender_id or sender_id == SMART_GROUP_OWNER_ID:
+        return
+    name = " ".join(part for part in (
+        getattr(sender, "first_name", None), getattr(sender, "last_name", None))
+        if part).strip()
+    await smart_record_message(
+        db_pool, customer_id, int(event.chat_id),
+        int(getattr(getattr(event, "message", None), "id", 0) or 0),
+        sender_id, name, getattr(sender, "username", None),
+        getattr(event, "raw_text", "") or "")
+
+
+async def handle_smart_group_join(event, customer_id: str):
+    if not smart_group_allowed(customer_id):
+        return
+    try:
+        if not getattr(event, "user_joined", False) and not getattr(event, "user_added", False):
+            return
+        users = getattr(event, "users", None) or []
+        if not users and getattr(event, "user", None) is not None:
+            users = [event.user]
+        for user in users:
+            member_id = int(getattr(user, "id", 0) or 0)
+            if not member_id or member_id == SMART_GROUP_OWNER_ID:
+                continue
+            if bool(getattr(user, "bot", False)):
+                continue
+            name = " ".join(part for part in (
+                getattr(user, "first_name", None), getattr(user, "last_name", None))
+                if part).strip()
+            await smart_record_join(
+                db_pool, customer_id, int(event.chat_id), member_id, name,
+                getattr(user, "username", None) or "")
+    except Exception as exc:
+        print({"type": "smart_group.join_error", "error": type(exc).__name__},
+              flush=True)
+
+
+async def smart_group_loop():
+    while True:
+        try:
+            if db_pool is not None and not STANDBY:
+                await db_pool.execute("""
+                  delete from salf1_smart_group_events
+                  where owner_id=$1 and created_at<now()-interval '90 days'""",
+                  SMART_GROUP_OWNER_ID)
+                await db_pool.execute("""
+                  update salf1_smart_group_inbox set excerpt='',status='expired',
+                   closed_at=now() where owner_id=$1 and status='open'
+                   and created_at<now()-interval '30 days'""",
+                  SMART_GROUP_OWNER_ID)
+                rows = await db_pool.fetch("""
+                  select chat_id from salf1_smart_group_settings
+                  where owner_id=$1 and enabled=true and mode='auto'
+                   and notice_confirmed=true
+                   and (learning_until is null or learning_until<now())""",
+                  SMART_GROUP_OWNER_ID)
+                for row in rows:
+                    await smart_maybe_create_conversation(
+                        db_pool, SMART_GROUP_OWNER_ID, int(row["chat_id"]))
+        except Exception as exc:
+            print({"type": "smart_group.loop_error", "error": type(exc).__name__},
+                  flush=True)
+        await asyncio.sleep(900)
+
+
+
 async def pinned_tag_view(user_id: int, chat_id: int, note: str = ""):
     try:
         _client, _entity, title = await member_automation_resolve_group(user_id, chat_id)
@@ -14105,6 +14723,7 @@ async def _self_features_text_fresh(user_id: int):
 {rich_button_row(rich_button("› منشن اعضا", "tag_members"), rich_button("› دانلود رسانه", "download_media"))}
 {rich_button_row(rich_button("› جستجوی آهنگ", "music_search"), rich_button("› ویدیوی گرد", "video_note"))}
 {rich_button_row(rich_button("› بازی‌های تلگرام", "telegram_games"), rich_button("› حضور در تماس صوتی", "call_presence"))}
+{rich_button_row(rich_button("› مدیریت هوشمند گروه", "smart_group")) if smart_group_allowed(user_id) else ""}
 {rich_button_row(rich_button("‹ بازگشت", "panel", "primary"))}
 """
 
@@ -15554,6 +16173,10 @@ async def process_bot_message(message: dict, edited: bool = False):
     # The self worker generates the canonical bot message and forwards it to the
     # exact place where the owner typed «پنل».
 
+    if parse_smart_group_command(text) is not None and smart_group_allowed(user_id):
+        await bot_send(chat["id"], await smart_groups_view(user_id, 0))
+        return
+
     if normalized in {"مدیریت سلف", "مدیریت", "salf", "self"}:
         await bot_send(chat["id"], await mini_manage_text(user_id), await user_manage_markup(user_id))
         return
@@ -15715,25 +16338,66 @@ async def process_inline_query(inline_query: dict):
     )
 
 
-async def salf_settings_text(user_id: int):
-    cached = _cached_page(user_id, "settings")
+async def _panel_page_with_budget(user_id: int, name: str, fresh,
+                                  fallback: str):
+    """A navigation press never waits minutes on a database render.
+
+    Fresh renders get a short budget. On timeout the last cached
+    page answers (even past its TTL) and the next press re-renders;
+    with no cache at all a same-template page answers instead of a
+    frozen button. This is the guard behind the 130-second
+    panel_self/panel_account presses of 2026-12-31.
+    """
+    cached = _cached_page(user_id, name)
     if cached is not None:
         return cached
-    return _cache_page(user_id, "settings", await _salf_settings_text_fresh(user_id))
+    started = time.monotonic()
+    try:
+        text = await asyncio.wait_for(fresh(user_id), timeout=4.0)
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        print(
+            f"panel_render_timeout page={name} ms={elapsed_ms} "
+            f"error={type(exc).__name__}",
+            flush=True,
+        )
+        stale = _panel_page_cache.get((int(user_id), name))
+        if stale is not None:
+            return stale[1]
+        return fallback
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    if elapsed_ms > 1500:
+        print(f"panel_render_slow page={name} ms={elapsed_ms}",
+              flush=True)
+    return _cache_page(user_id, name, text)
+
+
+async def salf_settings_text(user_id: int):
+    return await _panel_page_with_budget(
+        user_id, "settings", _salf_settings_text_fresh,
+        capability_page(
+            "تنظیمات سلف", "قابلیت‌های سلف داخل همین بخش است.", [],
+            "برای تغییر هر قابلیت وارد بخش قابلیت‌های سلف شوید."))
 
 
 async def self_features_text(user_id: int):
-    cached = _cached_page(user_id, "features")
-    if cached is not None:
-        return cached
-    return _cache_page(user_id, "features", await _self_features_text_fresh(user_id))
+    return await _panel_page_with_budget(
+        user_id, "features", _self_features_text_fresh,
+        capability_page(
+            "قابلیت‌های سلف", "هر قابلیت را از همین‌جا تنظیم کنید.", [],
+            "قابلیت موردنظر را انتخاب کنید.",
+            [rich_button_row(
+                rich_button("› قابلیت‌های سلف", "self_features"),
+                rich_button("‹ بازگشت", "panel", "primary"))]))
 
 
 async def mini_manage_text(user_id: int):
-    cached = _cached_page(user_id, "manage")
-    if cached is not None:
-        return cached
-    return _cache_page(user_id, "manage", await _mini_manage_text_fresh(user_id))
+    return await _panel_page_with_budget(
+        user_id, "manage", _mini_manage_text_fresh,
+        capability_page(
+            "مدیریت سلف",
+            "اتصال حساب و روشن بودن سلف را مدیریت کنید.", [],
+            "بخش موردنظر را از دکمه‌های زیر انتخاب کنید."))
 
 
 async def _prefetch_panel_pages(user_id: int):
@@ -16108,6 +16772,10 @@ async def process_callback(callback_query: dict, sequence=None,
 
     if data == "telegram_games":
         await bot_edit(chat_id, message_id, telegram_games_view())
+        return
+
+    if data == "smart_group" or data.startswith("smart_"):
+        await handle_smart_group_callback(data, user_id, chat_id, message_id)
         return
 
     if data in {"member_automation", "ma_groups"}:
@@ -18440,6 +19108,9 @@ async def _run_callback_serialized(callback_query: dict, sequence):
 
 async def mini_bot_loop():
     global bot_username, bot_user_id, bot_supports_inline
+    if STANDBY:
+        print("Standby role: mini bot disabled, webhook is not touched.")
+        return
     if not bot_configured():
         print("Mini bot is disabled: SALF1_BOT_TOKEN and DATABASE_URL are required.")
         return
@@ -18495,6 +19166,9 @@ async def mini_bot_loop():
 
 
 async def session_supervisor_loop():
+    if STANDBY:
+        print("Standby role: session supervisor disabled.")
+        return
     while True:
         try:
             if db_pool is not None and SESSION_ENCRYPTION_KEY:
@@ -18552,7 +19226,8 @@ async def main():
     if DATABASE_URL:
         try:
             db_pool = await asyncpg.create_pool(
-                DATABASE_URL,
+                DATABASE_DSN,
+                **DATABASE_CONNECT_KWARGS,
                 min_size=DB_POOL_MIN,
                 max_size=DB_POOL_MAX,
                 command_timeout=10,
@@ -18571,6 +19246,7 @@ async def main():
             await init_auto_reply_tables(db_pool)
             try:
                 await init_member_automation_tables(db_pool)
+                await init_smart_group_tables(db_pool)
                 print("Salf1 member automation schema ready.")
                 await init_pinned_tag_tables(db_pool)
                 print("Salf1 pinned tag schema ready.")
@@ -18645,7 +19321,7 @@ async def main():
     else:
         print("WARNING: DATABASE_URL is not configured; mini bot persistence is disabled.")
 
-    if db_pool is not None:
+    if db_pool is not None and not STANDBY:
         try:
             call_presence_controller = CallPresenceController(db_pool, clients)
             await call_presence_controller.init_schema()
@@ -18689,7 +19365,14 @@ async def main():
                 except Exception:
                     pass
             print("Salf1 sessions and panel caches warm.", flush=True)
-        _spawn_callback_task(_warm_sessions_and_panel())
+        if STANDBY:
+            print(
+                "Standby role: session warm-up skipped; "
+                "no Telegram session or webhook will be touched.",
+                flush=True,
+            )
+        else:
+            _spawn_callback_task(_warm_sessions_and_panel())
 
         tasks = []
         if ROLE in {"bot", "all"}:
@@ -18702,6 +19385,7 @@ async def main():
             tasks.append(asyncio.create_task(member_automation_outbox_loop()))
             tasks.append(asyncio.create_task(member_automation_reconcile_loop()))
             tasks.append(asyncio.create_task(pinned_tag_loop()))
+            tasks.append(asyncio.create_task(smart_group_loop()))
             tasks.append(asyncio.create_task(timed_media_loop()))
             tasks.append(asyncio.create_task(copy_loop()))
             tasks.append(asyncio.create_task(download_loop()))
@@ -19152,6 +19836,8 @@ async def web_login_verify(request: web.Request):
 
 
 async def bot_webhook(request: web.Request):
+    if STANDBY:
+        return web.Response(status=503, text="standby instance")
     if not WEBHOOK_SECRET:
         return web.Response(status=503, text="webhook not configured")
 

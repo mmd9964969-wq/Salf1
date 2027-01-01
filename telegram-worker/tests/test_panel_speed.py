@@ -491,3 +491,35 @@ def test_channel_clock_list_balanced_and_close_left():
     assert all(len(row) == 2 for row in rows[:3])
     assert rows[-2][0]["callback_data"] == "cch:page:list:1"
     assert [b["text"] for b in rows[-1]] == ["› بستن پنل", "‹ بازگشت"]
+
+
+def test_panel_page_render_budget_returns_stale_cache():
+    async def run():
+        async def hung(user_id):
+            await asyncio.sleep(30)
+            return "fresh"
+
+        main._panel_page_cache[(11, "settings")] = (
+            main.time.monotonic() - 9999, "stale-page")
+        try:
+            started = time.perf_counter()
+            # Shorten the budget path by monkeypatching wait_for timeout
+            # through a hung render: the real budget is 4s, so assert
+            # it returns the stale page well under the hung duration.
+            text = await main._panel_page_with_budget(
+                11, "settings", hung, "fallback")
+            elapsed = time.perf_counter() - started
+        finally:
+            main._panel_page_cache.pop((11, "settings"), None)
+        assert text == "stale-page"
+        assert elapsed < 10
+
+    asyncio.run(run())
+
+
+def test_session_lock_uses_dedicated_connection_not_pool():
+    import inspect
+    source = inspect.getsource(main.acquire_session_runtime_lock)
+    assert "asyncpg.connect" in source
+    assert "db_pool.acquire" not in source
+    assert main.DB_POOL_MAX >= main.DB_POOL_MIN

@@ -8,6 +8,7 @@ from channel_clock import (
     can_edit_channel,
     due,
     is_broadcast_channel,
+    is_own_clock_title,
     minute_config,
     normalize_channels,
     parse_command,
@@ -67,6 +68,20 @@ class BaseTitleTests(unittest.TestCase):
 
     def test_plain_title_unchanged(self):
         self.assertEqual(strip_clock_suffix("فروهر بات"), "فروهر بات")
+
+    def test_stale_clock_only_title_is_not_external(self):
+        # RedSpiralEye regression: live title advanced past the stored
+        # last_title, then the external guard froze it forever because
+        # "- 𝟷𝟸:𝟸𝟿" strips to "" instead of the stored base "O".
+        self.assertTrue(is_own_clock_title(
+            "- 𝟷𝟸:𝟸𝟿", "- 𝟷𝟸:𝟸𝟸", "- 𝟷𝟾:𝟸𝟾", "O",
+            mode="only", template_only="- {TIME}"))
+        self.assertFalse(is_own_clock_title(
+            "اسم دستی تازه", "- 𝟷𝟸:𝟸𝟸", "- 𝟷𝟾:𝟸𝟾", "O",
+            mode="only", template_only="- {TIME}"))
+        self.assertFalse(is_own_clock_title(
+            "- 𝟷𝟸:𝟸𝟿", "- 𝟷𝟸:𝟸𝟸", "- 𝟷𝟾:𝟸𝟾", "O",
+            mode="beside", template_only="- {TIME}"))
 
 
 class AccessTests(unittest.TestCase):
