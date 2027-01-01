@@ -1876,14 +1876,27 @@ async def reconcile_account_activation(customer_id: str, *, probe: bool = True) 
                      or customer_id not in clients)
         try:
             health = await asyncio.wait_for(
-                account_health_snapshot(customer_id, force=force), timeout=6.0)
+                account_health_snapshot(customer_id, force=force), timeout=10.0)
         except Exception as exc:
             health = {"account_connected": bool(row and row["account_connected"]),
                       "authorized": None, "state": "degraded",
                       "error": type(exc).__name__}
-    connected = bool(health.get("account_connected")
-                     or (row and row["account_connected"] and not probe))
     authorized = health.get("authorized")
+    # A slow bot-presence probe must never erase a session Telegram has
+    # already authorized. account_health_snapshot marks the row connected
+    # before that probe, so re-read it after a timeout/degraded result.
+    fresh_row = await db_user(customer_id)
+    if fresh_row is not None:
+        row = fresh_row
+    live_client = clients.get(customer_id)
+    live_authorized = bool(
+        live_client is not None and live_client.is_connected()
+        and customer_id in me_cache)
+    connected = bool(
+        authorized is not False and (
+            health.get("account_connected")
+            or live_authorized
+            or (row and row["account_connected"])))
     if authorized is False:
         return {"connected": False, "authorized": False,
                 "has_session": await has_session_vault(customer_id),
@@ -2665,7 +2678,11 @@ async def account_health_snapshot(customer_id: str, force: bool = False) -> dict
         session_id = int(me.id)
         await update_account_state(customer_id, True)
 
-        presence = await check_bot_presence(customer_id, force=force)
+        try:
+            presence = await asyncio.wait_for(
+                check_bot_presence(customer_id, force=force), timeout=3.0)
+        except Exception:
+            presence = {"state": "unknown", "error": "presence_probe_timeout"}
         health = {
             "account_connected": True,
             "authorized": True,
@@ -19008,6 +19025,9 @@ async def session_supervisor_loop():
                             )
                             continue
                     if client.is_connected():
+                        row = await db_user(customer_id)
+                        if not row or not row["account_connected"] or not row["salf_enabled"]:
+                            await reconcile_account_activation(customer_id)
                         continue
                     if not await acquire_session_runtime_lock(customer_id):
                         print(
