@@ -1,0 +1,107 @@
+name: SALF1 Publish Image (GHCR)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: salf1-publish-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/salf1
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build image (linux/amd64, local load for smoke test)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: salf1-smoke:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+      - name: Smoke-test standby dry-run (no secrets)
+        run: |
+          set -eu
+          docker run -d --name salf1-smoke \
+            -e SALF1_ROLE=standby \
+            -e PORT=4173 \
+            -e SALF1_PORT=8080 \
+            -e SALF1_WORKER_URL=http://127.0.0.1:8080 \
+            -p 127.0.0.1:4173:4173 \
+            -p 127.0.0.1:18080:8080 \
+            "salf1-smoke:${{ github.sha }}"
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:4173/health >/tmp/panel-health.json \
+               && curl -fsS http://127.0.0.1:18080/health >/tmp/worker-health.json; then
+              break
+            fi
+            sleep 2
+          done
+          echo "panel:  $(cat /tmp/panel-health.json)"
+          echo "worker: $(cat /tmp/worker-health.json)"
+          python3 - <<'PY'
+          import json
+          panel = json.load(open("/tmp/panel-health.json"))
+          worker = json.load(open("/tmp/worker-health.json"))
+          assert panel.get("ok") is True, panel
+          assert worker.get("ok") is True, worker
+          assert worker.get("standby") is True, worker
+          assert worker.get("customers_loaded") == 0, worker
+          PY
+          docker logs salf1-smoke > /tmp/salf1-smoke.log 2>&1
+          cat /tmp/salf1-smoke.log
+          if grep -E "Loaded encrypted customer session|Telegram webhook configured|mini bot started" /tmp/salf1-smoke.log; then
+            echo "Standby smoke test touched Telegram; refusing to publish." >&2
+            exit 1
+          fi
+          docker rm -f salf1-smoke
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+            ${{ env.IMAGE }}:main
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          provenance: false
+          sbom: false
+      - name: Summary
+        run: |
+          {
+            echo "### SALF1 image published"
+            echo ""
+            echo "- Immutable tag: \`${{ env.IMAGE }}:sha-${{ github.sha }}\`"
+            echo "- Moving tag: \`${{ env.IMAGE }}:main\`"
+            echo "- Altare dry-run: use the sha tag, Port 4173, SALF1_ROLE=standby, auto-update OFF."
+          } >> "$GITHUB_STEP_SUMMARY"
