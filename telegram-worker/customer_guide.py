@@ -147,7 +147,7 @@ def _button(label: str, callback: str, owner_id: int, style: str = "primary") ->
 
 
 def _poster(name: str, title: str) -> str:
-    src = f"{_poster_base()}/{name}.jpg?v=horizontal1"
+    src = f"{_poster_base()}/{name}.jpg?v=horizontal2"
     return (
         f'<figure><img src="{html.escape(src, quote=True)}"/>'
         f"<figcaption>{html.escape(title)}</figcaption></figure>"
