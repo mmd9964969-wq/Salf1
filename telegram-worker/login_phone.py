@@ -1,7 +1,7 @@
 """Phone normalization for the FarvahrSelf secure login panel.
 
 The panel collects the country code first and the national number second,
-for example country code ``+880`` and number ``1410764718`` (Bangladesh).
+for example country code ``+880`` and number ``1234567890`` (Bangladesh).
 This module combines and validates them into one E.164-style number.
 """
 from __future__ import annotations
@@ -30,8 +30,8 @@ def normalize_login_phone(country_code: str = "", phone: str = "") -> str:
     """Combine country code + national number into ``+<country><number>``.
 
     Accepts tolerant input: Persian/Arabic digits, spaces, dashes, a trunk
-    ``0`` before the national number (``01410764718``), or a full
-    international number pasted into the number field (``+8801410764718``)
+    ``0`` before the national number (``01234567890``), or a full
+    international number pasted into the number field (``+8801234567890``)
     without duplicating the country code. With no country code, a full
     international number starting with ``+``/``00`` is still accepted for
     backward compatibility.
@@ -67,5 +67,5 @@ def normalize_login_phone(country_code: str = "", phone: str = "") -> str:
         raise ValueError("شماره تلفن طولانی است. کد کشور را دوباره در شماره ننویسید.")
     # Bangladesh mobile numbers are 10 digits starting with 1.
     if country_digits == "880" and not (len(national) == 10 and national.startswith("1")):
-        raise ValueError("شماره بنگلادش باید 10 رقم و با 1 شروع شود. مثال 1410764718 است.")
+        raise ValueError("شماره بنگلادش باید 10 رقم و با 1 شروع شود. مثال 1234567890 است.")
     return "+" + combined
